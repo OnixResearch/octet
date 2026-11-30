@@ -12,6 +12,12 @@ Removed the one-time Python rename inventory tool and its sweep allowlist
 entry. The Steel sweep remains available. For historical comparison, the
 Python tool is preserved in commit `13e24e71c2798677057018d58bc0b57a1036ed03`.
 
+## 2026-11-30: Before-and-after examples and references
+
+Added paired Rust examples for shipped lints in the README and adoption guide,
+with behavior changes and links to existing fixtures. Added references to
+Tiger Style and Evermeta and linked the examples from the documentation index.
+
 ## 2026-11-30: README rebuilt around the current implementation
 
 Replaced the README with a short introduction, Nix setup, consumer configuration,
