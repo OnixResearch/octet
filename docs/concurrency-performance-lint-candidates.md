@@ -14,14 +14,6 @@ or performance lints. Ratings are qualitative and review-oriented: `high`,
 | `unbounded_task_spawn` | concurrency | medium | high | loop/task-spawn context and bounded semaphore facts | high | `allow` | medium | deferred | Useful but noisy without structural backpressure recognition. |
 | `clone_in_hot_loop` | performance | medium | high | declared hot scope or loop context plus clone type | medium | `allow` | medium | deferred | Clones in loops may be acceptable for small or copy-like values; defer until hot-scope declarations exist. |
 
-Accepted first-wave scope:
-
-- `ignored_join_handle` emits by default because the discarded-handle shape is
-  narrow, type-backed, and has a clear lifecycle remediation: bind, join, await,
-  abort, store, or document an intentional boundary.
-- `allocation_in_loop` is cataloged as `allow` because the shape is useful for
-  hot-path reviews but still needs workload context before default enforcement.
-
 Promotion blocker policy: any deferred candidate remains inventory-only until a
 saved dogfood or consumer summary names raw findings, accepted debt, fixed
 findings, residual findings, and a `ready`, `deferred`, or `blocked` decision.

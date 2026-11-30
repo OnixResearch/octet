@@ -2,13 +2,15 @@
 
 ## Cause and correction
 
-Both associated-item callbacks labeled every item as a function. The collector then requested `fn_sig` for associated types and constants. Rust rejected that query with an internal compiler error.
-
-The callbacks now use the compiler definition kind. Associated types map to `TypeAlias`, constants map to `Constant`, and methods retain `Function`. Only methods carry signatures. No DTO schema or policy mode changed. This correction restores the existing compiler observation contract.
+Associated-item callbacks labelled types and constants as functions, causing
+`fn_sig` queries to crash rustc. The collector now maps compiler definition kinds:
+associated types become `TypeAlias`, constants become `Constant`, and methods
+remain `Function`. Only methods carry signatures. Policy and receipt schemas are
+unchanged.
 
 ## Reproduction and controls
 
-A dependency-free consumer reproduces the problem:
+This dependency-free example reproduced the crash:
 
 ```rust
 #![no_std]
@@ -24,23 +26,20 @@ impl Visitor for ValueVisitor {
 }
 ```
 
-Plain Cargo accepts the source. Published Octet `38b3d281` crashes on `Visitor::Value` during architecture collection. The same consumer completes compiler collection with the corrected package, and its artifact bundle verifies.
+Cargo accepted it; Octet `38b3d281` crashed on `Visitor::Value`. The corrected
+collector completed and its bundle verified.
 
-The repository fixture adds associated types, constants, and a default method. Assertions require the correct item kind and signature presence. The existing missing-shard control still requires incomplete coverage. Before the correction, the dedicated Nix check reproduced the compiler crash. After the correction, it covered all ten Cargo units and passed.
-
-Exact owner checks:
+The repository fixture covers associated types, constants, and a default method,
+checking kinds/signatures across ten Cargo units. The missing-shard control still
+requires incomplete coverage. Run:
 
 ```sh
 nix build .#checks.x86_64-linux.compiler-architecture-targets .#checks.x86_64-linux.project-architecture-policy .#cargo-octet --no-link -L
-cargo test -p octet -p cargo-octet -p octet-architecture-ir --lib -- --test-threads=1
-cargo clippy -p octet -p cargo-octet --all-targets -- -D warnings
-cargo fmt --all -- --check
 ```
-
-Cargo commands ran in the pinned base Nix shell with empty compiler wrappers and incremental compilation disabled. The suites passed 465 runner tests, 145 lint-library tests, and 23 IR tests. Eight existing runner tests remained ignored. The dedicated Nix check explicitly ran its ignored compiler control.
-
-Private owner evidence is under `~/.local/state/workday-h7/admission-r12/`: `owner-red.log`, `owner-green.log`, `owner-scoped.log`, and `associated-fixed-verification.log`.
 
 ## Limits
 
-This is not strict Workday acceptance. The minimal inventory policy still reports its missing composition root and a required compiler unknown. Complete collection and valid artifact integrity do not erase those findings. Changing the policy without regeneration still rejects the stale export before compilation. No tenant calls occurred.
+Successful collection does not erase policy findings: the minimal inventory
+consumer still reports a missing composition root and required compiler unknown.
+Stale exports still reject before compilation. This regression control is not
+Workday acceptance and makes no tenant calls.

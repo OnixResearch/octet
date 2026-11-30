@@ -1,11 +1,6 @@
 # Lint reference
 
-This page lists the shipped Octet lints, their default levels, and the
-supported suppression and config paths.
-
-For consumer setup, see `consumer-guide.md`.
-For checked-contract ladder context, see `trust-boundary-evidence.md#checked-contract-ladder`.
-For the landing-page naming map, see `../README.md`.
+Default lint levels, configuration, and scope details. Start with the [consumer guide](consumer-guide.md) for setup.
 
 ## Catalog summary
 
@@ -43,7 +38,7 @@ no_unwrap = "deny"
 
 Rules to keep straight:
 
-- source attrs and domain groups currently use `tigerstyle::...` until the namespace migration lands
+- source attrs and domain groups use `tigerstyle::...`
 - `disabled_lints` and `[octet.lint_levels]` use bare lint names
 - `disabled_lints` wins over `lint_levels`
 - explicit command-line levels such as `-D numeric_units` in `DYLINT_RUSTFLAGS` win over `lint_levels`; a selected strict profile's required denies win over both, and a profiled compilation fails with an error when `--force-warn` or `--cap-lints` below `deny` would weaken one of them
@@ -225,8 +220,8 @@ A function or closure is marked pure or zero-alloc only by its own attribute who
 
 ## Related docs
 
-- `consumer-guide.md` — setup and rollout entry points
-- `trust-boundary-evidence.md#checked-contract-ladder` — how lint findings become checked-contract ladder stages without becoming formal proof
-- `rust-idiom-guidance.md#unsafe-trusted-boundary-records` — safe-wrapper and documented-exception paths for `public_unsafe_api`, FFI, raw-pointer, and lifetime-erasing boundaries
-- `downstream-rollout.md` — rollout profiles and Aspen-backed evidence
-- `../templates/dylint.toml` — copyable consumer template with rollout comments
+- [Consumer guide](consumer-guide.md): setup and CI.
+- [Evidence levels](trust-boundary-evidence.md#checked-contract-ladder): what each check establishes.
+- [Unsafe boundary records](rust-idiom-guidance.md#unsafe-trusted-boundary-records): safe wrappers and documented exceptions.
+- [Rollout profiles](downstream-rollout.md): staged adoption.
+- [Consumer template](../templates/dylint.toml): copyable configuration.

@@ -1,8 +1,6 @@
 # Reviewed requirement contracts and freshness
 
-Octet can evaluate a reviewed requirement-to-evidence contract and answer freshness queries against
-the same contract. The contract is human-authored Nickel exported to deterministic JSON. The decision
-is a Rust-owned DTO that can be recomputed from the retained contract, evidence, and source bytes.
+Octet evaluates requirement-to-evidence contracts authored in Nickel and exported to deterministic JSON. Its Rust-owned decision can be recomputed from retained contract, evidence, and source bytes.
 
 ## Commands
 
@@ -35,8 +33,7 @@ cargo octet requirements freshness \
   --output-format human
 ```
 
-Use `cargo octet evidence-index codebase build` to build the index consumed by `freshness`. The
-freshness operation is read-only: it never executes a provider.
+Build the freshness index with `cargo octet evidence-index codebase build`. Freshness is read-only and never executes a provider.
 
 ### Proof-deck locators and `--artifact-base`
 
@@ -54,63 +51,39 @@ two directories produce byte-identical decisions and the same `decision_blake3`.
 
 ## Contract shape
 
-A contract declares:
+Contracts declare a stable `contract_id`, reviewed specification path/BLAKE3 identity, and:
 
-- a stable `contract_id` and a reviewed specification path plus BLAKE3 identity;
-- clauses with stable IDs, required/optional status, disposition, checked scope, expected evidence
-  tier, allowed evidence IDs, required evidence classes, required negative controls, source bindings,
-  and freshness bindings;
-- accepted assumptions with an identity, trusted boundary identity, affected clauses, and required
-  empirical evidence;
-- explicit exclusions with a reason and the reviewed specification identity;
-- non-claims.
+- clauses with IDs, required/optional status, disposition, scope, tier, allowed evidence IDs/classes, negative controls, source bindings, and freshness bindings;
+- accepted assumptions with identities, trusted-boundary identities, affected clauses, and required empirical evidence;
+- reasoned exclusions bound to the reviewed specification, and non-claims.
 
-Dispositions are `formal_proof`, `empirical_check`, `accepted_assumption`, `unresolved`, and
-`excluded`. An ID match alone never satisfies a clause.
+Dispositions are `formal_proof`, `empirical_check`, `accepted_assumption`, `unresolved`, and `excluded`. Matching an ID alone is insufficient.
 
 ## Evaluation rules
 
-- Every required clause must have the evidence disposition allowed by the contract and retained
-  artifacts whose BLAKE3 identities match the evidence bundle.
-- A proof for another requirement, scope, source revision, or specification does not satisfy a
-  clause. Proof cards must carry a passing status, `formal_proof` tier, the allowed source
-  requirement, the allowed checked scope, explicit non-claims, retained artifact identities, and
-  provider evidence when the clause names a required provider.
-- Empirical evidence cannot satisfy a formal-proof requirement.
-- Required negative controls must use an attributable v2 rejection record with an expected obligation
-  and retained verifier evidence. A failed status alone is not a negative control.
-- An accepted assumption is bound to its identity and trusted boundary identity. A new assumption or
-  widened trusted boundary changes the decision identity and cannot inherit earlier acceptance.
-- Missing execution, duplicate clause IDs, an empty required inventory, unresolved required clauses,
-  and unsupported dispositions fail closed.
-- Exclusions, accepted assumptions, evidence modes, and remaining limitations are visible in human
-  and JSON output.
+Required clauses need an allowed disposition and retained artifacts matching the evidence bundle's BLAKE3 identities. Formal-proof cards need passing status, `formal_proof` tier, allowed requirement/scope, matching source/specification, explicit non-claims, artifact identities, and any required provider evidence. Empirical evidence cannot substitute.
+
+Required negative controls need attributable v2 rejection records with expected obligations and retained verifier evidence; failed status alone is insufficient. Changed assumptions or widened trusted boundaries change the decision identity and cannot inherit prior acceptance.
+
+Missing execution, duplicate clause IDs, empty required inventories, unresolved required clauses, and unsupported dispositions fail closed. Human/JSON output retains exclusions, accepted assumptions, evidence modes, and limitations.
 
 ## Freshness rules
 
-Freshness consumes the same contract as its expected-obligation inventory. Each required clause
-reports one of:
+The same contract defines expected obligations. Each required clause reports:
 
-- `current`: a record satisfies all declared source, policy, tool-identity, artifact, scope, and
-  evidence-tier bindings;
-- `stale_binding`: related records exist but their direct bindings differ; expected and actual
-  identities are shown;
-- `missing`: no related record exists and the index declares complete coverage;
-- `failed`: a directly bound record reports a failed/rejected/invalid outcome;
-- `unsupported`: the matching record family or tier is unsupported;
-- `incomplete`: the index, snapshot, or bounded traversal cannot establish complete coverage.
+| State | Meaning |
+| --- | --- |
+| `current` | Source, policy, tool, artifact, scope, and tier bindings all match. |
+| `stale_binding` | Related records differ in direct bindings; expected/actual identities are shown. |
+| `missing` | No related record; the index declares complete coverage. |
+| `failed` | A directly bound record failed, was rejected, or is invalid. |
+| `unsupported` | Matching record family or tier is unsupported. |
+| `incomplete` | Index, snapshot, or bounded traversal cannot establish complete coverage. |
 
-Related records use the existing bounded typed traversal. Shared labels and content identity
-establish relatedness only. They never establish causal dependency, invalidate a proof, or supply
-proof support.
+Bounded typed traversal uses shared labels/content identity only to establish relatedness, not causal dependency, proof invalidation, or proof support.
 
 ## Recomputation boundary
 
-`requirements verify` recomputes the decision from the contract, evidence, and source bytes and
-compares the recomputed decision identity, clause decisions, assumption decisions, exclusions,
-aggregate result, and reviewed specification identity. It does not call an AI model, a hosted
-provider, or a signing service.
+`requirements verify` compares recomputed identity, clause/assumption decisions, exclusions, aggregate result, and specification identity. It calls no AI, hosted provider, or signing service.
 
-The contract surface does not authenticate a reviewer or producer. It does not prove verifier
-soundness, whole-program correctness, semantic equivalence, or release eligibility. External
-producer authenticity belongs to the opt-in artifact-authentication admission path.
+Contracts do not authenticate reviewers/producers or establish verifier soundness, whole-program correctness, semantic equivalence, or release eligibility. External producer authenticity belongs to opt-in artifact-authentication admission.

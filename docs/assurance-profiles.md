@@ -1,79 +1,65 @@
 # Assurance profiles
 
-An Octet assurance profile is a typed declaration of required mechanisms and evidence for one component or candidate. It links owners, protected properties, assumptions, trusted-base elements, evidence scopes, validation commands, and non-claims.
-
-A profile is not a security score, passing receipt, or release decision. Independent mechanisms do not become a universal proof when they appear in one profile.
+An assurance profile declares required mechanisms and evidence for a component or candidate: owners, properties, assumptions, trusted base, scopes, commands, and non-claims. It is a declaration, not a passing receipt or release decision.
 
 ## Difference from strict Rust profiles
 
-`cargo octet check --profile deterministic-core` selects direct Rust source and HIR policy. An assurance profile can require that strict profile together with formal proofs, model checks, canonical identity, evidence linkage, and lifecycle gates.
-
-Ordinary `cargo octet check` does not load or evaluate assurance-profile Nickel source.
+`cargo octet check --profile deterministic-core` selects Rust source/HIR policy. An assurance profile can require that policy alongside proofs, model checks, canonical identities, evidence links, and lifecycle gates. Ordinary `cargo octet check` does not evaluate assurance-profile Nickel source.
 
 ## Source and generated identity
 
-The first profile lives at:
+The first profile uses these files under `standards/policies/assurance-profiles/`:
 
-- authored profile: `standards/policies/assurance-profiles/onixos-lifecycle-proof.ncl`
-- closed contract: `standards/policies/assurance-profiles/contracts.ncl`
-- export request: `standards/policies/assurance-profiles/export-spec.ncl`
-- generated JSON: `standards/policies/assurance-profiles/generated/onixos-lifecycle-proof.json`
-- BLAKE3 manifest: `standards/policies/assurance-profiles/generated/onixos-lifecycle-proof.manifest.json`
+| File | Role |
+| --- | --- |
+| `onixos-lifecycle-proof.ncl` | Authored profile |
+| `contracts.ncl` | Closed contract |
+| `export-spec.ncl` | Export request |
+| `generated/onixos-lifecycle-proof.json` | Generated profile |
+| `generated/onixos-lifecycle-proof.manifest.json` | BLAKE3 manifest |
 
-The manifest comes from Octet's existing Nickel Export compatibility command and the pinned `nickel-export-core`. It binds the exact authored source, contract dependency, evaluator identity, command, generated output bytes, byte lengths, and BLAKE3 digests.
-
-The manifest output digest is the profile artifact identity. The package also exposes that digest as `generated/profile.blake3`.
+Octet's Nickel Export compatibility command and pinned `nickel-export-core` bind authored source, contract dependency, evaluator, command, output bytes/lengths, and digests. The output digest is the profile identity, also packaged as `generated/profile.blake3`.
 
 ## Profile fields
 
 | Field | Meaning |
 | --- | --- |
-| `scope` | Repository, component, and exact source paths covered by the declaration. |
-| `assumptions` | Named assumptions, owners, statements, and review methods. |
-| `trusted_computing_base` | Components whose correct behavior is required, including failure impact. |
-| `mechanisms` | Owners, assurance planes, protected properties, linked IDs, and mechanism non-claims. |
-| `required_evidence` | Producer, artifact path and kind, verification role and scope, validation command, and artifact non-claims. |
-| `non_claims` | Profile-wide limits that every consumer must retain. |
+| `scope` | Repository, component, exact source paths. |
+| `assumptions` | Named statements, owners, review methods. |
+| `trusted_computing_base` | Required components and failure impact. |
+| `mechanisms` | Owners, assurance planes, properties, linked IDs, non-claims. |
+| `required_evidence` | Producer, artifact path/kind, verification role/scope, command, non-claims. |
+| `non_claims` | Limits consumers must retain. |
 
-The contract rejects duplicate IDs, unresolved references, unused declarations, unsupported planes, empty required arrays, and unknown fields.
+Duplicate IDs, unresolved references, unused declarations, unsupported planes, empty required arrays, and unknown fields are rejected.
 
 ## OnixOS lifecycle pilot
 
-`onixos-lifecycle-proof-v1` maps the active OnixOS lifecycle proof work across all five assurance planes:
+`onixos-lifecycle-proof-v1` declares five planes:
 
 | Plane | Pilot mechanism |
 | --- | --- |
 | construction | Strict Rust finite-core boundaries and Octet policy. |
-| semantic design | Pure transition logic bound to one canonical Kamacite FSM identity. |
-| verification | Named Verus lifecycle obligations and Kani physical-switch harnesses. |
-| effect control | Exact packaged proof tools, explicit argv, selected source, and no accepted host fallback. |
-| provenance and readiness | Kamacite identity, Valence linkage, Cairn gates, and OnixOS candidate policy. |
+| semantic design | Pure transitions bound to a canonical Kamacite FSM identity. |
+| verification | Named Verus obligations and Kani physical-switch harnesses. |
+| effect control | Packaged tools, explicit argv/source, no host fallback. |
+| provenance and readiness | Kamacite identity, Valence linkage, Cairn gates, OnixOS candidate policy. |
 
-The profile requires Octet, Kamacite, Rust conformance, Verus, Kani, Valence, and Cairn artifacts. It does not report that those artifacts exist or pass. The active OnixOS change remains the authority for implementation and completion state.
+Required Octet, Kamacite, Rust conformance, Verus, Kani, Valence, and Cairn artifacts are declarations, not observations of successful runs. The active OnixOS change owns completion status.
 
 ## Build and validate
-
-Build the consumer package:
 
 ```bash
 nix build .#octet-assurance-profile-onixos-lifecycle --no-link --print-out-paths
 ```
-
-Run the focused freshness and fixture check:
 
 ```bash
 nix build .#checks.x86_64-linux.assurance-profile-onixos-lifecycle --no-link -L
 nix run .#octet-policy-validate
 ```
 
-The package installs under:
-
-```text
-share/octet/assurance-profiles/onixos-lifecycle-proof-v1/
-```
-
-A downstream repository must select a published immutable Octet revision before it treats the package as durable input. The downstream adoption, profile identity pin, evidence mapping, and rollback remain consumer-owned.
+The package installs under `share/octet/assurance-profiles/onixos-lifecycle-proof-v1/`. Consumers must pin an immutable published Octet revision and own adoption, profile identity, evidence mapping, and rollback.
 
 ## Claim boundary
 
-A passing profile check proves typed declaration conformance and exact generated identity only. It does not prove evidence success, model completeness, verifier soundness, compiler correctness, complete dependency safety, whole-program correctness, hardware isolation, zero trust, physical behavior, deployment success, or release eligibility.
+A passing profile check establishes typed declaration conformance and generated identity only. It does not establish evidence success, model completeness, verifier/compiler correctness, complete dependency safety, whole-program correctness, hardware isolation, zero trust, physical behavior, deployment success, or release eligibility.

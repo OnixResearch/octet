@@ -14,4 +14,4 @@ nix build .#checks.x86_64-linux.nickel-toolchain-fixtures --no-link -L
 nix run .#octet-policy-validate
 ```
 
-A passing Nickel evaluation proves configuration shape only. It does not replace Octet lint policy, prove Rust correctness, prove proof-rail claims, establish evidence truth, or decide release eligibility.
+Passing evaluation checks configuration shape. Rust behavior and proof claims require their own checks.

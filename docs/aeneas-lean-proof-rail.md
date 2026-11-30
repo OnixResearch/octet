@@ -1,237 +1,147 @@
 # Aeneas-to-Lean proof rail
 
-The `aeneas-lean` provider is an opt-in formal-proof rail. Ordinary
-`cargo octet check` does not select it, require Aeneas, require Charon, or
-change starter lint behavior. Select the rail through the checked proof-policy
-artifacts and `cargo octet prove` only after the provider profile and package
-closure have been reviewed.
+Select `aeneas-lean` through reviewed proof-policy artifacts and `cargo octet
+prove`. Ordinary `cargo octet check` does not run it.
 
 ## Provider selection
 
-The reviewed provider profile is
-`standards/proof-rails/aeneas-lean/profile.ncl`, with its generated runtime
-export at `standards/proof-rails/aeneas-lean/generated/profile.json`. It binds
-Aeneas, Charon, OCaml, Lean, the Aeneas Lean library, command argv, execution
-limits, the environment allowlist, extraction policy, assumptions, semantic
-reference, and non-claims.
+`standards/proof-rails/aeneas-lean/profile.ncl` and its generated `profile.json`
+bind Aeneas, Charon, OCaml, Lean, the Lean library, argv, limits, environment,
+extraction policy, assumptions, and semantic references.
 
-The execution shell requires explicit absolute provider executable paths through
-the shell-owned configuration:
+The shell requires absolute paths in `OCTET_AENEAS_CHARON`,
+`OCTET_AENEAS_AENEAS`, `OCTET_AENEAS_LEAN`, `OCTET_AENEAS_LEAN_LIBRARY`, and
+`OCTET_AENEAS_NETWORK_SANDBOX`. The package supplies Charon's exact Rust runtime;
+there is no host-rustc fallback.
 
-- `OCTET_AENEAS_CHARON`;
-- `OCTET_AENEAS_AENEAS`;
-- `OCTET_AENEAS_LEAN`;
-- `OCTET_AENEAS_LEAN_LIBRARY`; and
-- `OCTET_AENEAS_NETWORK_SANDBOX`.
+Execution rules:
 
-The child environment is cleared and rebuilt only from the profile allowlist; a
-rail that declares a different `environment_allowlist` is rejected before any
-stage runs, and the receipt records the profile allowlist that was applied.
-Each rail limit (`timeout_ms`, `stdout_max_bytes`, `stderr_max_bytes`) falls
-back to the profile default only when the rail leaves it at zero, and the
-receipt records exactly the limits that were enforced.
-The provider package must also supply the exact Rust driver/runtime closure
-required by the pinned Charon build; the host rustc is not an implicit fallback.
-Each stage runs with argv, a fresh isolated work root, bounded output capture,
-a named timeout, a denied network namespace, and a private PID namespace. Each
-stage runs in its own process group; on timeout, and after the stage exits,
-the whole group is killed and output-reader teardown is bounded, so Cargo,
-rustc, or Lean worker grandchildren cannot outlive the stage or stall the shell.
-Before execution the work root receives the source package's Rust inputs and
-the pinned Aeneas Lean library; the Nix store is mounted read-only so absolute
-provider binaries remain available. The source copy leaves out `.git`,
-`target`, and `.lake` directories and every `.lean` file, so the Lake package
-holds no module other than the generated `Llbc`, the approved `Theorem`, and
-the pinned library; a theorem that imports another local module fails to
-build. A source root that contains its own `aeneas-lean-library` entry is
-refused, because it would merge into the pinned library. The work root path is
-a deterministic BLAKE3 of the source root, backend, and rail argv; it is removed
-after the run on success and on failure, so rerunning a rail starts fresh. The
-shell creates the root itself with an atomic create, so a root that already
-exists belongs to a concurrent run, or to a process that was killed before
-cleanup, and is refused rather than reused; remove it after confirming no run
-is active.
-Mathlib and every Lake dependency are fixed-output, path-only closure inputs;
-Lake receives frozen root and nested manifests and cannot fetch missing code.
-A failed or incomplete stage stops the pipeline.
+- Clear the child environment and rebuild it from the profile allowlist; reject
+  a rail with a different allowlist.
+- Use rail timeout/stdout/stderr limits, falling back to profile defaults only
+  for zero values; record the enforced limits.
+- Isolate each stage with denied network, private PID namespace, read-only Nix
+  store, bounded output, and a process group killed on exit or timeout.
+- Copy Rust inputs without `.git`, `target`, `.lake`, or local `.lean` files.
+  Refuse a source-owned `aeneas-lean-library` entry. The Lake package contains
+  only generated `Llbc`, approved `Theorem`, and the pinned library.
+- Freeze root and nested Lake manifests to path-only, fixed-output dependencies.
+  Missing code cannot be fetched.
+- Atomically create a fresh work root identified by source root, backend, and
+  argv, then remove it on success or failure. An existing root is refused;
+  confirm no run is active before removing a leftover directory.
 
-Lean builds the fixed `Llbc` and `Theorem` modules. When it prepares the work
-root, the shell writes the exact preflighted, approved bytes of the rail's first
-`proof_paths` entry to the work root's `Theorem.lean`, so the checked theorem is
-always the approved one even when `proof_paths` names another file.
+The first `proof_paths` entry supplies the preflighted bytes written to
+`Theorem.lean`, regardless of its original filename. Any incomplete stage stops
+execution.
 
 ## Stage gates
 
-Each stage's outputs are measured before the next stage may run:
+1. **Charon:** observe `has_errors`, serialized options, and target information
+   from LLBC. Compare the observed extraction policy with the profile and record
+   it in `charon-options.json`. The accepted mappings are `mir = null` →
+   `borrowck`, no precise/desugared drops → `include-drops`, no `start_from*`
+   selection → `crate`, spans on all declarations → `preserve-spans`, and
+   structured JSON LLBC → `llbc-json-v1`. Other values fail.
+2. **Include-rule limitation:** the profile records `include_rules` that the
+   executed Charon argv does not apply. The receipt records observed rules;
+   profile equality is not enforced until that mismatch is resolved.
+3. **Aeneas:** bind `translation.json` to LLBC and measured `Llbc.lean`. Every
+   local function must match its declaration, Rust name, and source lines;
+   every named Lean file must be measured.
+4. **Early trust scan:** scan maintained and generated Lean tokens. Undeclared
+   `axiom`, `opaque`, external/native definitions, and `sorry`, `admit`, or
+   `sorryAx` fail before Lean runs. Comments, plain strings, characters, and
+   quoted names are excluded; interpolation holes are scanned only for the
+   pinned Lean 4.31 interpolation forms. This filter cannot detect every trust
+   input introduced by elaboration.
+5. **Lean build:** reject `sorry` warnings from `Theorem.lean` or `Llbc.lean`,
+   even when `lake build` exits successfully. Library trust is checked by the
+   axiom report.
+6. **Axiom inspection:** run `lake env lean --run OctetAxiomCheck.lean <theorem>`
+   under the same isolation and limits. The approved name is the first source
+   line beginning `theorem ` and must be declared at that name by `Theorem`;
+   private, attributed, or namespaced declarations do not satisfy selection.
+   The separate program inspects the built modules without modifying the
+   theorem or rerunning its commands. Its `octet-aeneas-lean-axioms/v1` report
+   unions `Lean.collectAxioms` over **every constant** declared by `Theorem`,
+   catching admitted helper lemmas as well as the selected theorem.
 
-- After Charon, the effective extraction policy is observed from the produced
-  LLBC (`has_errors`, the serialized `options`, and `target_information`) and
-  compared with the reviewed profile's `extraction_policy`. Charon's options are
-  mapped into the profile vocabulary: `mir = null` is `borrowck`; no precise or
-  desugared drops is `include-drops`; no `start_from*` selection is `crate`;
-  spans on every declaration is `preserve-spans`; and JSON-encoded structured
-  LLBC is `llbc-json-v1`. Any other value fails the comparison. The receipt's
-  `extraction_policy` and `charon-options.json` record this observed policy, not
-  a copy of the profile.
-- The reviewed profile's `include_rules` are recorded in the provider profile
-  but not applied by the executed Charon argv. The receipt records the observed
-  include rules, and Octet does not compare them with the profile until the
-  profile owner resolves that mismatch.
-- After Aeneas, `translation.json` is parsed and linked to the produced LLBC and
-  the measured `Llbc.lean`: every local function must name the same LLBC
-  declaration, Rust name, and source lines, and every named Lean file must be
-  measured.
-- Also after Aeneas, the maintained theorem source and the generated
-  `Llbc.lean` are scanned as Lean tokens, skipping comments, string text, and
-  character literals. Only strings that Lean 4.31 parses as interpolated have
-  their `{…}` holes scanned as code: those after `s!`, `m!`, `f!`,
-  `println!`, `dbg_trace`, `throwError`, `throwErrorAt`, the
-  `throwNamedError` and `logNamed…` commands, and `trace[…]`-style macros. A
-  string after any other name, such as `panic!` or `HashMap.get!`, is plain
-  text. `«…»`-quoted names are never keywords. `axiom` declarations outside
-  the profile's declared axioms and external models, `opaque` definitions
-  outside its external models, `native_decide`, `ofReduceBool`, `ofReduceNat`,
-  `implemented_by`, and `extern` are undeclared inputs, and `sorry`, `admit`,
-  and `sorryAx` are admitted declarations. Either kind fails the rail before
-  Lean runs. This scan is only an early filter: Lean can add trust that no
-  token names, such as the `stop` tactic, which elaborates to `repeat sorry`,
-  or a meta-level `addDecl` of an axiom.
-- After `lake build` exits cleanly, its log must carry no
-  ``declaration uses `sorry` `` warning (or the older `'sorry'` spelling) for
-  `Theorem.lean` or `Llbc.lean`; `lake build` exits successfully on those
-  warnings, so the shell fails the Lean stage itself. Such warnings from the
-  reviewed Aeneas library, which Lake rebuilds in the same log, stay inside that
-  library's trust boundary and surface only through the axiom report below.
-- The shell then writes a separate check program to the work root and runs it
-  with `lake env lean --run OctetAxiomCheck.lean <theorem>` in the same sandbox
-  and limits. `<theorem>` is the name the adequacy review assesses: the first
-  line of the approved source that starts with `theorem `. It must be a theorem
-  declared at that name by the `Theorem` module, so a theorem inside a
-  `namespace` fails the check, and a `private` or attributed theorem is never
-  the approved name. The program imports the built modules as data and prints
-  one JSON line (`octet-aeneas-lean-axioms/v1`) whose `axioms` are the union of
-  what `Lean.collectAxioms` reports for every constant the `Theorem` module
-  declares, not only the approved theorem. An admitted `@[simp]`, `private`,
-  namespaced, or doc-commented lemma beside the approved theorem therefore
-  still fails the rail. The approved theorem file is never modified, and no
-  theorem-defined command or elaborator runs while the report is produced. The
-  report is the `lean-axioms.json` artifact, and the trust closure the receipt
-  records is the token scan plus these axioms: `propext`, `Classical.choice`,
-  and `Quot.sound` are accepted; `sorryAx` is an admitted declaration;
-  `Lean.ofReduceBool`, `Lean.ofReduceNat`, `Lean.trustCompiler`, and the
-  `_native` auxiliary axioms `native_decide` declares are native-code trust,
-  accepted only when named by the profile's `axioms`; any other axiom must be
-  named by the profile's `axioms` or `external_models`. A missing, malformed,
-  or foreign report, or any undeclared or admitted entry, fails the rail.
+`lean-axioms.json` accepts `propext`, `Classical.choice`, and `Quot.sound`.
+`sorryAx` is always rejected. Native-code trust (`Lean.ofReduceBool`,
+`Lean.ofReduceNat`, `Lean.trustCompiler`, and `native_decide`'s `_native`
+axioms) must be explicitly allowed by the profile. Other axioms require a
+profile `axioms` or `external_models` entry. Missing, malformed, foreign,
+undeclared, or admitted entries fail the rail. See
+[`aeneas_execution.rs`](../cargo-octet/src/aeneas_execution.rs) for the exact
+pinned scanner and sandbox contract.
 
 ## Supported subset
 
-The initial claim surface is safe, sequential Rust in the reviewed
-Charon-supported subset. The following remain blocked or failed and never
-become `formal_proof` evidence:
+The rail covers the reviewed safe, sequential Charon subset. Unsafe/concurrent
+Rust, unsupported nested-loop transfers or extraction features, unresolved
+external definitions, and translation/checker failures never become
+`formal_proof` evidence.
 
-- unsafe Rust;
-- concurrent Rust;
-- unsupported nested-loop control transfer;
-- unresolved external definitions;
-- unsupported language or extraction features; and
-- translation or checker failures.
-
-The first executable canary further narrows the staged Lean prelude to
-`Aeneas.Data`, `Aeneas.Do`, and `Aeneas.Std.Scalar`. It excludes the broad
-command, extraction, `Std`, and tactic umbrellas; this avoids importing
-unrelated modules and does not promote excluded surfaces into the supported
-claim.
-
-A successful translation is still only a recorded stage observation until the
-complete stage chain and the named theorem admission pass.
+The initial executable canary imports only `Aeneas.Data`, `Aeneas.Do`, and
+`Aeneas.Std.Scalar`. Translation alone remains a stage observation until the
+whole chain and named theorem pass admission.
 
 ## Assumption and model review
 
-Every external model, axiom, assumption, opaque definition, and admitted
-declaration must be declared in the provider payload and bound into the stage
-chain. The first provider profile has an explicit empty assumption inventory;
-that emptiness is a reviewed fact, not an implicit default. Missing, stale, or
-undeclared trust inputs fail closed.
-
-The exact `mechanized-llbc` revision in the profile is recorded-only semantic
-foundation metadata. It does not certify the pinned Aeneas or Charon binaries,
-and it does not transfer translation soundness.
+Declare and bind every external model, axiom, assumption, and opaque definition.
+The initial profile's empty assumption inventory is explicit. Missing, stale,
+or undeclared inputs fail. Its `mechanized-llbc` revision is recorded semantic
+metadata, not certification of the pinned translators.
 
 ## Theorem requirements
 
-Promotion requires all of the following:
+Formal admission requires a named, non-vacuous theorem over the generated
+model; independently reviewed theorem-statement BLAKE3; requirement ID and
+claim class; explicit generated/maintained boundary; complete declared trust
+closure without admissions; and a passing check of that exact theorem.
 
-1. a named theorem over the generated model;
-2. an independently reviewed and configured theorem-statement BLAKE3 that matches the measured source bytes;
-3. a requirement ID and explicit claim class;
-4. an explicit generated-versus-maintained source boundary;
-5. a non-vacuous adequacy decision;
-6. a complete declared trust closure with no `sorry`, `admit`, undeclared
-   model, or undeclared axiom; and
-7. a passing Lean check for that exact theorem.
-
-False, `True`-style vacuous, approval-hash-mismatched, stale, or unbound theorem selections remain recorded or
-failed observations and do not receive `formal_proof` provenance.
+False, vacuous, stale, unbound, or approval-hash-mismatched theorems receive no
+`formal_proof` provenance.
 
 ## Rollout order
 
-1. Run the Octet-owned positive fixture and its false/vacuous theorem negatives.
-2. Review Charon extraction and `translation.json` identities, then verify the
-   generated/maintained Lean boundary and theorem artifacts.
-3. Verify the complete Octet receipt and artifact directory.
-4. Export the frozen Valence adapter input only after that verification passes.
-5. Treat Aeneas and Charon upgrades as compatibility-matrix changes, not as
-   ordinary dependency updates.
+1. Run positive fixtures and false/vacuous theorem controls.
+2. Review extraction, translation, generated-source, and theorem identities.
+3. Verify the complete receipt and bundle before exporting to Valence.
+4. Rerun the compatibility matrix for provider upgrades.
 
-The Valence adapter preserves intermediate translation stages as bounded
-recorded or boundary evidence. The final Octet-owned named theorem receipt is
-the only property candidate.
+Intermediate stages remain observations. The final named-theorem receipt is
+the property candidate.
 
 ## Consumer contract status
 
-The shipped policy registry selects only the Octet-owned `safe_add` fixture.
-It does not publish arbitrary downstream adoption as a compatibility surface.
+The shipped rails include the Octet fixture and a selected external-consumer
+fixture. The [consumer contract](aeneas-consumer-contract.md) defines exact
+source/theorem selection and supported, blocked, or failed outcomes. Arbitrary
+downstream adoption still requires its own reviewed profile.
 
-The active Cairn change
-`.cairn/changes/generalize-aeneas-consumer-contract/` defines the reusable
-consumer profile, exact-source selection, outcome classes, and revision-bound
-handoff. Until that change archives, downstream consumers must treat the
-provider as a reviewed dependency with consumer-specific integration work.
-
-The [AeneasVerif integration roadmap](aeneasverif-integration-roadmap.md)
-records stack ownership and the deferred Eurydice and Scylla stages.
+The [integration roadmap](aeneasverif-integration-roadmap.md) covers ownership
+and the deferred Eurydice and Scylla stages.
 
 ## Explicit non-claims
 
-An accepted Aeneas/Lean receipt is scoped to the named theorem, exact source,
-exact generated model, assumptions, package, toolchain, and stage identities.
-It does not claim:
-
-- Aeneas, Charon, Lean, rustc, or verifier soundness;
-- translation soundness or semantic equivalence;
-- external-model soundness;
-- compiler correctness;
-- whole-program correctness;
-- unsafe or concurrent Rust correctness; or
-- release eligibility.
-
-BLAKE3 identities establish exact bytes and linkage. They do not independently
-establish the truth of a theorem or the soundness of a verifier.
+An accepted receipt covers its named theorem, source, generated model,
+assumptions, package, toolchain, and stage identities. It does not prove
+translator/verifier/compiler soundness, external-model soundness, semantic
+equivalence, whole-program correctness, unsafe/concurrent Rust correctness, or
+release eligibility. BLAKE3 establishes byte identity and linkage.
 
 ## Review commands
 
-Run the focused profile and provider checks inside the Nix development shell,
-then inspect the generated receipt and artifact verification output. The
-provider-specific evidence files under
-`.cairn/archive/2026-07-17-add-aeneas-lean-proof-rail/evidence/` record the positive and
-negative commands used for the current pins. The executable upgrade gate is:
+The provider evidence archive is
+`.cairn/archive/2026-07-17-add-aeneas-lean-proof-rail/evidence/`.
+Run the upgrade gate, then inspect its receipts:
 
 ```bash
 nix build --option builders '' --option secret-key-files '' \
   .#checks.x86_64-linux.aeneas-lean-compatibility-matrix --no-link -L
 ```
 
-It runs two live provider fixtures serially plus the pure admission/rejection
-matrix. The empty builder and signing-key options disable unavailable host
-remote/signing configuration; they do not weaken repository policy.
+It runs two live fixtures serially and the pure admission/rejection matrix.
+Empty builder/signing-key options disable host configuration, not repository gates.

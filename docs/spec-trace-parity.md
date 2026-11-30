@@ -1,121 +1,82 @@
 # Spec-trace parity rail
 
-The spec-trace parity rail replays pinned, seed-bound traces from a behavioral
-model against a target crate through an injected adapter. It is a checked
-admission surface, not a model checker: Octet owns identity binding, freshness,
-bounded replay, verdict classification, and deterministic receipts. The model
-layer owns model production and the target crate owns its replay adapter.
-
-The pure core lives in
-`octet_standards::spec_trace_parity`. It does not read files, spawn processes,
-inspect a clock, or discover adapters.
+`octet_standards::spec_trace_parity` replays pinned, seed-bound model traces through
+a target crate's injected adapter. Octet checks identities, freshness, replay
+bounds, and receipts. Model production and adapter behavior belong to their
+respective owners. The core performs no filesystem, process, clock, or adapter
+discovery operations.
 
 ## Check surface
 
-A run is bound to six identities:
-
-| Identity | Meaning |
+| Bound identity | Meaning |
 | --- | --- |
-| `model_identity` | BLAKE3 identity of the exact behavioral model bytes |
-| `checker_identity` | BLAKE3 identity of the model checker build |
-| `checker_version` | Declared model checker version |
-| `seed` | Explicit replay seed |
-| `trace_set_identity` | BLAKE3 identity of the canonical trace set |
-| `adapter_identity` | BLAKE3 identity of the adapter declaration, or absent |
+| `model_identity` | exact model bytes |
+| `checker_identity`, `checker_version` | checker build and declared version |
+| `seed` | explicit replay seed |
+| `trace_set_identity` | canonical trace set |
+| `adapter_identity` | adapter declaration, or absent |
 
-The trace set must declare the stack interchange identity
-`octet.spec-trace/v1`. Foreign formats are mapped to stack identity by Kamacite
-before they reach this rail; the rail rejects an unknown format rather than
-guessing.
+Trace format must be `octet.spec-trace/v1`. Kamacite maps foreign formats before
+admission; unknown formats are rejected.
 
 ## Freshness
 
-`admit` runs before any replay step and fails closed on a stale model, checker
-identity, checker version, seed, trace-set identity, adapter identity, trace
-format, or malformed adapter declaration. Each denial binds the denied layer,
-the declared value, and the observed value. The denial receipt binds every
-declared pin, so a stale pin is evidence rather than a silent skip.
+`admit` checks every pin, format, and adapter declaration before replay. Denial
+receipts retain declared/observed values and the denied layer.
 
 ## Adapter contract
 
-Each target crate supplies its adapter through the injected `TraceAdapter`
-port. The adapter must declare:
-
-- a stable adapter identifier;
-- the trace format it consumes;
-- a state projection naming both state vocabularies and its description; and
-- a loss bound, either `Exact` or `Bounded { bound }`.
-
-An adapter that omits its projection or loss bound is rejected before replay.
-A bounded (lossy) projection may still report parity, but the receipt records
-the projection and loss bound and adds the projection non-claim. Parity under a
-lossy projection is never reported as undisclosed parity: divergences merged by
-the projection are outside the claim.
+An injected `TraceAdapter` declares its identifier, trace format, state projection
+with both vocabularies, and loss bound (`Exact` or `Bounded { bound }`). Missing
+projection or loss bound rejects admission. Lossy parity carries its projection
+and non-claim: distinctions erased by the projection are outside the result.
 
 ## Replay
 
-`plan` records the admitted identities, the adapter projection, the loss bound,
-and the declared bounds. `run` replays every trace in declared order with the
-admitted seed. The core enforces:
+`plan` binds admitted identities, projection/loss bound, and budgets. `run` replays
+traces in declared order using the admitted seed:
 
-- `max_steps`: a trace set that cannot fit the step budget is denied before any
-  step runs;
-- `max_millis`: the shell reports cumulative elapsed time with each adapter
-  observation, and the core stops after the first observation that exceeds the
-  budget.
+- `max_steps` rejects an oversized trace set before execution.
+- `max_millis` stops after the first observation whose shell-reported cumulative
+  time exceeds the budget.
 
-Identical adapters, traces, seeds, and reported timings produce identical step
-sequences and receipt identities. Receipts bind the declared bounds, not raw
-clock readings, so a time-budget denial is classified deterministically.
+Identical inputs, adapter behavior, seeds, and reported timings produce identical
+steps and receipt identities. Receipts bind bounds rather than raw clock readings.
 
 ## Verdicts and receipts
 
-The closed verdict vocabulary is `parity`, `divergence`, and
-`unsupported-verifier`. A run that fails freshness or exceeds a bound is not a
-verdict: its receipt records a deterministic denial instead of claiming a
-class.
+Verdicts are `parity`, `divergence`, and `unsupported-verifier`. Freshness or budget
+failures produce denial receipts instead of verdicts.
 
-A receipt binds the model, checker, seed, trace-set, adapter, bounds, verdict
-class or denial layers, replayed step count, bounded divergence samples, and
-non-claims. `validate_receipt` recomputes the admitted identities, the replay
-prefix, the divergence samples, and the verdict class from the observed replay
-record; a receipt whose class, identities, step count, or samples disagree with
-the observed run fails closed.
+Receipts bind identities, bounds, verdict/denial, step count, bounded divergence
+samples, and non-claims. `validate_receipt` recomputes identity, replay prefix,
+samples, and classification from the observed replay record; disagreements fail.
 
 ## Integration boundary
 
-The rail is a pure checked core with an injected adapter port. There is no
-`cargo octet` or `octet evidence` subcommand yet: an adapter is per-crate code,
-not data, and Octet has no adapter-loading ABI. The imperative shell that owns a
-target crate must:
-
-1. load the model bytes, trace set, pins, and adapter;
-2. measure cumulative replay time and pass it in `StepObservation`;
-3. call `spec_trace_parity::run`; and
-4. persist the returned receipt and replay record.
-
-Wiring the rail into `cargo-octet` is deferred until an adapter loading surface
-exists. Until then the core is exercised by the committed positive and negative
-fixtures in `spec_trace_parity::tests`.
+There is no CLI subcommand or adapter-loading ABI. The target's shell loads the
+model, traces, pins, and adapter; supplies cumulative time in `StepObservation`;
+calls `spec_trace_parity::run`; and persists receipt plus replay record.
 
 ## Fixtures
 
-Positive fixtures cover fresh parity, deterministic replay, projection and loss
-bound recording, seed binding, and opt-in Dive schema-4 pin/report admission.
-Negative fixtures cover stale model, stale checker identity and version, seed
-drift, tampered traces, unsupported trace format, divergence, adapter loss,
-missing adapter projection or loss bound, step and time bound denials,
-unsupported verifier, swapped receipt classes, receipt identity drift,
-malformed requests, Dive schema/commit pin drift, incomplete Dive schema-4
-reports stopping as `Unsupported`, and `DiveReport` unknown-field rejection.
+`spec_trace_parity::tests` covers fresh parity, deterministic replay, seed
+binding, and projection/loss-bound recording. Negative fixtures cover stale
+model and checker pins (including version), seed drift, trace tampering,
+unsupported formats and verifiers, divergence, adapter loss, missing projection
+or loss bound, step and time budget denials, malformed requests, and receipt
+identity or class tampering.
+
+Dive fixtures cover opt-in schema-4 pin/report admission, schema and commit pin
+drift, incomplete reports stopping as `Unsupported`, and `DiveReport`
+unknown-field rejection.
 
 ## Non-claims
 
-A passing parity rail proves only that the admitted traces matched the
-implementation under the pinned model, checker, seed, trace set, and adapter
-projection. It does not prove model validity, checker soundness, behavior
-outside the traced set, or release eligibility. A divergence is evidence of one
-observed mismatch, not a proof about every execution.
+Parity covers only admitted traces under the pinned model, checker, seed, trace
+set, and adapter projection. It does not establish model validity, checker
+soundness, untraced behavior, or release eligibility. Divergence records an
+observed mismatch, not a claim about every execution.
 
 ## Optional Dive `validate-trace` pin (`trace-lab#6`)
 

@@ -1,26 +1,16 @@
 # Coverage baseline evidence
 
-Octet collects optional cargo-llvm-cov evidence through one checked profile. Starter `cargo octet check` does not run coverage.
+The optional cargo-llvm-cov rail compares instrumented execution counts. Starter `cargo octet check` does not run it.
 
 ## Profile
 
-The `cargo-llvm-cov-octet-lib` profile selects these inputs:
+`cargo-llvm-cov-octet-lib` pins cargo-llvm-cov `0.8.3` from nixpkgs, Rust `nightly-2026-03-21` with `llvm-tools-preview`, and the all-features `cargo-octet` library. Fixed offline arguments measure line, branch, function, and region counts, with process bounds, basis-point thresholds, equal denominators, and no regression.
 
-- cargo-llvm-cov 0.8.3 from the pinned nixpkgs revision
-- Rust `nightly-2026-03-21` with `llvm-tools-preview`
-- the `cargo-octet` library with all features
-- line, branch, function, and region counts; the fixed arguments pass `--branch` so cargo-llvm-cov measures branches
-- fixed offline arguments and bounded process limits
-- integer thresholds in basis points
-- equal-denominator and no-regression policies
-
-The checked profile identity is `b3:67ed0ffcd6a2d5a5561bb014fc99fa58a5234ed56b5a8a5cce52db722bca932c`.
-
-A native report with a zero branch total fails with a diagnostic that names `--branch`. Without that flag, cargo-llvm-cov reports no branch counts, and Octet cannot compute the required branch metric.
+Profile identity: `b3:67ed0ffcd6a2d5a5561bb014fc99fa58a5234ed56b5a8a5cce52db722bca932c`. The arguments include `--branch`; a zero branch total fails with a diagnostic naming that flag.
 
 ## Import
 
-Prepare a native current report, an accepted baseline report, and one bounded source-manifest file. Octet gives the source manifest a BLAKE3 identity.
+Supply native current/baseline reports and a bounded source manifest:
 
 ```console
 cargo octet evidence collect \
@@ -34,13 +24,11 @@ cargo octet evidence collect \
   --artifact-dir artifacts/coverage
 ```
 
-The first accepted baseline can be a native cargo-llvm-cov report. Octet wraps it with the selected profile and source-manifest identity.
-
-Use `coverage-current-envelope.json` as the accepted baseline for a later comparison. This envelope retains the original raw report text and collection identities.
+The first baseline may be a native report; Octet wraps it with profile and source-manifest identities. For later comparisons, retain `coverage-current-envelope.json`, which includes raw report text and collection identities.
 
 ## Run
 
-Use `--run` instead of `--input` to operate the pinned provider. Do not supply both options.
+Replace `--input` with `--run`:
 
 ```console
 cargo octet evidence collect \
@@ -54,48 +42,18 @@ cargo octet evidence collect \
   --artifact-dir artifacts/coverage
 ```
 
-The run uses Bounded Exec from `OnixResearch/bounded-exec` at revision `44eb74eb639194665ee820562d5b2ce2c3ff6a94`. The owner-authorized reuse covers the bounded process mechanism only.
-
-The shell clears the child environment. The Nix composition supplies the exact Cargo program, provider path, vendor configuration, and runtime library path.
-
-Octet rejects `--command`. The profile owns all cargo-llvm-cov arguments.
+The shell uses Bounded Exec at `44eb74eb639194665ee820562d5b2ce2c3ff6a94`, solely for bounded process execution. It clears the environment; Nix supplies exact Cargo/provider paths, vendor configuration, and runtime libraries. The profile owns argv; `--command` is rejected.
 
 ## Comparison
 
-Octet reads native covered and total counts. It ignores producer percentages when it makes policy decisions.
+Accepted `llvm.coverage.json.export` versions are `2.0.1` and `3.1.0`; the pinned provider emits `3.1.0`. Decisions use native counts, ignoring producer percentages. Display percentages floor integer basis points; threshold/regression decisions use exact cross multiplication.
 
-Octet accepts `llvm.coverage.json.export` reports with export version `2.0.1` or `3.1.0`. cargo-llvm-cov 0.8.3 with the pinned Rust nightly emits `3.1.0`. Octet rejects other export versions.
-
-The core calculates display percentages with integer basis points and floor rounding. Threshold and regression decisions use exact cross multiplication.
-
-The baseline and current reports must match these identities:
-
-- profile
-- provider closure
-- Rust toolchain
-- LLVM tools component
-- source scope
-- path policy
-- source identity
-
-The selected denominator policy requires equal totals. A denominator change fails and remains visible in the comparison receipt.
+Baseline/current must match profile, provider closure, Rust toolchain, LLVM component, source scope, path policy, and source identity. Changed denominators fail and remain visible.
 
 ## Artifacts
 
-The evidence bundle contains these additional files:
-
-- `coverage-source-manifest.txt`
-- `coverage-current-native.json`
-- `coverage-current-envelope.json`
-- `coverage-baseline-envelope.json`
-- `coverage-comparison.json`
-
-The receipt and provenance records bind each file with BLAKE3. Artifact validation remeasures the bundle files and recalculates the comparison projection.
+The bundle adds `coverage-source-manifest.txt`, `coverage-current-native.json`, `coverage-current-envelope.json`, `coverage-baseline-envelope.json`, and `coverage-comparison.json`. Receipts/provenance bind their BLAKE3 identities; validation remeasures bytes and recalculates the comparison.
 
 ## Non-claims
 
-Coverage counts show instrumented execution only. They do not prove behavioral correctness, path correctness, test completeness, or formal proof.
-
-The source-manifest identity binds supplied bytes only. It does not prove that the manifest includes all source files.
-
-The receipt does not prove whole-program correctness or release eligibility.
+Counts establish instrumented execution, not behavioral/path correctness, test completeness, formal proof, whole-program correctness, or release eligibility. The source-manifest hash binds supplied bytes without establishing that every source file is included.

@@ -186,6 +186,13 @@ repinned to rewritten marketing text. Onboarding acceptance remains the actual
 packaged denied-division, guarded-fix, original-artifact verification, and
 tampered-copy rejection path, not the presence of particular sentences.
 
+## 2026-11-30: Documentation cleanup
+
+Shortened the consumer, policy, proof, review, and release guides; added a
+[documentation index](docs/README.md). Removed repeated claims and receipt
+histories, corrected stale setup/status details, and retained command examples,
+configuration contracts, lint tables, and recorded evidence.
+
 ## 2026-11-22: Location-independent proof-deck evidence
 
 `cargo octet requirements check` and `requirements verify` accept
@@ -485,7 +492,7 @@ still needs review.
 Public distribution remains blocked on imported standards-prose permission
 and anonymous access to exact dependency sources. Maintainers must also finish
 the final history/privacy and binary-closure reviews in the
-[release checklist](docs/release-candidate.md#public-export-and-development-repository-prerequisites).
+[release checklist](docs/release-candidate.md#legal-history-and-distribution-limits).
 
 ## 2026-11-09: Optional binary debug-map evidence rail
 

@@ -1,34 +1,14 @@
 # Benchmark evidence
 
-Octet provides an optional `benchmark-evidence` rail. The rail records performance, resource, and diagnostic-signal evidence.
-
-The rail is not part of starter `cargo octet check`. It does not grant arbitrary command, environment, workspace, or network authority.
+The optional `benchmark-evidence` rail records performance, resource, and diagnostic-signal observations. It is separate from starter `cargo octet check`.
 
 ## Checked profile
 
-Edit `standards/benchmark/profiles.ncl` to change the checked policy. Generate `standards/benchmark/profiles.json` from that Nickel source.
+Edit `standards/benchmark/profiles.ncl` and regenerate `profiles.json`. Every import or run requires `--profile octet-metadata-benchmark` and its `--config`; missing or unknown profiles fail before writing artifacts.
 
-The checked profile binds these facts:
-
-- provider and Rust toolchain identities
-- workload and source-state identities
-- fixed command IDs and argument arrays
-- cold, warm, no-change, and incremental modes
-- environment identities
-- sample and artifact limits
-- synthetic and immutable cross-project corpus boundaries
-- practical and uncertainty thresholds
-- required metrics and non-claims
-
-The runner maps `cargo-metadata-no-deps` to one fixed argument array. It rejects free-form `--command` text.
-
-Workspace membership, a target name, or an operating-system label grants no extra authority.
-
-Every `benchmark-evidence` import or run must name this checked profile with `--profile octet-metadata-benchmark` and its `--config`. A missing or unknown profile is refused before any artifact is written.
+The profile fixes provider/toolchain, workload/source, command/argv, environment, cache mode, corpus, sample/artifact limits, thresholds, required metrics, and non-claims. `cargo-metadata-no-deps` maps to fixed arguments; free-form `--command` is rejected. Workspace membership or target names grant no additional execution, environment, or network authority.
 
 ## Import a complete suite
-
-Use one complete typed input for performance, allocation, copy-site, and signal evidence:
 
 ```bash
 cargo octet evidence collect \
@@ -40,21 +20,11 @@ cargo octet evidence collect \
   --artifact-dir artifacts/benchmark-evidence
 ```
 
-The input uses schema `octet-benchmark-input/v1`. It contains these parts:
-
-- baseline and candidate run sets
-- instrumented allocation observations
-- LLVM copy-site observations
-- an independently adjudicated signal oracle
-- observed findings
-- optional public claims
-- one bounded process-log identity
-
-Import mode rejects separate baseline and external-report arguments. This rule prevents ambiguous parent selection.
+`octet-benchmark-input/v1` contains baseline/candidate run sets, allocation observations, LLVM copy-site observations, an independent signal oracle, observed findings, optional public claims, and one bounded process-log identity. Import rejects separate baseline and external-report arguments to avoid ambiguous parents.
 
 ## Run the performance workload
 
-Run mode requires one accepted baseline run set:
+Run mode requires an accepted baseline:
 
 ```bash
 OCTET_BENCHMARK_CARGO=/nix/store/.../bin/cargo \
@@ -74,94 +44,53 @@ cargo octet evidence collect \
   --artifact-dir artifacts/benchmark-evidence
 ```
 
-Run mode uses `bounded-exec` with a clear environment and process-group teardown. It records every selected sample and its outcome.
+Bounded Exec clears the child environment and tears down the process group. Execution requires explicit kernel, CPU, governor, load, toolchain, Nix closure, host, and isolation facts. Every sample and outcome is retained, including failures, timeouts, limits, and cancellations.
 
-The shell records explicit kernel, CPU, governor, load, toolchain, Nix closure, host, and isolation facts. Missing facts stop production execution.
-
-A failed, timed-out, limited, or cancelled sample remains visible. It cannot silently enter a passing summary.
-
-The current shell records wall duration and output bytes. CPU duration and peak memory remain unsupported instead of receiving estimated values.
-
-Run mode reads the profile-owned allocation and LLVM paths after command execution. Supply a complete typed import when signal-oracle inputs are required.
+The shell measures wall duration and output bytes. CPU duration and peak memory are unsupported. It reads profile-owned allocation and LLVM paths after execution; use a complete typed import for signal-oracle inputs.
 
 ## Cache and source modes
 
-Cold mode resets its dedicated cache before each measured sample.
+| Mode | Behavior |
+| --- | --- |
+| Cold | Reset the dedicated cache before each measured sample. |
+| Warm | Run one unmeasured preparation, then the declared samples. |
+| No-change | Bind one exact source state without changing it. |
+| Incremental | Measure an already prepared source state; Octet does not edit it. |
 
-Warm mode performs one unmeasured preparation run. It then records the declared samples.
-
-No-change mode records one exact source-state identity without source mutation.
-
-Incremental mode measures an already prepared source state. The shell does not edit source to create that state.
-
-Results from different modes are incomparable.
+Different modes are incomparable.
 
 ## Performance comparison
 
-The pure core computes a median from retained successful samples. It does not delete outliers.
+The core takes the median of retained successful samples without removing outliers:
 
-The result is one of:
-
-- `improved`
-- `stable`
-- `regressed`
-- `inconclusive`
-- `incomparable`
-
-A comparison becomes incomparable when a required workload, command, mode, source, or environment identity differs.
-
-A comparison becomes inconclusive when samples fail, sample counts are too small, or observed spread exceeds the uncertainty policy.
-
-A small numerical difference remains stable until it crosses the practical threshold.
+| Result | Condition |
+| --- | --- |
+| `incomparable` | Required workload, command, mode, source, or environment identities differ. |
+| `inconclusive` | Samples fail, counts are too small, or spread exceeds the uncertainty policy. |
+| `stable` | The difference stays within the practical threshold. |
+| `improved` / `regressed` | A comparable difference crosses that threshold. |
 
 ## Allocation observations
 
-Allocation evidence applies only between declared interval markers. Each observation binds the allocator instrumentation, workload, interval, and scope.
-
-A zero-allocation claim fails when the selected interval reports an allocation event or allocated byte.
-
-Allocation evidence does not describe code outside the selected interval or instrumented build.
+Each observation binds allocator instrumentation, workload, interval markers, and scope. A zero-allocation claim fails on any allocation event or allocated byte within that interval; it says nothing about other intervals or builds.
 
 ## LLVM copy-site census
 
-The copy scanner reads one bounded capability-relative LLVM artifact. It records each `call` or `invoke` of an `llvm.memcpy` intrinsic and its compiler, target, and optimization identities. Intrinsic declarations are not copy sites.
-
-A constant length remains an exact constant only when the length operand is a decimal literal. A variable or unresolved length, such as `%5`, `%_7`, or `%src.1`, remains `unknown`.
-
-Static copy sites are not runtime copy counts. Octet does not convert unknown lengths to zero.
+The scanner reads a bounded capability-relative LLVM artifact and records `call`/`invoke` sites for `llvm.memcpy`, with compiler, target, and optimization identities. Declarations are excluded. Only decimal literal lengths are exact; unresolved operands remain `unknown`. Static sites are not runtime counts.
 
 ## Signal oracle
 
-The profile binds one synthetic corpus and one immutable Bounded Exec selection. Neither corpus represents all Rust projects or defects.
-
-The signal oracle is independent from Octet output. Each record binds these facts:
-
-- case and source identities
-- expected lint and location class
-- expected outcome
-- reviewer role and rationale
-
-The pure alignment core reports true positives, false positives, false negatives, expected suppressions, unexpected suppressions, and inconclusive cases.
-
-Duplicate, contradictory, stale, or incomplete oracle records fail before metrics are calculated.
+The checked corpus combines synthetic cases and an immutable Bounded Exec selection. Independent oracle rows bind case/source identities, expected lint/location/outcome, and reviewer role/rationale. Duplicate, contradictory, stale, or incomplete rows fail before alignment computes true/false positives, false negatives, expected/unexpected suppressions, and inconclusive cases.
 
 ## Cross-tool experiment
 
-The performance comparator above remains the only same-command comparison rail. A separate opt-in experiment compares predeclared architecture, assurance, and adoption tasks across tools. It never relaxes the equal-argument performance rule.
+`standards/benchmark/experiment-profiles.ncl` and its generated JSON define a separate opt-in architecture, assurance, and adoption comparison. The performance rail still requires equal commands and arguments.
 
-The checked contract lives in `standards/benchmark/experiment-profiles.ncl` and its generated `standards/benchmark/experiment-profiles.json`. The profile freezes, before candidate output is read:
+Before reading candidate output, the profile fixes tasks/applicability, corpora, expected outcomes and reviewers, tool/source/configuration pins, adoption/sample plans, dependency differences, unavailable metrics, and negative controls.
 
-- the task list and task-to-tool applicability matrix
-- the compiling architecture corpus in `standards/benchmark/corpus/`
-- the assurance corpus in `standards/benchmark/assurance/`
-- expected outcomes, reviewer roles, and rationale for every case
-- tool versions, source pins, configuration pins, and setup sources
-- adoption targets, sample plan, dependency differences, and unavailable metrics
-- the required negative controls and the bounded-coverage non-claim
+The compiling architecture corpus in `standards/benchmark/corpus/` covers dependency boundaries, reexports/aliases, macros, conditional compilation, trait/method references, workspace binaries, and empty scope, with compliant and violating variants. `standards/benchmark/assurance/` covers stale evidence, changed policy, missing execution, invalid proof/source linkage, and a valid control.
 
-The corpus covers dependency boundaries, reexports and aliases, macro expansion, conditional compilation, trait and method references, workspace binary targets, and an empty selected scope. Each architecture task has compliant and violating variants; disputed and empty-scope cases stay explicit and are excluded from precision and recall. The assurance corpus covers stale evidence, changed policy, missing execution, and invalid proof/source linkage, plus one valid control.
-
-Evaluate a retained observation file:
+Evaluate retained observations:
 
 ```bash
 cargo octet benchmark experiment \
@@ -170,7 +99,7 @@ cargo octet benchmark experiment \
   --artifact-dir artifacts/benchmark-experiment
 ```
 
-Probe available executables, run bounded adoption commands, and retain the results:
+Probe tools and run declared adoption commands:
 
 ```bash
 cargo octet benchmark experiment \
@@ -180,15 +109,9 @@ cargo octet benchmark experiment \
   --artifact-dir artifacts/benchmark-experiment
 ```
 
-Recorded and execute modes share the same result DTOs. `--execute` probes each declared executable, records unavailable tools as `unavailable` or `unsupported`, and runs only declared adoption commands. A missing executable never becomes clean evidence. Finding extraction is not inferred from a probe: execute-mode case observations stay `unparsed` until a reviewed parser is supplied.
+Execute mode retains missing tools as `unavailable` or `unsupported`. Case observations remain `unparsed` until a reviewed finding parser exists. Both modes use the same result DTOs.
 
-The evaluator writes one machine artifact and one source-linked report:
-
-- `standards/benchmark/benchmark-experiment.json`
-- `standards/benchmark/benchmark-experiment-report.md`
-- retained input: `standards/benchmark/benchmark-experiment-observations.json`
-
-Verify a retained artifact without rerunning any tool:
+The shipped outputs are `standards/benchmark/benchmark-experiment.json` and `benchmark-experiment-report.md`, with retained input `benchmark-experiment-observations.json`. Verify without rerunning tools:
 
 ```bash
 cargo octet benchmark experiment \
@@ -196,39 +119,25 @@ cargo octet benchmark experiment \
   --artifact standards/benchmark/benchmark-experiment.json
 ```
 
-The artifact binds the embedded profile identity, the retained observations, the derived architecture and assurance metrics, the adoption summary, the measurement provenance, and every negative-control record. Verification recomputes the derived comparison from the retained inputs and rejects stale observation, adoption, derived, or control identities. It rejects a noncompiling violation counted as detection, a renamed or stale oracle, a hidden scope difference, a dropped timeout, stale results, a hidden toolchain or cache difference, an unsupported case counted as clean, and a bounded corpus presented as complete Rust coverage.
+Verification recomputes comparisons from the bound profile and observations, including adoption, provenance, and every negative control. It rejects stale identities, renamed or stale oracles, noncompiling violations counted as detections, hidden scope/toolchain/cache differences, dropped timeouts, unsupported cases counted as clean, and claims of complete Rust coverage.
 
-Precision and recall are computed only on declared comparable subsets. Unsupported, unavailable, timed-out, failed, unparsed, disputed, incomparable, and empty-scope cases are retained but excluded from those denominators. Architecture results, assurance results, and adoption costs remain separate result sets.
+Precision and recall use only declared comparable subsets. Unsupported, unavailable, timed-out, failed, unparsed, disputed, incomparable, and empty-scope cases remain visible outside those denominators. Architecture, assurance, and adoption results stay separate.
 
-The shipped artifact is generated by the ignored `regenerate_experiment_artifacts` test. Its architecture and assurance observations are deterministic recorded fixtures. If clippy is available in the generating environment, the clean-consumer adoption rows are real bounded local measurements; otherwise those rows stay unavailable and the artifact says so. Semgrep, CodeQL, cargo-pup, ArchUnitRust, cargo-vet, and an unusable cargo-deny are recorded as unavailable in the fixture environment. The immutable real-consumer selection is `bounded-exec@44eb74eb`; it is not checked out here, so no real-consumer timing is invented.
-
-The experiment is bounded fixture evidence. It does not prove universal detection, complete Rust coverage, correctness, or release eligibility.
+The ignored `regenerate_experiment_artifacts` test generates the shipped artifact. Architecture and assurance observations are deterministic fixtures. Clean-consumer Clippy adoption rows are bounded local measurements when Clippy is available; otherwise they are marked unavailable. Semgrep, CodeQL, cargo-pup, ArchUnitRust, cargo-vet, and unusable cargo-deny were unavailable in the fixture environment. `bounded-exec@44eb74eb` is the immutable real-consumer selection; it is not checked out here and has no measured timing.
 
 ## Artifacts and replay
 
-A successful collection writes these additional artifacts:
+Collection writes `benchmark-baseline-samples.json`, `benchmark-candidate-samples.json`, `benchmark-allocations.json`, `benchmark-copy-sites.json`, `benchmark-signal-oracle.json`, `benchmark-signal-findings.json`, and `benchmark-projection.json`.
 
-- `benchmark-baseline-samples.json`
-- `benchmark-candidate-samples.json`
-- `benchmark-allocations.json`
-- `benchmark-copy-sites.json`
-- `benchmark-signal-oracle.json`
-- `benchmark-signal-findings.json`
-- `benchmark-projection.json`
-
-The receipt binds every artifact with BLAKE3. Provenance records link the projection to all six raw parents.
-
-`cargo octet artifact verify` remeasures the published artifacts and rejects stale links. It also parses the retained baseline, candidate, allocation, copy-site, oracle, and finding bytes and reproduces the receipt projection from them and the checked profile. A sample, resource observation, signal input, or projection that no longer reproduces its receipt fails with an identity or reproduction diagnostic.
+The receipt binds their BLAKE3 identities; provenance links the projection to its six raw parents. `cargo octet artifact verify` remeasures the bytes and reproduces the projection from those parents and the checked profile. Stale links or unreproducible observations fail verification.
 
 ## Public claims
 
-A public metric must bind the projection identity, corpus, environment, sample range, and interpretation boundary.
-
-A claim with a stale projection identity fails validation. A result for one selected corpus cannot represent all Rust projects or defects.
+A public metric must bind its projection identity, corpus, environment, sample range, and interpretation boundary. Stale projection identities fail validation.
 
 ## Evidence boundary
 
 <!-- r[impl octet.benchmark_evidence.boundary] -->
 <!-- r[impl octet.benchmark_evidence.public_claims] -->
 
-Benchmark receipts use `transcript_assertion` evidence. They do not prove correctness, universal performance, corpus representativeness, formal proof, whole-program behavior, or release eligibility.
+Receipts are `transcript_assertion` evidence for the selected samples and corpus. They establish neither universal performance nor corpus representativeness, formal proof, whole-program correctness, or release eligibility.

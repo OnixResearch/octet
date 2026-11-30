@@ -1,24 +1,33 @@
 # API contract rail
 
-Octet adapts Oxide API tooling patterns as reference-only inputs for machine-contract evidence. The rail keeps Octet's source of truth explicit: runtime receipts and command JSON come from Rust DTOs, human-composed policy/config remains Nickel-authored or Nickel-exported, standards outputs name their checker, and external schemas are review inputs with declared boundaries.
+This rail checks machine-contract evidence. Rust DTOs own runtime receipts and
+command JSON; Nickel owns human-authored policy/config. External schemas and
+other projects' tooling remain reference inputs.
 
 ## Reference inventory
 
-| Reference | Use in Octet | Boundary |
-| --- | --- | --- |
-| Dropshot | explicit typed service/API surfaces and generated OpenAPI documents | reference only; no hidden middleware authority is imported |
-| Progenitor | generated-client fixture pattern | client success proves contract consumption only |
-| Typify | schema/Rust interop pattern | external schema inputs need declared source boundaries; Octet DTOs remain authoritative |
-| Drift | compatibility diff pattern | diff output is review evidence, not release authorization |
-| openapi-lint | contract linting pattern | lint success does not prove service behavior |
-| dropshot-api-manager | managed promotion workflow pattern | Octet/Cairn gates remain the promotion authority |
+| Reference | Pattern used |
+| --- | --- |
+| Dropshot | typed API surfaces and generated OpenAPI |
+| Progenitor | generated-client fixtures |
+| Typify | schema/Rust interoperability |
+| Drift | compatibility diffs |
+| openapi-lint | contract linting |
+| dropshot-api-manager | managed promotion workflows |
+
+These references grant no source-of-truth or promotion authority. Octet/Cairn gates
+retain their own decisions.
 
 ## Compatibility classes
 
-- `additive`: optional fields or supported non-breaking additions accepted by policy.
-- `deprecated`: retained fields or aliases with a documented retirement path.
-- `breaking`: removed required fields or tightened requirements; fails closed without an explicit change record.
-- `malformed`: hidden source authority, missing supported claim, or missing non-claim boundary.
-- `unsupported`: a generator, schema dialect, or fixture profile outside the declared rail.
+| Class | Meaning |
+| --- | --- |
+| `additive` | policy-accepted optional fields or other supported additions |
+| `deprecated` | retained fields/aliases with a retirement path |
+| `breaking` | removed required fields or tightened requirements; needs an explicit change record |
+| `malformed` | hidden source authority or missing claim/non-claim boundary |
+| `unsupported` | generator, dialect, or fixture outside the declared profile |
 
-Generated-client fixtures must carry the non-claim: generated client success proves contract consumption only, not API behavior correctness. Passing this rail does not prove service correctness, evidence truth, release eligibility, behavioral compatibility, or exhaustive API coverage.
+Generated-client fixtures must state: generated client success proves contract
+consumption only, not API behavior correctness. Rail success does not establish
+service behavior, evidence truth, exhaustive coverage, or release eligibility.
