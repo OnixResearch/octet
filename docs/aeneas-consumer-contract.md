@@ -2,59 +2,35 @@
 
 <!-- r[impl octet.aeneas_consumer_contract.boundaries] -->
 
-This contract lets an external Rust project use the pinned Octet Aeneas rail.
-It keeps provider authority and consumer authority separate.
-
-The checked profile is:
-
-- `standards/proof-rails/aeneas-lean/consumer-profile.ncl`
-- `standards/proof-rails/aeneas-lean/generated/consumer-profile.json`
-- profile identity `b3:62bb3c01a2037eef1410e35d3902d73fb5e7439e8856d721d0823e14c0af4879`
+Use this contract to check selected external Rust source with Octet's pinned
+Aeneas provider. The profile is authored in
+`standards/proof-rails/aeneas-lean/consumer-profile.ncl`, exported to
+`standards/proof-rails/aeneas-lean/generated/consumer-profile.json`, and identified
+by `b3:62bb3c01a2037eef1410e35d3902d73fb5e7439e8856d721d0823e14c0af4879`.
 
 ## Scope
 
-The contract binds these inputs:
+The binding covers the provider/compatibility matrix; exact source, selected
+item and span; LLBC, translation manifest and generated Lean; maintained theorem
+and requirement; resource policy and trust closure. Charon's transient `def_id`
+is an observation, not durable identity.
 
-1. The exact provider profile and compatibility matrix.
-2. One exact Rust source file and selected item.
-3. The selected item span and durable source identity.
-4. The LLBC output, translation manifest, and generated Lean source.
-5. One maintained theorem and its requirement mapping.
-6. The declared resource policy, trust closure, and non-claims.
-
-A transient Charon `def_id` is recorded as an observation. It is not part of the
-durable item identity.
-
-The contract does not prove:
-
-- Aeneas or Charon translation soundness.
-- Lean or verifier soundness.
-- Whole-program correctness.
-- Semantic equivalence outside the named theorem.
-- Release eligibility.
+A passing receipt proves the named theorem over its generated model. It does
+not prove translation/verifier soundness, whole-program correctness, semantic
+equivalence outside that theorem, or release eligibility.
 
 ## Use the checked profile
 
-Pin an immutable Octet revision. Do not discover an ambient sibling checkout.
-Export Octet policy artifacts from that pinned revision:
+Pin an immutable Octet revision and export its policy artifacts:
 
 ```console
 nix run .#octet-policy-artifacts -- artifacts/policy
 ```
 
-A selected consumer keeps these files in one project root:
-
-```text
-Cargo.toml
-src/lib.rs
-Theorem.lean
-```
-
-The checked fixture is at:
-
-`standards/proof-rails/aeneas-lean/fixtures/external-consumer/`
-
-Run its exact rail with the pinned provider closure:
+The checked fixture at
+`standards/proof-rails/aeneas-lean/fixtures/external-consumer/` contains
+`Cargo.toml`, `src/lib.rs`, and `Theorem.lean` in one project root. Run its rail
+with the pinned provider closure:
 
 ```console
 cargo octet prove \
@@ -65,156 +41,90 @@ cargo octet prove \
 cargo octet artifact verify --artifact-dir artifacts/aeneas-consumer
 ```
 
-The proof receipt contains a typed `consumer` binding. The binding includes the
-profile, provider, source, item, generated stages, theorem, requirement, resource
-policy, trust closure, outcome, and receipt identity.
+The receipt's typed `consumer` field binds all selected inputs, stages, outcome,
+and receipt identity.
 
 ## Outcomes
 
-The contract uses three closed outcomes:
+| Outcome | Meaning |
+| --- | --- |
+| `supported` | Exact bindings match and the named theorem passes |
+| `blocked` | A required capability or compatibility condition is absent; the blocker is complete |
+| `failed` | Execution or contract checking failed |
 
-- `supported`: all exact bindings match and the named theorem passes.
-- `blocked`: a required provider capability or compatibility condition is absent.
-- `failed`: execution completed but the theorem or checked contract failed.
-
-A blocked result is not a successful proof. An incomplete blocker is invalid.
-A failed result is not a blocked result.
+A blocker is neither a successful proof nor a substitute label for failure.
 
 ## Reject drift
 
-The checker rejects these changes:
-
-- Provider profile or compatibility-matrix substitution.
-- Source, selected-item, span, or theorem changes.
-- Path escape or symbolic-link substitution.
-- Ambiguous selected-item matches.
-- Missing LLBC, translation, generated Lean, or theorem bindings.
-- Resource-policy or environment-allowlist drift.
-- Empty trust boundaries or non-claims.
-- Unknown Nickel or JSON fields.
-- Receipt identity or stage-artifact tampering.
-
-Review each provider or profile upgrade as a new cohort. Run the compatibility
-matrix and regenerate the consumer profile. Do not update one identity alone.
+Validation rejects substituted profiles, sources, items, spans, or theorems;
+path escapes and symlinks; ambiguous selection; missing or tampered stage
+bindings; resource/environment drift; empty trust/non-claim fields; unknown
+fields; and receipt tampering. Upgrade the full reviewed cohort, rerun its
+compatibility matrix, and regenerate profiles together.
 
 ## Ownership and deferred translators
 
-Octet owns the consumer rail, execution policy, and receipt construction.
-The consumer owns theorem intent, requirement mapping, and theorem campaigns.
-Trellis owns reusable verified logic and its proof corpus when a consumer uses it.
-A Trellis proof does not gain Octet consumer-proof authority without an Octet rerun.
-
-Valence owns evidence identity and linkage. Mantle owns bounded build evidence.
-Cairn owns lifecycle gates and release-readiness decisions. Workspace membership
-does not transfer authority between these owners.
-
-Eurydice and Scylla remain deferred translation references. This consumer
-contract does not execute them or claim compatibility with their outputs.
+Octet owns execution and receipts. Consumers own theorem intent and requirement
+mapping. Trellis proofs require an Octet rerun for Octet consumer-proof authority.
+Valence owns evidence linkage, Mantle build evidence, and Cairn lifecycle gates.
+Eurydice and Scylla are deferred; this contract does not execute them.
 
 ## Downstream profiles
 
-A downstream project can define another closed Nickel profile with the same
-contracts. Load its exact exported bytes with `aeneas_consumer::load_profile`.
-Pass the returned measured identity to `build_binding` and
-`validate_receipt_against`.
-
-The profile must select its own source paths, items, theorems, requirements,
-resource limits, trust boundaries, and non-claims.
-
-Octet does not infer these declarations from repository membership. It does not
-grant proof authority because a project uses the same workspace or provider.
+A consumer may supply a closed Nickel profile declaring its own source, item,
+theorem, requirement, resource limits, and trust boundaries. Load the exact
+export with `aeneas_consumer::load_profile`; pass its measured identity to
+`build_binding` and `validate_receipt_against`. Workspace membership grants no
+additional authority.
 
 ## Mantle producer handoff
 
-Octet owns the executable handoff in
 `standards/proof-rails/aeneas-lean/mantle-job.ncl`
-(`octet-mantle-producer-job/v1`). It selects this existing consumer/provider
-profile and reviewed external-fixture rail, their resource bounds, exact
-commands, denied-network execution and output contract. It introduces no
-alternative theorem admission policy. This selected Lean rail has no SMT solver.
+(`octet-mantle-producer-job/v1`) selects the existing external fixture, provider,
+commands, bounds, denied-network execution, and output contract. This Lean rail
+uses no SMT solver.
 
-`checks.x86_64-linux.mantle-producer-export` exercises ordinary graph admission
-and exports this typed job with the pinned Nickel evaluator. It does not execute
-the proof. The existing `aeneas-consumer-contract` check also checks generated
-consumer-profile freshness against its Nickel source.
+- `checks.x86_64-linux.mantle-producer-export` validates and exports the job;
+  it does not execute proof work.
+- `checks.x86_64-linux.aeneas-consumer-contract` checks profile freshness.
+- `packages.x86_64-linux.octet-mantle-aeneas-consumer-job` executes `prove` and
+  artifact verification, requires successful owner verification, and preserves
+  original reports, envelope, and payload. Cached results retain their original
+  acceptance; they are not fresh proof runs.
 
-`packages.x86_64-linux.octet-mantle-aeneas-consumer-job` realizes that contract
-as an ordinary derivation: it runs actual `cargo-octet prove` and
-`cargo-octet artifact verify`, requires successful owner verification, and
-preserves the original report, envelope and full artifact payload tree. Cached
-output bytes record their original acceptance; reuse is not fresh proof work.
+Failures retain stage/exit details, original logs and receipts in the build log
+and `$TMPDIR/producer-diagnostics`. Use `nix build --keep-failed -L` to retain
+that directory. Failure diagnostics are not admitted output.
 
-The producer fails closed at each stage. On failure it prints the stage and
-original exit status, emitted producer/verification reports, and original proof
-stdout, stderr and receipts into the Nix build log. It also copies original
-reports and the artifact tree to `$TMPDIR/producer-diagnostics` before failed
-output cleanup. Use `nix build --keep-failed -L` for a diagnostic execution and
-retain that directory from Nix's reported failed build directory. These bytes
-are failure diagnostics, not an admitted output, a reconstructed receipt or
-evidence of a successful proof. The consumer-profile byte comparison and both
-owner verification predicates remain mandatory.
+The job caps CPU affinity at 32 CPUs, further limited by positive
+`NIX_BUILD_CORES` and inherited affinity. Zero means all available CPUs, still
+subject to the cap. `taskset` preserves sparse CPU lists. Aeneas's OCaml runtime
+uses affinity to size workers; this caps the CPU recommendation, not total
+threads. The restricted `PATH` includes pinned `stdenv.cc` for Lean native
+compilation. These are explicit closure inputs, not host-tool fallbacks.
 
-The job declares `limits.cores = 32` and restricts the builder to the first
-32 CPUs in its inherited allowed CPU list, or fewer when positive
-`NIX_BUILD_CORES` or the inherited list is smaller. Nix's zero-core setting
-means all available cores; the job's explicit 32-CPU cap still applies.
-Linux `taskset` applies this affinity before producer execution, and the
-unchanged network sandbox and provider processes inherit it. Sparse CPU lists
-are preserved rather than assuming CPUs start at zero or broadening affinity.
+Acquisition through `tools/mantle-producer/export.py` requires exact committed
+`--revision`, immutable `--flake`, and explicit `--graph-format`. It verifies
+its own bytes and reads the job/imports from the locked source; no mutable
+`--root` override is accepted.
 
-This is necessary because pinned Aeneas creates its worker pool from OCaml
-5.2.1's `Domain.recommended_domain_count`, which reads CPU affinity rather than
-`NIX_BUILD_CORES`. Unbounded host-wide recommendations caused an observed
-`Failure "failed to allocate domain"` before translation completed. The pinned
-runtime has no domain-count environment override. The cap bounds allocated CPUs
-and the worker recommendation, not total domains or threads: Domainslib workers
-are additional to the main domain. No `-sequential` argument, provider/profile
-identity change, theorem substitution or proof-isolation relaxation is used.
-
-The restricted producer `PATH` includes the pinned Nixpkgs `stdenv.cc` wrapper.
-Lean's native compilation invokes `cc`; a Rust-only tool path caused the actual
-external consumer build to fail with `could not execute external process 'cc'`.
-The compiler is an explicit job dependency in the ordinary derivation closure,
-not ambient host discovery or an added provider argument.
-
-`tools/mantle-producer/export.py --help` describes acquisition-only export. It
-requires `--revision` with the exact committed owner Git revision, an immutable
-`--flake`, and an explicit `--graph-format`. There is no mutable `--root`
-override. The exporter resolves the flake first, loads the Nickel job and all
-its imports from the locked source, checks that its own bytes match that source,
-and evaluates Nix's locked URL rather than resolving a mutable branch again.
-
-The Nickel job declares `tools.graph_formats`. Its wire contracts are separate:
-
-| Graph format | Original Nix wire shape |
+| Graph format | Required Nix wire shape |
 | --- | --- |
-| `nix-derivation-show-legacy` | Flat map of absolute `/nix/store/*.drv` paths; nodes contain absolute `inputDrvs` and `inputSrcs`. |
-| `nix-derivation-show-v4` | Top-level integer `version: 4` and `derivations` map keyed by store basenames; each node has integer `version: 4` and basename references in `inputs.drvs` and `inputs.srcs`. Each dependency selection has `outputs` and empty `dynamicOutputs`. |
+| `nix-derivation-show-legacy` | Flat absolute `.drv` map with absolute `inputDrvs` / `inputSrcs` |
+| `nix-derivation-show-v4` | Integer `version: 4`; basename-keyed `derivations`, per-node version 4, `inputs.drvs` / `inputs.srcs`, explicit outputs and empty `dynamicOutputs` |
 
-`--graph-format nix-derivation-show-v4` requires actual v4 output. It does not
-convert legacy output into v4 or downgrade v4 to legacy. A mismatched requested
-format, unknown/mixed version, missing root/source binding, incomplete recursive
-edge, or dynamic output fails closed before the destination is created.
-Consumers must implement the actual selected wire contract or refuse it; they
-must not hash-relabel reconstructed legacy derivations as original v4 identities.
-The graph's wire version is independent of the Octet job/profile/receipt schema
-versions and the Nix executable's release number.
+The exporter preserves original graph bytes. It rejects format/version
+mismatches, incomplete edges, missing root/source bindings, and dynamic outputs
+before creating the destination. Wire versions are independent of executable
+and Octet schema versions.
 
-Export retains exact `job.json`, `tool-closure.derivation-json.json`,
+Retained outputs are `job.json`, `tool-closure.derivation-json.json`,
 `flake-metadata.json`, `flake.lock`, `root-derivation`, `source-revision`, and
-all declared source objects under `source-payloads/`. Original graph bytes are
-never rewritten. `/nix/store/` is added to v4 basenames only to locate existing
-source objects for copying. Graph size, derivation/source count and source bytes
-are bounded. Acquisition does not build tools or execute a proof. Its
-`proof_executed: false` observation is not a proof outcome or external acceptance.
-The complete graph includes declared bootstrap/binary acquisition inputs; it
-does not claim source-only or seed-free bootstrap.
-
-Mantle may consume that frozen graph through its existing build/source/store
-boundaries and preserve Octet's full external acceptance report. Mantle does
-not gain profile, theorem, proof admission, signature trust or release authority
-by doing so. Real execution/replay evidence must identify the actual route;
-importing a prebuilt closure is not evidence of source-built tools.
+`source-payloads/`. Graph and source sizes are bounded. `/nix/store/` is added to
+v4 basenames only to locate copied source objects. Acquisition records
+`proof_executed: false`; it neither builds tools nor proves source-only or
+seed-free bootstrap. Mantle must preserve Octet's acceptance report and identify
+whether execution used built or imported closures.
 
 ## Final immutable-source verification
 
@@ -286,4 +196,3 @@ Record real commands, the immutable revision, original reports and artifact
 identities. A dry run, successful source export, passing graph fixtures, or
 reused closure alone is not fresh proof execution, Mantle acceptance,
 publication, or release approval.
-

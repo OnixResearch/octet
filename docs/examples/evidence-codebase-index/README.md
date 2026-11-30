@@ -1,13 +1,13 @@
 # Evidence codebase index example
 
-Build a deterministic local Octet-owned index over an existing `cargo octet check` bundle. The index goes under `target/`, outside the bundle that `cargo octet artifact verify` checks and outside any directory a later `--artifact-dir` scan reads:
+Build a local Octet-owned index from a lint-only `cargo octet check` bundle. The index goes under `target/`, outside the bundle that `cargo octet artifact verify` checks and outside any directory a later `--artifact-dir` scan reads:
 
 ```sh
 cargo octet check --output-format json --artifact-dir artifacts/octet
 cargo octet evidence-index codebase build --artifact artifacts/octet/results.jsonl --artifact artifacts/octet/provenance.jsonl --output target/octet-evidence-index/evidence-codebase-index.json
 ```
 
-A check with no findings writes an empty `results.jsonl`; drop that `--artifact` in that case, because strict mode reports an empty file as an unsupported artifact family.
+Drop the `results.jsonl` input when it is empty or comes from an architecture-enabled run: the index does not ingest empty files or the integrated architecture JSON object. Provenance can be indexed alone, with caveats for references to omitted files.
 
 Query by a stable identity:
 
@@ -21,6 +21,4 @@ Render a static review page from the same model:
 cargo octet evidence-index codebase html --index target/octet-evidence-index/evidence-codebase-index.json --output target/octet-evidence-index/evidence-codebase-index.html
 ```
 
-The generated index is Octet review and provenance infrastructure. It proves artifact identity and linkage only.
-
-It does not prove correctness, semantic equivalence, or standalone Valence release ownership.
+The index checks artifact identity and linkage. See the [guide](../../evidence-codebase-index.md) for supported families and strict/advisory behavior.

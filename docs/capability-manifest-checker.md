@@ -1,49 +1,40 @@
 # Capability manifest checker
 
-Octet capability manifests make effect authority reviewable without changing Rust syntax.
-The manifest is Nickel-authored in `standards/policies/registry.ncl`, validated by
-`standards/policies/contracts.ncl`, exported into deterministic checker artifacts,
-and consumed by `octet-standards` architecture checks.
+Declare effect authority in `standards/policies/registry.ncl`, validate it with
+`standards/policies/contracts.ncl`, and export it for architecture checks:
 
-A capability-api mechanism declares:
+```sh
+octet-standards check --family architecture
+```
 
-- enforcement mode: `strict` or `advisory`
-- scope classes: `core`, `shell`, `adapter`, `test`, `generated`, or `remote-execution`
-- capability families: `time`, `randomness`, `filesystem`, `network`, `process`,
-  `environment`, `secrets`, `remote-execution`, `unsafe-code`, `global-state`,
-  `concurrency`, `observability`, or `unknown`
-- direct platform-effect patterns forbidden in core scopes
-- injected traits or authority tokens accepted by core scopes
-- shell interpreters and deterministic handler artifacts with replay commands
+A capability-api mechanism declares `strict` or `advisory` enforcement, scope
+classes, capability families, forbidden core effects, accepted traits/tokens,
+shell interpreters, deterministic handlers, artifacts, and replay commands.
+The contracts define the accepted scope/family vocabulary.
 
-`octet-standards check --family architecture` emits normal diagnostics plus a
-`capability_reports` JSON field. Markdown output includes the same report under
-`## Capability Manifest Reports`. Each observation names the resolved scope,
-capability family, matched source shape, linked lint IDs, evidence tier, replay
-artifact, and whether the observation was accepted or diagnostic.
+JSON adds `capability_reports`; Markdown uses `Capability Manifest Reports`.
+Observations identify scope, capability, matched source shape, lint IDs, evidence
+tier, replay artifact, and acceptance/diagnostic status.
 
-Strict manifests fail closed when required core scopes, handler artifacts, replay
-commands, success-path coverage, or failure-path coverage are missing. Handler
-artifacts and replay commands pair with deterministic handlers by position:
-each handler needs its own entry in both lists, and a handler without one gets a
-diagnostic naming it rather than borrowing another handler's command. A handler
-artifact matches a checked source path exactly or on whole trailing path
-components, so `fixtures/legacy_tests/fs-handler.txt` does not satisfy
-`tests/fs-handler.txt`. Unknown scope classes and capability families, and
-strict manifests whose handler, artifact, and replay-command lists differ in
-length, are rejected by Nickel before exported JSON is consumed.
+Strict manifests require core scopes and success/failure handler evidence.
+Handlers, artifact paths, and replay commands pair by position and must have equal
+lengths. Paths match exactly or on whole trailing components:
+`fixtures/legacy_tests/fs-handler.txt` cannot satisfy `tests/fs-handler.txt`.
+Unknown scopes/families fail Nickel validation.
 
-A handler artifact shows success-path coverage when it contains one of the whole
-words or phrases `success`, `succeeds`, `ok`, or `happy path`, and failure-path
-coverage when it contains `failure`, `fails`, `error`, or `sad path` (ASCII
-case-insensitive). Markers inside longer words do not count, so `token` is not
-`ok` and `terror` is not `error`. Labelled lines such as
-`success path: fake clock returns deterministic millis` and
-`failure path: fake clock returns configured error` are the recommended form.
+Coverage markers are ASCII case-insensitive whole words/phrases:
+
+| Path | Accepted markers |
+| --- | --- |
+| success | `success`, `succeeds`, `ok`, `happy path` |
+| failure | `failure`, `fails`, `error`, `sad path` |
+
+Use labelled lines such as `success path: fake clock returns deterministic millis`
+and `failure path: fake clock returns configured error`. Substrings such as
+`token`/`terror` do not count as `ok`/`error`.
 
 ## Boundaries
 
-The checker validates declared policy and observed source shapes only. It does
-not add Rust effect types or ability syntax, does not infer transitive effects,
-does not prove whole-program purity, and does not prove complete runtime-effect
-absence or semantic correctness.
+The checker validates declared policy and observed source shapes. It does not
+infer transitive effects, add Rust effect types, or establish whole-program
+purity or runtime correctness.

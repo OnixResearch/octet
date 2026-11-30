@@ -1,20 +1,15 @@
 # Policy package customs gate
 
-The local customs gate checks policy/config/template/proof-rail/generated-contract packages before promotion.
+`octet-standards customs-gate` checks local policy packages before promotion. The [manifest contract](../standards/policy-packages/contracts.ncl) accepts `policy`, `profile`, `template`, `proof-rail`, `generated-contract`, and `contract` packages.
 
-A package manifest uses `standards/policy-packages/contracts.ncl` and declares package ID, kind, owner, source paths, generated artifacts, registry family IDs, generation and validation commands, fixtures, provenance, license notes, non-claims, and manual review actions. The gate rejects a `kind` outside the contract's `PackageKind` set: `policy`, `profile`, `template`, `proof-rail`, `generated-contract`, or `contract`.
+Declare ownership, source/generated paths, registry families, generation/validation commands, fixtures, provenance, license notes, claim limits, and manual review actions. The gate checks:
 
-`octet-standards customs-gate` validates the manifest against:
+- Registry coverage: `promotable` and `existing` packages need at least one family.
+- Positive and negative fixtures, plus checked-in source inventory.
+- Generated-artifact freshness. Promotable/existing packages other than `proof-rail` need a generated artifact or deterministic `nickel export` / `nickel-export-manifest` command.
+- Declared generation/validation commands are screened for remote-fetch patterns when `remote_fetches_allowed = false`. The gate does not execute or sandbox them.
+- No raw secrets in sources, fixtures, or generated artifacts.
 
-- registry coverage in `standards/policies/registry.ncl`; a `promotable` or `existing` package must name at least one registry family
-- positive and negative fixture coverage
-- generated artifact freshness through a BLAKE3 manifest; a `promotable` or `existing` `policy`, `profile`, `template`, `generated-contract`, or `contract` package must declare a generated artifact or a deterministic export generation command (`nickel export` or `nickel-export-manifest`)
-- checked-in source and fixture inventory
-- no remote fetches during validation
-- no raw secret material in package sources, positive and negative fixtures, or generated artifacts; a `secret_exclusion_rationale` excuses secret-shaped text only for `non-candidate` packages, so a package whose fixtures need secret-shaped text cannot be promoted
+The case-insensitive, line-based secret scan flags PEM private-key headers and credential keys followed by `=` or `:`. For example, `password="x"`, `client_secret = x`, and `{"api_key": "x"}` fail; `tokenizer` and `secretary` do not. A `secret_exclusion_rationale` can excuse secret-shaped text only for `non-candidate` packages.
 
-The secret scan is case-insensitive and line-based. It flags PEM private-key headers such as `-----BEGIN RSA PRIVATE KEY-----` or `-----BEGIN OPENSSH PRIVATE KEY-----`, and a credential key name (`password`, `passwd`, `token`, `secret`, `api_key`, `apikey`, or `private_key`) followed by optional quotes and whitespace and then `=` or `:`, so `password="x"`, `api_key = x`, and `{"api_key": "x"}` all fail. Longer names that end in a key name, such as `client_secret = x`, also fail; words such as `tokenizer` or `secretary` do not. The scan is a review aid and does not prove that a package holds no secrets.
-
-`standards/policy-packages/contracts.ncl` `PackageRules` mirrors the fixture, registry-family, and freshness-or-export coverage rules for promotable packages.
-
-The report is deterministic and local. Passing customs does not trust package authors, prove package safety, prove vulnerability freedom, or replace repository review.
+The deterministic report checks these declared obligations. Package review still needs to assess source trust, security, and licensing; the secret scan is not exhaustive.

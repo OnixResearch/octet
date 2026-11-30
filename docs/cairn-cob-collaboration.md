@@ -1,58 +1,45 @@
 # Cairn COB collaboration
 
-Octet can place one native Cairn change in Cairn's local signed Git COB format without joining a Radicle network. This is an operator-selected collaboration backend, not an Octet runtime dependency.
-
-Use Octet's packaged Cairn CLI with backend `radicle-cob.v1`, built from the corrected source identity recorded by the release cohort and both fixture manifests. The provider must admit genuine canonical Ed25519 `z6Mk…` creator/delegate identities without relabelling them as portable `actor:` labels. An arbitrary sibling executable or historical fixture producer is not a qualified substitute. Every command must name the lifecycle root and Git COB repository explicitly. Mutation commands additionally require an explicit OpenSSH Ed25519 keystore directory containing `radicle` and `radicle.pub`.
+Use Cairn's `radicle-cob.v1` backend to store native changes as signed Git COBs
+without joining a Radicle network. Build Octet's packaged provider with
+`nix build .#cairn`. Commands require explicit lifecycle roots and Git stores;
+mutations also require an OpenSSH Ed25519 keystore containing `radicle` and
+`radicle.pub`.
 
 ## Boundaries
 
-The provider:
-
-- reads native change artifacts from `.cairn/changes/<change>/`;
-- writes signed COB commits and namespaced refs to the selected Git repository;
-- embeds the creator and optional delegate keys immutably at object creation;
-- previews import, update, checkout, and resolution before mutation; and
-- reports conflicts without choosing a winner.
-
-The provider does **not** load Radicle profiles or identity documents, run a node, discover peers, seed, announce, connect, fetch, publish, synchronize, or prove convergence. Repository-local `user.name` and `user.email` supply Git display metadata only and grant no authority.
+The provider imports `.cairn/changes/<change>/`, writes signed commits/namespaced
+refs, and fixes creator/delegate keys at creation. It previews mutations and
+reports conflicts without choosing a winner. It does not discover peers, run a
+node, synchronize repositories, or prove convergence. Git display identity grants
+no authority; creators/delegates use canonical Ed25519 `z6Mk…` identities.
 
 ## Provider qualification
 
-Build the source-only Nix provider from this checkout with `nix build .#cairn`.
-The two fixture manifests must name that same immutable source revision before
-their observations can support a release candidate. Their capture helpers accept
-an explicit matching executable and `--cairn-source-revision`; the integrating
-owner qualifies that pairing before capture. Neither a caller-supplied revision
-string nor a successful local package build is itself source qualification.
+Use the exact provider source/executable pairing recorded by the release cohort
+and both fixture manifests. An arbitrary sibling binary, revision string, or
+successful build does not qualify that pairing.
 
-Fresh capture uses temporary external Ed25519 keys, a new parentless minimal Git
-base, current generated Octet policy bytes and native `.cairn/changes/` paths.
-It does not import quarantined Octet ancestry, patch historical receipts or sample
-new keys to force a convenient head order. Provider regression controls must
-retain malformed-key and unauthorized-actor negatives, ordinary same-basis
-conflict refusal, signature verification and exact complete resolution parents.
-
-Pending upstream validation, native lifecycle gates, owner approval, immutable
-source integration and downstream fixture checks remain release blockers; local
-signed observations do not discharge them.
-
+Fresh captures use temporary external keys, a new parentless Git base, current
+policy bytes, and native change paths. Preserve malformed-key and unauthorized
+actor controls, conflict refusal, signature checks, and complete resolution
+parents. Local observations do not replace upstream validation, lifecycle gates,
+owner approval, or downstream fixture checks.
 
 ## Prepare explicit local state
 
-Keep the signing key outside tracked source. The following example uses ignored `target/` paths and a separate bare store so Octet's primary `.git` refs remain unchanged:
+This disposable pilot keeps keys and a separate bare store under ignored
+`target/`. Use your production key-custody policy for non-disposable keys.
 
 ```sh
 mkdir -p target/cairn-cob/keys
 chmod 700 target/cairn-cob/keys
 ssh-keygen -q -t ed25519 -N '' -C octet-cob -f target/cairn-cob/keys/radicle
-
 git clone --bare --no-local . target/cairn-cob/store.git
 git --git-dir=target/cairn-cob/store.git remote remove origin
 git --git-dir=target/cairn-cob/store.git config user.name 'Octet COB Operator'
 git --git-dir=target/cairn-cob/store.git config user.email 'cob@octet.invalid'
 ```
-
-An unencrypted key is suitable only for a disposable local pilot. Production operators must apply their own key custody and access policy. Neither Git display identity nor possession of unrelated host credentials grants COB authority.
 
 ## Import preview and execution
 
@@ -65,32 +52,16 @@ cairn cob import CHANGE \
   --policy cairn-policy/generated/cairn-policy.json
 ```
 
-Review `blocked`, `blockers`, `dry_run`, `mutated`, `actor`, `repository_head_oid`, `plan_hash`, `content_root`, artifact hashes, and non-claims. Execute the same bounded plan only after review:
-
-```sh
-cairn cob import CHANGE \
-  --root . \
-  --git-repository target/cairn-cob/store.git \
-  --keystore target/cairn-cob/keys \
-  --workspace workspace:octet \
-  --policy cairn-policy/generated/cairn-policy.json \
-  --execute
-```
+Review blockers, actor, repository basis, plan/content hashes, artifacts, and
+non-claims. Repeat with `--execute` to apply the reviewed plan.
 
 ## Status and signed update
-
-Inspect local divergence without mutation:
 
 ```sh
 cairn cob status CHANGE \
   --root . \
   --git-repository target/cairn-cob/store.git \
   --policy cairn-policy/generated/cairn-policy.json
-```
-
-After changing active lifecycle artifacts, preview and review a signed update:
-
-```sh
 cairn cob update CHANGE \
   --root . \
   --git-repository target/cairn-cob/store.git \
@@ -98,11 +69,12 @@ cairn cob update CHANGE \
   --policy cairn-policy/generated/cairn-policy.json
 ```
 
-Add `--execute` only after the preview identifies the expected actor, basis, changed artifacts, content root, and non-claims. Ordinary update refuses conflicting heads; it never resolves them implicitly.
+After reviewing the update's actor, basis, and changed artifacts, repeat with
+`--execute`. Updates refuse conflicting heads.
 
 ## Explicit Git transport
 
-Cairn has no collaboration sync command. Move the base branch and COB refs with operator-owned Git transport. This local example deliberately configures no remote in the destination store:
+Transport the base branch and COB refs with Git:
 
 ```sh
 git init --bare target/cairn-cob/second.git
@@ -110,51 +82,40 @@ git --git-dir=target/cairn-cob/second.git fetch --no-tags \
   target/cairn-cob/store.git \
   'refs/heads/main:refs/heads/main' \
   'refs/namespaces/*:refs/namespaces/*'
-```
-
-Compare exact targets before consuming the destination:
-
-```sh
 git --git-dir=target/cairn-cob/store.git for-each-ref \
   --format='%(refname) %(objectname)' refs/heads/main refs/namespaces
 git --git-dir=target/cairn-cob/second.git for-each-ref \
   --format='%(refname) %(objectname)' refs/heads/main refs/namespaces
 ```
 
-Matching refs are bounded local Git observations. They do not prove authentication, authorization, remote publication, peer availability, durability, synchronization, or convergence.
+Compare exact ref targets before consuming the destination. Matching refs show
+local transport results, not remote availability or synchronization guarantees.
 
 ## Second-checkout materialization
 
-From a second Octet root at the recorded base revision with no local active change, first restore the empty lifecycle directory that Git does not track:
+Use a second root at the recorded base with no active local change:
 
 ```sh
 mkdir -p SECOND_ROOT/.cairn/changes
-
 cairn cob status CHANGE \
   --root SECOND_ROOT \
   --git-repository target/cairn-cob/second.git \
   --policy SECOND_ROOT/cairn-policy/generated/cairn-policy.json
-
 cairn cob checkout CHANGE \
   --root SECOND_ROOT \
   --git-repository target/cairn-cob/second.git \
   --policy SECOND_ROOT/cairn-policy/generated/cairn-policy.json
 ```
 
-Review the checkout destination, artifact hashes, object/state identity, blockers, and non-claims, then repeat with `--execute`. Inspect conflicts separately:
-
-```sh
-cairn cob conflicts CHANGE \
-  --root SECOND_ROOT \
-  --git-repository target/cairn-cob/second.git \
-  --policy SECOND_ROOT/cairn-policy/generated/cairn-policy.json
-```
+Review destination, artifacts, object/state identity, and blockers; repeat
+checkout with `--execute`. Use `cob conflicts` with the same root, store, and
+policy arguments to inspect divergent heads.
 
 ## Explicit conflict recovery
 
-A conflict requires distinct authorized actor refs. Embed a delegate's public actor ID during import with `--delegate ACTOR`, then let creator and delegate update separate stores from the same signed root before transporting their actor refs into one inspection store.
-
-Default inspection exposes bounded head metadata without exact content:
+Embed a delegate at import with `--delegate ACTOR`. Creator and delegate can then
+update separate stores from the same signed root. Transport both actor refs to
+one inspection store.
 
 ```sh
 cairn cob conflicts CHANGE \
@@ -163,17 +124,8 @@ cairn cob conflicts CHANGE \
   --policy cairn-policy/generated/cairn-policy.json
 ```
 
-Reveal one exact value only through an explicit selector copied from the metadata receipt:
-
-```sh
-cairn cob conflicts CHANGE \
-  --root . \
-  --git-repository target/cairn-cob/conflicted.git \
-  --policy cairn-policy/generated/cairn-policy.json \
-  --show-head tasks=REVISION
-```
-
-Ordinary `cob update` must remain blocked while multiple heads are current. Resolution is a separate preview-first mutation:
+Copy a selector from this metadata and add `--show-head tasks=REVISION` to inspect
+exact content. Resolve with explicit choices:
 
 ```sh
 cairn cob resolve CHANGE \
@@ -184,8 +136,12 @@ cairn cob resolve CHANGE \
   --choose-head tasks=REVISION
 ```
 
-Review the actor, conflict heads, selected artifact, complete action basis, plan hash, expected content root, and non-claims. Repeat with `--execute` only when every current conflicting artifact has an explicit choice. After execution, verify every losing and selected operation remains an ancestor of the resolution operation and reload the refs into a separate store.
+Review actor, all heads, selected artifacts, complete action basis, plan hash,
+and expected content root. Every conflicting artifact needs a choice before
+repeating with `--execute`. Verify all selected and losing operations remain
+ancestors, then reload refs in a separate store. Resolution does not establish
+semantic correctness or refresh a stale lifecycle subject root.
 
-Selecting a head does not prove semantic merge correctness or make a losing head invalid. Resolving content also does not silently refresh a stale lifecycle subject root.
-
-The conflict-free pilot under [`fixtures/cairn-cob-pilot/`](../fixtures/cairn-cob-pilot/) and conflict-recovery drill under [`fixtures/cairn-cob-conflict-pilot/`](../fixtures/cairn-cob-conflict-pilot/) bind exact local executions of these workflows. Their receipts are integration evidence only; they do not prove lifecycle gates, evidence truth, network transport, synchronization, distributed convergence, source correctness, whole-program correctness, or release eligibility.
+The [conflict-free pilot](../fixtures/cairn-cob-pilot/) and
+[conflict-recovery drill](../fixtures/cairn-cob-conflict-pilot/) contain exact local
+integration receipts; they do not establish evidence truth or release eligibility.

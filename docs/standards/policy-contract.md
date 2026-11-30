@@ -26,7 +26,8 @@ evidence.
 
 ## Policy Registry
 
-- Policy IDs use the `octet.<pillar>.<rule>` namespace.
+- Use exact IDs from the registry, including `tigerstyle.*` policy IDs and
+  `octet.*` integration IDs; do not rename their namespace.
 - Suppressions use `octet-allow:` comments and MUST cite policy ID, source
   section, owner, rationale, review trigger, and safer default for hard rules.
   A valid suppression covers only diagnostics of its policy at its own path and

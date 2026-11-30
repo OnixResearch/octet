@@ -1,25 +1,27 @@
 # Source-role admission
 
-The architecture evaluator currently owns decisions at the package level. It cannot safely apply a different source role inside that package.
+The architecture evaluator makes package-level decisions. It cannot apply a
+different role to part of that package.
 
-A Workday consumer control exposed the gap. A host package declared its entry point as `composition-root` and a child file as `domain-core`. The child contained this dormant function:
-
-```rust
-pub fn hidden_read(path: &str) -> bool {
-    std::fs::read(path).is_ok()
-}
-```
-
-The policy permitted filesystem execution at the composition root, not in the core. Revision `8012a7fd8fa394c2e712570943a2e1a88b0f3f0b` compiled all four selected normal/test units. It reported a clean architecture receipt with no findings. Artifact verification also accepted the bundle. These results did not establish the declared source boundary.
+A recorded Workday control exposed this: a composition-root package contained a
+file declared domain-core with dormant `std::fs::read`. The old gate reported
+clean because it applied the package's filesystem permission to the child.
+Artifact integrity did not establish the declared boundary.
 
 ## Fail-closed rule
 
-For each declared source role, the gate finds the selected item definitions in that scope. Their package role must match the source role. A type use or implementation does not transfer its source ownership to the package that defines the type. A conflict produces `source-role-unit-mismatch` with integration severity. Inventory and advisory modes cannot turn this unsupported interpretation into acceptance.
+Every declared source role with selected item definitions must match its package
+role. Mismatch produces integration error `source-role-unit-mismatch` in every
+mode, including inventory and advisory. Type uses/implementations do not transfer
+source ownership. `test` and `generated` cannot override package roles; an
+unselected source establishes no coverage.
 
-The gate retains package-owned decisions. It does not infer a new role or erase the source declaration. Matching package and source roles remain valid. The change does not alter the policy or receipt schema.
-
-A source role of `test` or `generated` also cannot override a different role on a selected package. An excluded source that has no selected item definitions does not establish coverage.
+Matching roles remain valid. The gate does not infer replacement roles or change
+the policy/receipt schema.
 
 ## Remaining capability
 
-Mixed-role packages need a separate fact-level ownership design across effects, ports, constructors, inward types, unknowns, and authority protocols. Until that design has direct positive and negative evidence, callers must keep roles aligned or retain the blocker. This rejection does not prove complete source coverage, nonempty core selection, or a complete feature matrix.
+Keep source and package roles aligned until fact-level ownership supports mixed
+packages across effects, ports, constructors, inward types, unknowns, and authority
+protocols. Rejecting mismatches does not establish complete source selection or
+feature coverage.
