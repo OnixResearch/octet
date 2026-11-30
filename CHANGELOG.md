@@ -8,16 +8,9 @@ For rollout profiles, see `docs/downstream-rollout.md`.
 
 ## 2026-11-30: README rebuilt around the current implementation
 
-The README now starts with Octet's concrete Rust checking workflow, practical
-use cases, source-only Nix setup, consumer configuration, and a checked-division
-example. It explains scope selection, JSON Lines/SARIF output, check exit codes,
-artifact integrity, gradual baseline adoption, and strict profiles before
-introducing optional architecture, external-evidence, and proof workflows.
-
-Commands and claims are grounded in the runner, lint inventory, configuration,
-packaging, and consumer-smoke implementation. The lint-domain counts and live
-source-attribute namespace remain documented. This is a documentation change;
-it does not change checks, policies, proof scope, or release qualification.
+Replaced the README with a short introduction, Nix setup, consumer configuration,
+common commands, and links to the detailed guides. Commands and lint counts
+match the implementation.
 
 ## 0.1.1-rc.1 — published immutable prerelease
 
