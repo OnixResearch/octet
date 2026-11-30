@@ -8,6 +8,8 @@ into core logic. Start with one crate, baseline existing warnings, and tighten
 rules as you fix them. Saved results let reviewers inspect findings and verify
 that the artifacts are intact.
 
+<a id="quick-start"></a>
+
 ## Get started
 
 Requires **Nix with flakes on `x86_64-linux`**. The package includes the pinned
@@ -103,8 +105,16 @@ See the [lint reference](docs/lint-reference.md) for individual rules.
 - [Consumer guide](docs/consumer-guide.md): configuration, baselines, CI, and external analysis tools.
 - [Strict profiles](docs/strict-rust-profiles.md): `robust`, `bounded-systems`, and `deterministic-core`.
 - [Architecture policy](docs/project-architecture-policy.md): enforce domain, application, and adapter boundaries.
+- [Requirements contracts](docs/requirements-contracts.md): verify retained evidence, including proof decks located relative to a producer output via `--artifact-base`.
 - [Proof workflows](docs/trust-boundary-evidence.md#verus-proof-path-lane) and [proof scope](docs/proof-implementation-gap.md): connect selected properties to evidence.
 - [Contributing](CONTRIBUTING.md) and [source guide](docs/contributor-guide.md).
+
+<!--
+r[verify octet.evidence_provenance.evidence_chain_handoff.projection]
+r[verify octet.evidence_provenance.evidence_chain_handoff.positive]
+r[verify octet.evidence_provenance.evidence_chain_handoff.validation]
+r[verify octet.evidence_provenance.valence_export.boundary_hardened.visible]
+-->
 
 ## License
 
