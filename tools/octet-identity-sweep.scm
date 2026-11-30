@@ -47,7 +47,6 @@
 (define ACTIVE-CHANGE-PREFIX "openspec/changes/mechanical-slotcar-to-octet-sweep/")
 (define ACTIVE-CHANGE-EVIDENCE-PREFIX "openspec/changes/mechanical-slotcar-to-octet-sweep/evidence/")
 (define ACTIVE-CHANGE-SCRIPT "tools/octet-identity-sweep.scm")
-(define LEGACY-PYTHON-CLASSIFIER "tools/classify-slotcar-rename.py")
 (define CHANGELOG-PATH "CHANGELOG.md")
 (define FLAKE-NIX-PATH "flake.nix")
 (define FLAKE-LOCK-PATH "flake.lock")
@@ -60,7 +59,6 @@
   (list
    ".agents/skills/slotcar-repo/SKILL.md"
    ACTIVE-CHANGE-SCRIPT
-   LEGACY-PYTHON-CLASSIFIER
    FLAKE-NIX-PATH
    CARGO-OCTET-MANIFEST-PATH
    OCTET-STANDARDS-MANIFEST-PATH
@@ -268,11 +266,6 @@
      (hash "category" CATEGORY-ALLOWED-COMPATIBILITY
            "replacement" EMPTY
            "reason" "sweep helper must spell the legacy input token it scans and rewrites"
-           "focused_test" COMPATIBILITY-TEST-DOCS)]
-    [(string=? rel LEGACY-PYTHON-CLASSIFIER)
-     (hash "category" CATEGORY-ALLOWED-COMPATIBILITY
-           "replacement" EMPTY
-           "reason" "legacy classifier retained as a compatibility comparison tool during this sweep"
            "focused_test" COMPATIBILITY-TEST-DOCS)]
     [(compatibility-path? rel)
      (hash "category" CATEGORY-ALLOWED-COMPATIBILITY

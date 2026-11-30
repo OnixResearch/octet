@@ -6,6 +6,12 @@ source revisions and the reviewed nightly/Dylint cohort.
 For the full lint catalog, see `docs/lint-reference.md`.
 For rollout profiles, see `docs/downstream-rollout.md`.
 
+## Unreleased: Retired the legacy rename classifier
+
+Removed the one-time Python rename inventory tool and its sweep allowlist
+entry. The Steel sweep remains available. For historical comparison, the
+Python tool is preserved in commit `13e24e71c2798677057018d58bc0b57a1036ed03`.
+
 ## 2026-11-30: README rebuilt around the current implementation
 
 Replaced the README with a short introduction, Nix setup, consumer configuration,
