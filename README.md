@@ -8,6 +8,72 @@ into core logic. Start with one crate, baseline existing warnings, and tighten
 rules as you fix them. Saved results let reviewers inspect findings and verify
 that the artifacts are intact.
 
+## Before and after
+
+These examples use Rust 2021 or later. Each fix addresses the named lint;
+other enabled rules still apply.
+
+### Handle division by zero — `unchecked_division`
+
+**Before:** a zero count panics.
+
+```rust
+pub fn average_bytes(total_bytes: u64, count: u64) -> Option<u64> {
+    Some(total_bytes / count)
+}
+```
+
+**After:** a zero count returns `None`.
+
+```rust
+pub fn average_bytes(total_bytes: u64, count: u64) -> Option<u64> {
+    total_bytes.checked_div(count)
+}
+```
+
+### Reject oversized values — `unchecked_narrowing`
+
+**Before:** the cast silently truncates values above `u32::MAX`.
+
+```rust
+pub fn encode_count(count: u64) -> Result<u32, std::num::TryFromIntError> {
+    Ok(count as u32)
+}
+```
+
+**After:** the caller receives a conversion error.
+
+```rust
+pub fn encode_count(count: u64) -> Result<u32, std::num::TryFromIntError> {
+    u32::try_from(count)
+}
+```
+
+### Make time an input — `ambient_clock`
+
+**Before:** the decision reads the clock itself.
+
+```rust
+pub fn is_expired(deadline: std::time::Instant) -> bool {
+    std::time::Instant::now() >= deadline
+}
+```
+
+**After:** callers supply time, so tests can repeat the same decision.
+
+```rust
+pub fn is_expired(
+    deadline: std::time::Instant,
+    now: std::time::Instant,
+) -> bool {
+    now >= deadline
+}
+```
+
+Review the remaining clock read at the application boundary; `ambient_clock`
+still checks it. See [more before-and-after examples](docs/adoption-story.md#before-and-after-examples)
+for bounded queues, safe APIs, and error propagation.
+
 <a id="quick-start"></a>
 
 ## Get started
@@ -115,6 +181,13 @@ r[verify octet.evidence_provenance.evidence_chain_handoff.positive]
 r[verify octet.evidence_provenance.evidence_chain_handoff.validation]
 r[verify octet.evidence_provenance.valence_export.boundary_hardened.visible]
 -->
+
+## References
+
+Octet draws on [Tiger Style](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md),
+TigerBeetle's engineering guide, particularly explicit control flow, bounded
+resources, and deliberate error handling. See also [Evermeta](https://evermeta.io/).
+The [lint reference](docs/lint-reference.md) defines which Rust patterns Octet checks.
 
 ## License
 

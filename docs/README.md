@@ -3,6 +3,7 @@
 ## Start here
 
 - [Consumer guide](consumer-guide.md): install, configure a workspace, run checks, and save CI artifacts.
+- [Before and after](adoption-story.md#before-and-after-examples): concrete fixes for division, casts, queues, clock reads, unsafe APIs, and ignored errors.
 - [First checked patch](examples/first-checked-rust-patch/README.md): capture a failing check, fix it, and verify the evidence.
 - [Lint reference](lint-reference.md): all 77 lints, default levels, configuration, and scope details.
 - [Rollout guide](downstream-rollout.md): introduce policy incrementally in an existing codebase.
@@ -29,3 +30,7 @@
 - [Policy contract](standards/policy-contract.md): registry ownership and enforcement requirements.
 - [Release checklist](release-candidate.md): frozen source, required gates, and publication records.
 - [Launch kit](gtm/README.md): positioning and draft announcements.
+
+## References
+
+See the [README references](../README.md#references) for Tiger Style and Evermeta.

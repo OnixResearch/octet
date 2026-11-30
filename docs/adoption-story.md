@@ -44,13 +44,25 @@ for later rollout records.
 
 ## Before and after examples
 
-See the [first checked Rust patch](examples/first-checked-rust-patch/README.md)
-for a complete walkthrough.
+These Rust 2021+ pairs address the named warning-level lints. Other enabled rules still
+apply; lint levels can be promoted to `deny`. See the
+[first checked Rust patch](examples/first-checked-rust-patch/README.md) for an
+end-to-end capture with a denied finding and verified artifacts.
 
 ### `unchecked_division`: zero guard before division
 
+**Before:** returning `Result` does not prevent division by zero.
+
 ```rust
-fn average(total: u64, count: u64) -> Result<u64, &'static str> {
+pub fn average(total: u64, count: u64) -> Result<u64, &'static str> {
+    Ok(total / count)
+}
+```
+
+**After:** reject zero before evaluating the division.
+
+```rust
+pub fn average(total: u64, count: u64) -> Result<u64, &'static str> {
     if count == 0 {
         return Err("count must be non-zero");
     }
@@ -58,41 +70,143 @@ fn average(total: u64, count: u64) -> Result<u64, &'static str> {
 }
 ```
 
-A zero guard turns a possible division panic into a recoverable error.
+Zero now returns an error. Nonzero inputs retain the same integer-division
+result. See the [division fixtures](../ui_tests/unchecked_division.rs).
 
 ### `unchecked_narrowing`: checked conversion at an API edge
 
-Replace `len as u32` with `u32::try_from(len)` and handle the conversion error.
-
-### `unbounded_channel` and `unbounded_collection_growth`: resource boundary
-
-Replace `tokio::sync::mpsc::unbounded_channel()` with
-`tokio::sync::mpsc::channel(config.command_queue_capacity)`. Choose the capacity
-and define how callers handle backpressure.
-
-### `ambient_clock`: shell/core split
-
-Pass time into core logic:
+**Before:** the cast can discard high bits.
 
 ```rust
-fn expire_at(now: std::time::Instant, ttl: std::time::Duration) -> std::time::Instant {
-    now + ttl
+pub fn encode_count(count: u64) -> Result<u32, std::num::TryFromIntError> {
+    Ok(count as u32)
 }
 ```
 
-The shell reads the clock; the core receives the value.
+**After:** reject values that cannot fit.
+
+```rust
+pub fn encode_count(count: u64) -> Result<u32, std::num::TryFromIntError> {
+    u32::try_from(count)
+}
+```
+
+The signature stays the same; oversized inputs now return `Err`. See the
+[narrowing fixtures](../ui_tests/unchecked_narrowing.rs).
+
+<a id="unbounded_channel-and-unbounded_collection_growth-resource-boundary"></a>
+
+### `unbounded_channel`: bounded queue
+
+**Before:** queue setup imposes no capacity limit.
+
+```rust
+pub fn message_queue() -> (
+    std::sync::mpsc::Sender<u8>,
+    std::sync::mpsc::Receiver<u8>,
+) {
+    std::sync::mpsc::channel()
+}
+```
+
+**After:** give the queue an explicit capacity.
+
+```rust
+pub fn message_queue() -> (
+    std::sync::mpsc::SyncSender<u8>,
+    std::sync::mpsc::Receiver<u8>,
+) {
+    const MESSAGE_QUEUE_CAPACITY: usize = 64;
+    std::sync::mpsc::sync_channel(MESSAGE_QUEUE_CAPACITY)
+}
+```
+
+Choose capacity for the workload. The sender type changes to `SyncSender`;
+its `send` waits when full;
+`try_send` lets callers handle backpressure explicitly. This addresses
+`unbounded_channel`; other collections need their own bounds. Reserving a
+`Vec` with `with_capacity` does not impose a maximum length. See the
+[channel fixtures](../ui_tests/unbounded_channel/unbounded_channel.rs).
+
+### `ambient_clock`: shell/core split
+
+**Before:** the decision depends on when it runs.
+
+```rust
+pub fn is_expired(deadline: std::time::Instant) -> bool {
+    std::time::Instant::now() >= deadline
+}
+```
+
+**After:** the same inputs produce the same decision.
+
+```rust
+pub fn is_expired(
+    deadline: std::time::Instant,
+    now: std::time::Instant,
+) -> bool {
+    now >= deadline
+}
+```
+
+Callers must now supply `now`. Capture it at a reviewed application boundary;
+that clock read still triggers `ambient_clock` and may need a narrow justified
+exception. Replacing `now()` with `elapsed()` would still read the clock.
+See the [clock fixtures](../ui_tests/ambient_clock.rs).
 
 ### `public_unsafe_api`: safe wrapper or documented exception
 
-Prefer a safe public API with a narrow private unsafe implementation. If the
-API must export caller obligations, record its invariant, exception rationale,
-and required evidence in an
+**Before:** callers must uphold a raw pointer's validity.
+
+```rust
+pub unsafe fn first_byte(data: *const u8) -> u8 {
+    // SAFETY: the caller must provide a valid, readable byte.
+    unsafe { *data }
+}
+```
+
+**After:** a borrowed slice carries validity and length information.
+
+```rust
+pub fn first_byte(data: &[u8]) -> Option<u8> {
+    data.first().copied()
+}
+```
+
+Empty input returns `None`; migrate callers to the new signature. If an
+external ABI requires the unsafe API, document its obligations in an
 [unsafe-boundary record](rust-idiom-guidance.md#unsafe-trusted-boundary-records).
+See the [public unsafe API fixtures](../ui_tests/public_unsafe_api.rs).
 
 ### `ignored_result`: explicit error propagation
 
-Replace `let _ = writer.flush();` with `writer.flush()?;`, handle the error
-locally, or document why it can be discarded.
+**Before:** the function reports success even if the write fails.
+
+```rust
+pub fn write_message(
+    writer: &mut impl std::io::Write,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let _ = writer.write_all(bytes);
+    Ok(())
+}
+```
+
+**After:** propagate the write error to the caller.
+
+```rust
+pub fn write_message(
+    writer: &mut impl std::io::Write,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    writer.write_all(bytes)?;
+    Ok(())
+}
+```
+
+The signature stays the same; failed writes now return `Err`. This handles
+write errors without making a persistence claim. See the
+[result-handling fixtures](../ui_tests/ignored_result.rs).
 
 ## Terminal-first quickstart
 
