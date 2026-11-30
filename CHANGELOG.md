@@ -6,6 +6,12 @@ source revisions and the reviewed nightly/Dylint cohort.
 For the full lint catalog, see `docs/lint-reference.md`.
 For rollout profiles, see `docs/downstream-rollout.md`.
 
+## 2026-11-30: README rebuilt around the current implementation
+
+Replaced the README with a short introduction, Nix setup, consumer configuration,
+common commands, and links to the detailed guides. Commands and lint counts
+match the implementation.
+
 ## Unreleased: Exact wrpc telemetry emitter artifact profile
 
 The additive `wrpc-telemetry-reference` Wasm artifact profile admits the
