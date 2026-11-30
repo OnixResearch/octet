@@ -60,14 +60,34 @@ nickel export --format json effect-closure-policy.ncl > octet-effect-closure.jso
 
 Runtime reads JSON without executing Nickel. The JSON requires:
 
-- schema `octet-effect-closure-workspace-policy/v1` and profile `deterministic-core`;
+- schema `octet-effect-closure-workspace-policy/v2`, profile `deterministic-core`,
+  and `binding_profile` set to `implementation-bound-v1`;
 - a workspace-relative reviewed function-address baseline;
-- exactly one `core`, `shell`, `adapter`, `ffi`, or `proof` role per selected path;
-- sorted exact call-site summaries and explicit non-claims.
+- exactly one explicit `core`, `shell`, `adapter`, `ffi`, or `proof` role per selected path;
+- sorted exact call-site summaries and explicit non-claims. Workspace and Cargo
+  dependency summaries require an `implementation_binding` with `profile`,
+  `package_envelope_blake3`, `closure_blake3`, `build_context_blake3`,
+  `justification = "reviewed-assumption"`, and any `generated_inputs`.
 
-V1 requires every selected deterministic-core path to have role `core`. Admission
-also requires an explicit Cargo `--target TARGET` after `--`, so the direct check
-and recorded dependency graph use the same target.
+Historical `octet-effect-closure-workspace-policy/v1` policies are identifiable
+as `lockfile-only-v1`, but cannot satisfy `implementation-bound-v1`.
+
+Every selected `deterministic-core` path must have role `core`. The catalog
+admits `core -> core`; no path-name convention or missing-role default applies.
+Admission requires an explicit Cargo `--target TARGET` after `--`, so the direct
+check and recorded dependency graph use the same target.
+
+## Source-envelope policy and implementation binding
+
+The Nickel source of truth is `standards/effect-closure/envelope-policy.ncl`;
+its export is `standards/effect-closure/generated/envelope-policy.json`.
+Under `implementation-bound-v1`:
+
+- Workspace and local path dependencies bind `Cargo.toml`, sorted `.rs` bodies, static package-local `include!`/`include_str!`/`include_bytes!` literals, selected transitive dependency closures (`resolve.nodes[].deps`), target/features/`cfg`/`rustc_version`/`toolchain`, and workspace build inputs (`Cargo.lock`, `.cargo/config.toml`/`.cargo/config`, `rust-toolchain*`).
+- **Relocation invariance**: `relocation_preserving = true` — package-relative paths enter the digest, while absolute checkout paths and file mtimes are excluded. Relocating a workspace and its external path dependencies with identical relative layout preserves `package_envelope_blake3` and `implementation_closure_blake3`.
+- **Fail-closed completeness**: missing/unreadable files, symlinks, non-regular files, non-UTF-8 paths, resolve cycles, escaping `..` includes, or unadmitted `build.rs` / `OUT_DIR` / `env!` / `option_env!` / non-literal `include*!` fail closed as `incomplete` or `unsupported-generated-input` rather than falling back to path-string hashing.
+- **Obligation separation**: binding freshness (`implementation_binding` matches the recomputed envelope on disk) is kept distinct from semantic justification (`reviewed-assumption` vs `checked-proof` vs `unresolved-obligation`). Policy-check summaries remain reviewed assumptions and cannot promote themselves to `formal_proof`.
+- **Distinct failure outcomes**: old/legacy lockfile-only schemas (`legacy_lockfile_summary_unsupported` / `unsupported effect-closure receipt schema`), wrong provider (`dependency_provider_mismatch`), changed implementation (`summary_implementation_stale`), altered summary (`call_summary_stale` / `closure_effect_denied` / policy mismatch), edited embedded digest (`summary_evidence_digest_mismatch`), and incomplete/unsupported inputs (`dependency_envelope_incomplete` / `dependency_unsupported_generated_input`) emit distinct diagnostics.
 
 ## Review unknown calls
 
@@ -80,7 +100,7 @@ still need exact provider summaries: source tokens cannot rule out shadowing.
 Macros cannot be summarized.
 
 Review the source and `dependency-graph.json`, then add one entry per accepted
-call:
+call. For a Cargo dependency:
 
 ```nickel
 {
@@ -88,27 +108,37 @@ call:
   review_label = "what source/API was reviewed",
   callee = "reviewed callee label",
   provider = {
-    kind = "cargo-package", # or toolchain/workspace
-    name = "package-or-toolchain-surface",
+    kind = "cargo-package",
+    name = "exact package name",
     version = "exact resolved version",
-    source = "exact registry/workspace/toolchain source",
+    source = "exact resolved provider source",
     target = "exact target triple",
     features = ["sorted", "resolved", "features"],
   },
   effects = ["alloc"],
   evidence = {
-    kind = "cargo-lock-review-v1",
-    locator = "Cargo.lock#package",
-    blake3 = "b3:<reviewed lock or provider identity>",
+    kind = "reviewed-implementation-summary-v1",
+    locator = "reviewed implementation locator",
+    blake3 = "b3:<implementation_closure_blake3>",
+  },
+  implementation_binding = {
+    profile = "implementation-bound-v1",
+    package_envelope_blake3 = "b3:<package_envelope_blake3>",
+    closure_blake3 = "b3:<implementation_closure_blake3>",
+    build_context_blake3 = "b3:<build_context_blake3>",
+    justification = "reviewed-assumption",
+    generated_inputs = [], # Copy measured entries if the envelope has any.
   },
 }
 ```
 
-Cargo/workspace summaries must match `cargo metadata --locked` and the recorded
-lockfile identity; toolchain summaries must match the exact rustc/target provider.
-Missing, duplicate, unused, broad, stale, unknown-effect, or identity-mismatched
-summaries deny admission. A summary remains a reviewed assertion about the
-provider, not a verification of its implementation.
+Cargo/workspace summaries must match `cargo metadata --locked` and the measured
+provider envelope and build context. Historical `cargo-lock-review-v1` and
+`reviewed-source-summary-v1` evidence cannot satisfy this binding. Toolchain
+summaries may instead use `toolchain-api-review-v1` with the exact rustc/target
+provider identity digest. Missing, duplicate, unused, broad, stale,
+unknown-effect, or identity-mismatched summaries deny admission. A summary is a
+reviewed assertion, not verification of the implementation's behavior.
 
 Call-site domain `octet-effect-closure-call-site/v2` binds caller address, path,
 resolution scope, call shape, and syntax-order occurrence. Scope includes the
@@ -158,23 +188,36 @@ cargo octet admit --profile deterministic-core --closure \
 cargo octet admit verify --artifact-dir target/octet-admission --output-format json
 ```
 
-Relative artifact paths resolve from the workspace root. The destination must be
-missing, empty, or an earlier admission bundle. A completed attempt writes:
+The default artifact directory is `target/octet-admission`. Both `admit` and
+`admit verify` resolve relative artifact paths from the workspace root. The
+destination must be missing, empty, or an earlier admission bundle; Octet
+refuses any other non-empty directory before deleting anything. A completed
+attempt writes:
 
 | Artifact | Contents |
 | --- | --- |
 | `check/` | strict-profile parent bundle |
-| `command.txt`, `workspace-policy.json` | invocation and consumed policy |
-| `dependency-graph.json` | providers, target/toolchain, and lock identity |
-| `effect-closure.json` | v2 nodes, scoped calls, effects, diagnostics, identities |
-| `status.json`, `summary.txt`, `provenance.jsonl` | phase result and artifact linkage |
+| `command.txt` | normalized admission invocation |
+| `workspace-policy.json` | exact consumed policy bytes |
+| `dependency-graph.json` | `octet-effect-closure-dependency-graph/v2`: resolved providers, `build_context_blake3`, per-provider `provider_envelopes`, target/toolchain, and lock identity |
+| `effect-closure.json` | `octet-effect-closure-receipt/v3`: canonical nodes and calls with resolution scope, `implementation_binding`, and `justification`; `binding_profile`, `provider_envelopes`, `justification_summary`, direct/closure effects, diagnostics, input identities, non-claims, and BLAKE3 receipt identity |
+| `status.json`, `summary.txt`, `provenance.jsonl` | phase status, deterministic operator summary, and artifact hashes and parent links |
+
+The receipt contract is
+[`effect-closure-receipt.generated.ncl`](../standards/effect-closure/contracts/effect-closure-receipt.generated.ncl).
 
 Verification checks the complete parent bundle, recomputes artifact identities,
 and validates source, address, policy, provider, and role linkage. Admitted nodes
 must equal the parent's function records; every summary must match a recorded
 edge and be used. Relabelling a denied receipt as admitted fails validation.
 Architecture admission receives the same checks through `cargo octet artifact
-verify`. Older receipt schemas, including v1, require rerunning admission.
+verify`.
+
+Both verifiers read `schema_version` before decoding the receipt. Any schema
+other than `octet-effect-closure-receipt/v3`, including
+`octet-effect-closure-receipt/v1` and `octet-effect-closure-receipt/v2`, produces
+an `unsupported effect-closure receipt schema` diagnostic. Rerun admission to
+produce a v3 receipt.
 
 Verification checks stored consistency without rerunning Cargo. Unkeyed hashes
 provide no signer authentication or protection against coherent replacement of

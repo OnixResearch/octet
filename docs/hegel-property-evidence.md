@@ -1,6 +1,22 @@
 # Profiled Hegel property evidence
 
-The optional Hegel rail runs selected laws for pure deterministic cores. It produces transcript evidence and is separate from `cargo octet check`.
+The optional Hegel rail runs selected laws for pure, deterministic cores under
+pinned `hegeltest = 0.14.27` (`native` backend). It is separate from
+`cargo octet check` and produces transcript evidence, not formal proof.
+
+Registered profiles in `standards/hegel/profiles.ncl`:
+
+- `octet-pure-core-laws-v1` (`pure_core` normalization laws)
+- `octet-evidence-identity-laws-v1` (`identity` laws over `roadmap`, `requirements`, `envelope`, `effect_closure`)
+- `octet-evidence-lineage-laws-v1` (`lineage` laws over `evidence_multihop`, `roadmap`)
+- `octet-catalog-composition-laws-v1` (`catalog_composition` laws over `effect_closure`, `hegel`, `evidence_contracts` ChaosControl boundary)
+- `octet-reduction-acceptance-laws-v1` (`reduction_acceptance` laws over `proof_ref`, `proof_candidates`, `roadmap`)
+- `octet-requirement-admission-laws-v1` (`requirement_admission` laws over `requirements`, `effect_closure`)
+- `octet-freshness-mutation-laws-v1` (`freshness` laws and 16-dimension Buoy mutation matrix over `requirements`, `envelope`)
+
+`standards/hegel/buoy-mutation-matrix.ncl` (`buoy-mutation-matrix.json`) maps all
+16 Buoy `proof_invalidation_reasons` dimensions to Octet native contracts,
+production validators, dispositions, and single-role mutant controls.
 
 ## Run the checked producer
 
@@ -39,7 +55,18 @@ The receipt remeasures profile, Cargo lock, package manifest, selected source, g
 
 ## Law catalog
 
-`standards/hegel/laws.ncl` and its generated JSON define each core/law ID, bounded generator, positive/negative properties, generated-input benefit, case budget, replay method, concrete fixture, and effect-free boundary. The first law checks issue-code normalization using duplicates, whitespace, orderings, and Unicode beyond the concrete fixtures.
+`standards/hegel/laws.ncl` owns the catalog; its generated JSON is reviewable
+input to the Rust core. Each entry records the core, domain boundary, stable law
+ID, bounded generator, positive and negative properties, generated-input benefit,
+case budget, replay method, concrete fixture, effect-free boundary, and any
+deferred domains, such as ChaosControl `#27` runtime fields until admission
+lands. The issue-code normalization law uses duplicates, whitespace, orderings,
+and Unicode beyond the concrete fixtures.
+
+Each producer summary and receipt records `expected_laws`, `executed_laws`
+(with per-law `status`, `cases_completed`, `shrink_termination`, and
+`achieved_size`), and `unexecuted_laws`. Zero selected laws, ignored/filtered
+laws, zero generated cases, output truncation, or resource exhaustion fail closed.
 
 ## Counterexamples and replay
 

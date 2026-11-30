@@ -15,9 +15,16 @@ Octet ratchets its `--workspace --lib` self-check against a reviewed set of stab
 
 ## Stored budget and qualification status
 
-The stored baseline contains **3,030 unique identities**, with semantic hash `b3:97c195b6f296e9eb6b7ef38b237c8a45fb9738f2e657740d02b5d283b146c4cf`. The flake expects **4,239 warning occurrences**. Repeated findings can share one stable ID.
+The stored baseline contains **2,992 unique stable identities**, with semantic
+`baseline_hash` `b3:6da532d52def70f6ee90ae1d1bf48f33ef4daf90465430a5e0b21253cb710c7c`.
+The baseline file's BLAKE3 identity is
+`b3:9b51dc69b1557202263b6734477a89864f5ff09ab5570f40bd41eaca3e26be31`.
+The flake expects **4,182 warning occurrences**; repeated findings can share
+one ID.
 
-These are checked-in expectations. Candidate qualification requires an actual run against the selected source, scope, configuration, and toolchain.
+These are checked-in expectations, not owner approval of new findings or a
+qualification result for PR #46. Qualification requires an actual run against
+the exact source, scope, configuration, toolchain, and stored baseline.
 
 ## Historical inventory and reductions
 
@@ -36,7 +43,17 @@ Earlier reductions removed redundant imports, improved predicate naming, and spl
 
 ## Gate behavior
 
-The gate requires zero new IDs, zero stale IDs, the matching baseline hash, repository-relative paths, and the expected occurrence count. Its negative copy adds a negated predicate and must exit `1` with exactly one new ID. Malformed metadata and Cargo failures exit `2`.
+The PR #38 [warning-budget refresh](../.cairn/archive/1970-01-01-refresh-self-check-warning-budget-pr38/evidence/baseline-refresh.txt)
+recorded 4,230 occurrences and 3,021 stable identities; its
+[CLI refresh](../.cairn/archive/1970-01-01-refresh-self-check-budget-pr38-cli/evidence/baseline-refresh.txt)
+recorded 4,231 and 3,022. The earlier 4,239/3,030, 4,337/3,160, and 2,665/1,815
+pairs are also historical, not the current budget.
+
+The gate compares structured output with the checked-in baseline. It requires
+zero new IDs, zero stale IDs, a matching baseline hash, repository-relative
+paths, and the expected occurrence count. A writable negative copy adds one
+behavior-preserving, intentionally negated predicate binding and must exit `1`
+with exactly one new ID. Malformed metadata and Cargo-child failures exit `2`.
 
 <!-- r[verify octet.runner_self_check.warning_budget.regression] -->
 <!-- r[verify octet.runner_self_check.warning_budget.reduction.regression] -->

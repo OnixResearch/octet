@@ -92,16 +92,32 @@ uses no SMT solver.
   original reports, envelope, and payload. Cached results retain their original
   acceptance; they are not fresh proof runs.
 
-Failures retain stage/exit details, original logs and receipts in the build log
-and `$TMPDIR/producer-diagnostics`. Use `nix build --keep-failed -L` to retain
-that directory. Failure diagnostics are not admitted output.
-
 The job caps CPU affinity at 32 CPUs, further limited by positive
 `NIX_BUILD_CORES` and inherited affinity. Zero means all available CPUs, still
 subject to the cap. `taskset` preserves sparse CPU lists. Aeneas's OCaml runtime
 uses affinity to size workers; this caps the CPU recommendation, not total
 threads. The restricted `PATH` includes pinned `stdenv.cc` for Lean native
 compilation. These are explicit closure inputs, not host-tool fallbacks.
+
+The job runs `cargo-octet prove --raw-log-retention build-log`. Provider
+progress lines, timings, and Cargo completion text stay in the Nix build log,
+so differences in that text alone do not change the bundle bytes. The bundle
+contains no `proofs/*.stdout` or `proofs/*.stderr` files and no
+`evidence-log-manifest.json`. `status.json` and `summary.txt` record
+`raw_log_retention: build-log` and state that the raw logs are in the build log
+and are not bound by the bundle identity. The `lake build` `sorry` scan and
+Lean axiom check still consume the in-memory capture and can fail the stage.
+`cargo-octet artifact verify` rejects a bundle that declares `build-log` but
+contains raw logs or a manifest.
+
+The producer fails closed at each stage. On failure it prints the stage,
+original exit status, emitted reports, and original proof receipts to the Nix
+build log; raw stage stdout/stderr already reached that log. It copies original
+reports and the artifact tree to `$TMPDIR/producer-diagnostics` before cleanup.
+Use `nix build --keep-failed -L` to retain that directory. Failure diagnostics
+are not admitted output, reconstructed receipts, or evidence of successful
+proof. The consumer-profile byte comparison and both owner verification
+predicates remain mandatory.
 
 Acquisition through `tools/mantle-producer/export.py` requires exact committed
 `--revision`, immutable `--flake`, and explicit `--graph-format`. It verifies
