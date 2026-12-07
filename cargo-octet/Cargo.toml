@@ -29,6 +29,7 @@ octet-lint-metadata = { path = "../crates/octet-lint-metadata" }
 octet-standards = { path = "../crates/octet-standards" }
 valence-core = { git = "ssh://git@github.com/OnixResearch/valence.git", rev = "7546a78b4eeef8686c6837e187aa12420f4f03bb", package = "valence-core" }
 bounded-exec = { git = "ssh://git@github.com/OnixResearch/bounded-exec.git", rev = "44eb74eb639194665ee820562d5b2ce2c3ff6a94", package = "bounded-exec" }
+vein-core = { git = "ssh://git@github.com/OnixResearch/vein.git", rev = "53478f3d880ab5cda65ef6ce96e2627b79ec5fbf", package = "vein-core" }
 cap-std = "3"
 libc = "0.2"
 blake3 = "1"

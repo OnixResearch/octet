@@ -86,6 +86,7 @@ mod transcript;
 mod valence_core_shim;
 #[cfg(test)]
 mod valence_cutover;
+mod vein_seams;
 mod wasm_artifact;
 
 // r[impl octet.runner_self_check.warning_budget.reduction.cli_exit]
@@ -138,6 +139,7 @@ fn try_main() -> Result<i32, String> {
         cli::CommandArgs::ProofRef(args) => proof_ref::run(&args),
         cli::CommandArgs::Requirements(args) => requirements::run(&args),
         cli::CommandArgs::Roadmap(args) => roadmap::run(args),
+        cli::CommandArgs::Seams(args) => vein_seams::run(&args),
         cli::CommandArgs::Transcript(args) => transcript::run(&args),
         cli::CommandArgs::Help(topic) => {
             println!("{}", cli::help_text(topic));

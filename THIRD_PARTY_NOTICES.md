@@ -118,7 +118,7 @@ licensing, behavior, and claim authority. Admission is not release approval.
 
 The selected sources include distinct Valence reviewed/historical snapshots,
 Bounded Exec snapshots for Octet and Cairn, Nickel Export, Artifact, Kiln,
-Mantle Build Contract, Cairn, and Subwayrat. Preserve the notices shipped with
+Mantle Build Contract, Cairn, Subwayrat, and Vein. Preserve the notices shipped with
 each selection. The copied Cairn policy family above is bound to the same
 `2747aa6eeb6e9eb9862f2bc4e11336e768e2e10b` source as the selected provider;
 the local Octet policy overlay remains a separate downstream input.
@@ -135,6 +135,12 @@ Subwayrat contributors. This is not a claim that the later file existed in the
 The integrated Cairn output preserves the separately attributed notice under
 `share/licenses/cairn/`. Maintainer distribution approval and release
 qualification remain separate requirements.
+
+Vein `vein-core` at `53478f3d880ab5cda65ef6ce96e2627b79ec5fbf` inherits the
+original workspace's `MIT OR Apache-2.0` declaration. That exact tree has no
+standalone license text; its source selection and Cargo directory source remain
+unmodified. `cargo octet seams` links it; maintainer distribution approval and
+release qualification remain separate requirements.
 
 The frozen `crates/valence-core/` compatibility fixture retains its existing
 AGPL declaration. It is not the standalone Valence provider and does not

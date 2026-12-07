@@ -272,6 +272,22 @@ The checker requires closed fences using `octet-transcript`, `slotcar-transcript
 expected-output line. It records the document hash; it does not run commands or
 compare their output.
 
+### 3g. Find duplicated code seams
+
+```bash
+cargo octet seams                                   # same-repo pairs in `.`
+cargo octet seams ../repo-a ../repo-b --output-format sarif --fail-on-seams
+```
+
+`seams` runs vein-core over the `.rs` files of each path and reports exact
+normalized-AST clones, literal-parameterized clones, near clones, and
+struct/enum/trait declarations with identical shapes. One path compares code
+within it; several paths compare only across them (`--include-same-repo` and
+`--cross-repo-only` override). The walk skips hidden entries, symlinks, `target`,
+`vendor`, `result`, and test directories (unless `--include-tests`), and fails
+closed past its file-count and depth bounds. `--fail-on-seams` exits 1 when any
+seam is found. Findings are review evidence, not proof of semantic equivalence.
+
 ### 4. Tune rollout controls in `dylint.toml`
 
 ```toml

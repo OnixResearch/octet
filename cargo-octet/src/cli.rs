@@ -35,6 +35,7 @@ pub enum CommandArgs {
     ProofRef(ProofRefArgs),
     Requirements(RequirementsArgs),
     Roadmap(crate::roadmap::RoadmapCommand),
+    Seams(SeamsArgs),
     Transcript(TranscriptArgs),
     Help(HelpTopic),
     Version,
@@ -57,7 +58,23 @@ pub enum HelpTopic {
     ProofRef,
     Requirements,
     Roadmap,
+    Seams,
     Transcript,
+}
+
+/// Arguments for `cargo octet seams`.
+#[derive(Debug)]
+pub struct SeamsArgs {
+    /// Repository or crate directories; one repository per path, `.` when none are given.
+    pub paths: Vec<PathBuf>,
+    pub output_format: OutputFormat,
+    /// Minimum normalized tokens per code unit; vein's default when absent.
+    pub min_tokens: Option<usize>,
+    pub include_tests: bool,
+    /// Explicit pair policy; absent selects same-repo pairs for one path and cross-repo pairs
+    /// for two or more.
+    pub cross_repo: Option<vein_core::CrossRepoPolicy>,
+    pub fail_on_seams: bool,
 }
 
 #[derive(Debug)]
@@ -524,13 +541,15 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<CommandArgs, St
         Some("requirements") => parse_requirements(&argv[1..]).map(CommandArgs::Requirements),
         Some("roadmap") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Roadmap)),
         Some("roadmap") => crate::roadmap::parse(&argv[1..]).map(CommandArgs::Roadmap),
+        Some("seams") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Seams)),
+        Some("seams") => parse_seams(&argv[1..]).map(CommandArgs::Seams),
         Some("transcript") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Transcript)),
         Some("transcript") => parse_transcript(&argv[1..]).map(CommandArgs::Transcript),
         Some(other) => Err(format!(
-            "unknown subcommand `{other}`; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `migrate`, `object`, `provider-manifest`, `prove`, `proof-ref`, `requirements`, `roadmap`, or `transcript`"
+            "unknown subcommand `{other}`; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `migrate`, `object`, `provider-manifest`, `prove`, `proof-ref`, `requirements`, `roadmap`, `seams`, or `transcript`"
         )),
         None => Err(
-            "missing subcommand; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `migrate`, `object`, `provider-manifest`, `prove`, `proof-ref`, `requirements`, `roadmap`, or `transcript`"
+            "missing subcommand; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `migrate`, `object`, `provider-manifest`, `prove`, `proof-ref`, `requirements`, `roadmap`, `seams`, or `transcript`"
                 .to_owned(),
         ),
     }
@@ -565,6 +584,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::ProofRef => PROOF_REF_HELP,
         HelpTopic::Requirements => REQUIREMENTS_HELP,
         HelpTopic::Roadmap => ROADMAP_HELP,
+        HelpTopic::Seams => SEAMS_HELP,
         HelpTopic::Transcript => TRANSCRIPT_HELP,
     }
 }
@@ -612,6 +632,7 @@ Usage:
   cargo octet requirements verify --contract PATH --evidence PATH --decision PATH [--source-root PATH] [--artifact-base PATH] [--output-format human|json]
   cargo octet requirements freshness --contract PATH --index PATH [--output-format human|json]
   cargo octet roadmap <artifact|capsule|ability|pointer|session|pure-cache> ...
+  cargo octet seams [PATHS...] [--output-format human|json|sarif] [--min-tokens N] [--include-tests] [--include-same-repo|--cross-repo-only] [--fail-on-seams]
   cargo octet transcript <PATH>
   cargo octet --version
 
@@ -793,6 +814,17 @@ Actions:
   pointer set|inspect|rollback
   session check|migrate|todo
   pure-cache check
+";
+
+const SEAMS_HELP: &str = "cargo octet seams [PATHS...]
+
+Options: --output-format human|json|sarif, --min-tokens N, --include-tests, --include-same-repo, --cross-repo-only, --fail-on-seams.
+
+Finds duplicated Rust code seams with vein-core: exact normalized-AST clones (vein/exact-clone), clones differing only in literal values (vein/literal-clone), near clones (vein/near-clone), and struct/enum/trait declarations with identical structural shapes (vein/type-shape-clone). Each PATH is one repository or crate directory (default `.`). One path compares units within it (--include-same-repo); two or more compare only across paths (--cross-repo-only). Either flag overrides that default.
+
+The walk reads `.rs` files in sorted order and skips hidden entries (including `.git`), symlinks, `target`, `vendor`, `node_modules`, `result`, and `result-*` directories, and, without --include-tests, `tests`, `benches`, `examples`, and `fixtures` directories plus `#[cfg(test)]` code. Files larger than 2 MiB or not UTF-8 are skipped and listed; more than 20000 source files in total or 64 directory levels below a path fail closed. --min-tokens sets the minimum normalized tokens per code unit (vein default 45). Human and JSON output list one diagnostic per clone side; SARIF output is the vein SARIF 2.1.0 log. --fail-on-seams exits 1 when any seam is found.
+
+Findings are structural similarity evidence for review; they do not prove semantic equivalence or that a shared abstraction is correct.
 ";
 
 const TRANSCRIPT_HELP: &str = "cargo octet transcript <PATH>
@@ -3351,6 +3383,76 @@ fn parse_transcript(args: &[String]) -> Result<TranscriptArgs, String> {
     })
 }
 
+// Flag parsing is one linear match over the subcommand's flags; splitting it would hide which flags
+// the command accepts.
+fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
+    let mut paths = Vec::new();
+    let mut output_format = None;
+    let mut min_tokens = None;
+    let mut include_tests = false;
+    let mut cross_repo: Option<(&str, vein_core::CrossRepoPolicy)> = None;
+    let mut fail_on_seams = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let (flag, inline_value) = arg.split_once('=').map_or((arg, None), |(flag, value)| (flag, Some(value)));
+        let mut take_value = || {
+            if let Some(value) = inline_value {
+                return Ok(value);
+            }
+            index += 1;
+            args.get(index).map(String::as_str).ok_or_else(|| format!("missing value after `{flag}`"))
+        };
+        match flag {
+            "--output-format" if output_format.is_none() => output_format = Some(parse_output_format(take_value()?)?),
+            "--min-tokens" if min_tokens.is_none() => {
+                let value = take_value()?;
+                let tokens = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|tokens| *tokens > 0)
+                    .ok_or_else(|| format!("`--min-tokens` expects a positive integer, got `{value}`"))?;
+                min_tokens = Some(tokens);
+            }
+            "--include-tests" if inline_value.is_none() && !include_tests => include_tests = true,
+            "--fail-on-seams" if inline_value.is_none() && !fail_on_seams => fail_on_seams = true,
+            "--include-same-repo" | "--cross-repo-only" if inline_value.is_none() => {
+                if let Some((previous, _)) = cross_repo {
+                    return Err(if previous == flag {
+                        format!("`{flag}` may be provided only once")
+                    } else {
+                        format!("`{previous}` and `{flag}` select conflicting seam pair policies")
+                    });
+                }
+                let policy = if flag == "--include-same-repo" {
+                    vein_core::CrossRepoPolicy::IncludeSameRepo
+                } else {
+                    vein_core::CrossRepoPolicy::CrossRepoOnly
+                };
+                cross_repo = Some((flag, policy));
+            }
+            "--output-format" | "--min-tokens" => return Err(format!("`{flag}` may be provided only once")),
+            "--include-tests" | "--fail-on-seams" if inline_value.is_none() => {
+                return Err(format!("`{flag}` may be provided only once"));
+            }
+            _ if arg.starts_with('-') => return Err(format!("unsupported seams argument `{arg}`")),
+            _ => paths.push(PathBuf::from(arg)),
+        }
+        index += 1;
+    }
+    if paths.is_empty() {
+        paths.push(PathBuf::from("."));
+    }
+    Ok(SeamsArgs {
+        paths,
+        output_format: output_format.unwrap_or(OutputFormat::Human),
+        min_tokens,
+        include_tests,
+        cross_repo: cross_repo.map(|(_, policy)| policy),
+        fail_on_seams,
+    })
+}
+
 fn parse_output_format(value: &str) -> Result<OutputFormat, String> {
     match value {
         "human" => Ok(OutputFormat::Human),
@@ -4549,6 +4651,93 @@ mod tests {
             },
             other => panic!("expected object args, got {other:?}"),
         }
+    }
+
+    fn parse_seams_argv(flags: &[&str]) -> Result<super::SeamsArgs, String> {
+        let argv = ["cargo", "octet", "seams"].iter().chain(flags).map(OsString::from);
+        match parse(argv)? {
+            CommandArgs::Seams(args) => Ok(args),
+            other => panic!("expected seams args, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn seams_parse_defaults_to_current_directory_and_human_output() {
+        let args = parse_seams_argv(&[]).expect("parse seams defaults");
+        assert_eq!(args.paths, vec![Path::new(".").to_path_buf()]);
+        assert_eq!(args.output_format, OutputFormat::Human);
+        assert_eq!(args.min_tokens, None);
+        assert!(!args.include_tests);
+        assert_eq!(args.cross_repo, None);
+        assert!(!args.fail_on_seams);
+    }
+
+    #[test]
+    fn seams_parse_accepts_every_flag_in_split_and_inline_forms() {
+        let args = parse_seams_argv(&[
+            "repo-a",
+            "--output-format",
+            "sarif",
+            "--min-tokens",
+            "30",
+            "--include-tests",
+            "--include-same-repo",
+            "--fail-on-seams",
+            "repo-b",
+        ])
+        .expect("parse split seams flags");
+        assert_eq!(args.paths, vec![Path::new("repo-a").to_path_buf(), Path::new("repo-b").to_path_buf()]);
+        assert_eq!(args.output_format, OutputFormat::Sarif);
+        assert_eq!(args.min_tokens, Some(30));
+        assert!(args.include_tests);
+        assert_eq!(args.cross_repo, Some(vein_core::CrossRepoPolicy::IncludeSameRepo));
+        assert!(args.fail_on_seams);
+
+        let args = parse_seams_argv(&["--output-format=json", "--min-tokens=12", "--cross-repo-only", "x"])
+            .expect("parse inline seams flags");
+        assert_eq!(args.output_format, OutputFormat::Json);
+        assert_eq!(args.min_tokens, Some(12));
+        assert_eq!(args.cross_repo, Some(vein_core::CrossRepoPolicy::CrossRepoOnly));
+        assert_eq!(args.paths, vec![Path::new("x").to_path_buf()]);
+    }
+
+    #[test]
+    fn seams_parse_rejects_invalid_repeated_or_conflicting_flags() {
+        for (flags, expected) in [
+            (&["--min-tokens", "0"][..], "`--min-tokens` expects a positive integer, got `0`"),
+            (&["--min-tokens=many"][..], "`--min-tokens` expects a positive integer, got `many`"),
+            (&["--min-tokens"][..], "missing value after `--min-tokens`"),
+            (&["--output-format", "xml"][..], "unsupported output format `xml`"),
+            (&["--include-same-repo", "--cross-repo-only"][..], "conflicting seam pair policies"),
+            (&["--cross-repo-only", "--cross-repo-only"][..], "`--cross-repo-only` may be provided only once"),
+            (&["--fail-on-seams", "--fail-on-seams"][..], "`--fail-on-seams` may be provided only once"),
+            (&["--output-format=json", "--output-format=json"][..], "`--output-format` may be provided only once"),
+            (&["--include-tests=yes"][..], "unsupported seams argument `--include-tests=yes`"),
+            (&["--exclude", "x"][..], "unsupported seams argument `--exclude`"),
+        ] {
+            let error = parse_seams_argv(flags).expect_err("invalid seams flags");
+            assert!(error.contains(expected), "{flags:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn seams_help_lists_every_flag() {
+        for argv in [["cargo", "octet", "seams", "--help"], ["cargo", "octet", "seams", "-h"]] {
+            let parsed = parse(argv.map(OsString::from)).expect("parse seams help");
+            assert!(matches!(parsed, CommandArgs::Help(HelpTopic::Seams)), "{parsed:?}");
+        }
+        let help = help_text(HelpTopic::Seams);
+        for flag in [
+            "--output-format human|json|sarif",
+            "--min-tokens N",
+            "--include-tests",
+            "--include-same-repo",
+            "--cross-repo-only",
+            "--fail-on-seams",
+        ] {
+            assert!(help.contains(flag), "seams help lacks `{flag}`");
+        }
+        assert!(help_text(HelpTopic::Root).contains("cargo octet seams [PATHS...]"));
     }
 
     #[test]

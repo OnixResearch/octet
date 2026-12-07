@@ -80,6 +80,28 @@
       "workspace_members": []
     },
     {
+      "admission_status": "Exact source intake of vein-core only for the `cargo octet seams` command. MIT OR Apache-2.0 is declared by this exact original workspace manifest; that tree has no standalone license text. Not build, lifecycle, publication, or release qualification.",
+      "archive_sha256": "a66f74b621208956ea927a31e50e986e387d7283313b83e89bc1c1c0f8550305",
+      "cargo_packages": [
+        "vein-core-0.1.0"
+      ],
+      "destination": "vendor/sources/vein",
+      "license": "MIT OR Apache-2.0 (declared by the exact original workspace manifest; no standalone license text exists at this revision)",
+      "name": "vein",
+      "paths": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "README.md",
+        "crates/vein-core"
+      ],
+      "projections": [],
+      "repository": "https://github.com/OnixResearch/vein.git",
+      "revision": "53478f3d880ab5cda65ef6ce96e2627b79ec5fbf",
+      "workspace_members": [
+        "crates/vein-core"
+      ]
+    },
+    {
       "admission_status": "Exact source intake only; not build, lifecycle, publication, or release qualification.",
       "archive_sha256": "77e14df0ca95624ae5d8e9fc9fe45aaa057fc7e698123cfadeb2d09e0600298b",
       "cargo_packages": [

@@ -52,6 +52,18 @@ let Source = {
       cargo_packages = ["bounded-exec-0.1.0", "bounded-exec-core-0.1.0"],
     },
     {
+      name = "vein",
+      repository = "https://github.com/OnixResearch/vein.git",
+      revision = "53478f3d880ab5cda65ef6ce96e2627b79ec5fbf",
+      license = "MIT OR Apache-2.0 (declared by the exact original workspace manifest; no standalone license text exists at this revision)",
+      archive_sha256 = "a66f74b621208956ea927a31e50e986e387d7283313b83e89bc1c1c0f8550305",
+      destination = "vendor/sources/vein",
+      paths = ["Cargo.toml", "Cargo.lock", "README.md", "crates/vein-core"],
+      cargo_packages = ["vein-core-0.1.0"],
+      workspace_members = ["crates/vein-core"],
+      admission_status = "Exact source intake of vein-core only for the `cargo octet seams` command. MIT OR Apache-2.0 is declared by this exact original workspace manifest; that tree has no standalone license text. Not build, lifecycle, publication, or release qualification.",
+    },
+    {
       name = "nickel-export",
       repository = "https://github.com/OnixResearch/nickel-export",
       revision = "257fafc1c746f1faf156207043a4c826bfb16d49",

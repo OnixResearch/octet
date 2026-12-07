@@ -35,6 +35,23 @@ pub(crate) struct RootFile {
     pub(crate) contents: Vec<u8>,
 }
 
+/// Kind of a directory entry, read from the entry itself without following symlinks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RootEntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// One directory entry; `len` is the entry's own size, never a symlink target's.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RootEntry {
+    pub(crate) name: std::ffi::OsString,
+    pub(crate) kind: RootEntryKind,
+    pub(crate) len: u64,
+}
+
 pub(crate) struct ArtifactRoot {
     root: CapabilityRoot,
 }
@@ -80,7 +97,7 @@ impl RootRelativePath {
         self.inner.display().to_string().replace('\\', "/")
     }
 
-    fn join_child(&self, child: &OsStr) -> Result<Self, String> {
+    pub(crate) fn join_child(&self, child: &OsStr) -> Result<Self, String> {
         let mut joined = if self.inner == Path::new(CURRENT_DIR) {
             PathBuf::new()
         } else {
@@ -180,6 +197,11 @@ impl SourceRoot {
 
     pub(crate) fn is_dir(&self, relative: &RootRelativePath) -> Result<bool, String> {
         self.root.is_dir(relative)
+    }
+
+    /// Lists the entries of an in-root directory, sorted by name, without following symlinks.
+    pub(crate) fn read_entries(&self, relative: &RootRelativePath) -> Result<Vec<RootEntry>, String> {
+        self.root.read_entries(relative)
     }
 }
 
@@ -434,6 +456,37 @@ impl CapabilityRoot {
             .collect::<Result<Vec<_>, String>>()?;
         names.sort();
         Ok(names)
+    }
+
+    fn read_entries(&self, relative: &RootRelativePath) -> Result<Vec<RootEntry>, String> {
+        let entry_error = |error: std::io::Error| {
+            format!("read {kind} path `{locator}` entry: {error}", kind = self.kind, locator = relative.display())
+        };
+        let mut entries = Vec::new();
+        let listing = self.dir.read_dir(relative.as_path()).map_err(|error| {
+            format!("read {kind} path `{locator}`: {error}", kind = self.kind, locator = relative.display())
+        })?;
+        for entry in listing {
+            let entry = entry.map_err(entry_error)?;
+            let file_type = entry.file_type().map_err(entry_error)?;
+            let kind = if file_type.is_symlink() {
+                RootEntryKind::Symlink
+            } else if file_type.is_dir() {
+                RootEntryKind::Dir
+            } else if file_type.is_file() {
+                RootEntryKind::File
+            } else {
+                RootEntryKind::Other
+            };
+            let len = entry.metadata().map_err(entry_error)?.len();
+            entries.push(RootEntry {
+                name: entry.file_name(),
+                kind,
+                len,
+            });
+        }
+        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(entries)
     }
 
     fn read_files_recursive(&self) -> Result<Vec<RootFile>, String> {
