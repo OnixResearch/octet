@@ -59,7 +59,7 @@ f7996379a841da4f289ccc61ae425207de5e1ba775f1525dd7b0d45230aca4a5  vendor/cargo/v
 fdec734d1332f4bb80c3be7e7e63ddad124d54a0824eeeae3cec5e580817baab  vendor/cargo/valence-core-0.1.0/testdata/transcripts/fail/malformed-artifact.json
 ce58e2e408c4a85e66d1264caca195fb93ac10c6c35ae652b45c8d787d39d783  vendor/cargo/valence-core-0.1.0/testdata/transcripts/pass/capability-policy-pass.json
 602a260628386382732afbcb885ee8d22f7cb87c67d2fa3fb0c729a9a454cfbe  vendor/cargo/valence-core-0.1.0/tests/hegel_property_laws.rs
-43c1ce146896a5e30a728edc205bbbde26d762c8941856882dec1836e47d5ca0  vendor/cargo/vein-core-0.1.0/.cargo-checksum.json
+3a5fb1e818988011361200f8519f5330f1d3a42679546be5ca9725a4ddad3694  vendor/cargo/vein-core-0.1.0/.cargo-checksum.json
 bcd1af8f60da4b9da42655bdc28be884370e2dd65b2d3f195fb473df19f9deed  vendor/cargo/vein-core-0.1.0/Cargo.toml
 6959338db8566fdca1a3861f185f5de152b9d4e909897dbd822fad064b9ed28b  vendor/cargo/vein-core-0.1.0/src/blocks.rs
 3aa8fe3e0c31d3c06234f182eda505ffcaa1f083f8124d2ae0ba63367bab69f3  vendor/cargo/vein-core-0.1.0/src/cairn.rs
@@ -81,8 +81,8 @@ a294c9556f91904faa9e5d8951fda3279498968a4b6f8b0e282becbc932d037b  vendor/cargo/v
 f466c092d22d207213db1cdde0280895aa639ffb2e8c881918cadcbb51921151  vendor/cargo/vein-core-0.1.0/src/extract/nickel.rs
 7cdf651f358c07e4b9e6fb20f849ecf396469060c0fa95ccace8c5d5015ff1af  vendor/cargo/vein-core-0.1.0/src/extract/planner.rs
 fc64c0c1545e7d82bbd2cf91527ba48861371a3662925b13e6f0c8f77ca8d16d  vendor/cargo/vein-core-0.1.0/src/extract/resolve.rs
-cfb61867bf2977db9020bc5c81057eeb69efbfc3ed030ed84a44154be33ffda8  vendor/cargo/vein-core-0.1.0/src/extract_dag.rs
-25746bb1c8caa2e750097a866e57dd6ed673fe7f3e024f04026d0e5882076dc3  vendor/cargo/vein-core-0.1.0/src/fleet_index.rs
+7b1936afe7820144d23d741b2fc551e5f7978bd50c1aa614ed58a1796fc5cfc3  vendor/cargo/vein-core-0.1.0/src/extract_dag.rs
+54a92febfe7b31796a4b07819d732adc79137025f2caa52b6f991f355575316f  vendor/cargo/vein-core-0.1.0/src/fleet_index.rs
 bb39d3ca4abb90ce8c74d8b355cc7b11ebdcdfb715e88bc97f0234fc6a899448  vendor/cargo/vein-core-0.1.0/src/index.rs
 743fd4f703637df75201c816f97e5726bd64c811008efd9a43936ec35247bf30  vendor/cargo/vein-core-0.1.0/src/intern.rs
 6aa0adb320857bf8d2da9a2a64fce9e55713c0c7350595137a0ba3c860081747  vendor/cargo/vein-core-0.1.0/src/lang/mod.rs
@@ -1339,8 +1339,8 @@ a294c9556f91904faa9e5d8951fda3279498968a4b6f8b0e282becbc932d037b  vendor/sources
 f466c092d22d207213db1cdde0280895aa639ffb2e8c881918cadcbb51921151  vendor/sources/vein/crates/vein-core/src/extract/nickel.rs
 7cdf651f358c07e4b9e6fb20f849ecf396469060c0fa95ccace8c5d5015ff1af  vendor/sources/vein/crates/vein-core/src/extract/planner.rs
 fc64c0c1545e7d82bbd2cf91527ba48861371a3662925b13e6f0c8f77ca8d16d  vendor/sources/vein/crates/vein-core/src/extract/resolve.rs
-cfb61867bf2977db9020bc5c81057eeb69efbfc3ed030ed84a44154be33ffda8  vendor/sources/vein/crates/vein-core/src/extract_dag.rs
-25746bb1c8caa2e750097a866e57dd6ed673fe7f3e024f04026d0e5882076dc3  vendor/sources/vein/crates/vein-core/src/fleet_index.rs
+7b1936afe7820144d23d741b2fc551e5f7978bd50c1aa614ed58a1796fc5cfc3  vendor/sources/vein/crates/vein-core/src/extract_dag.rs
+54a92febfe7b31796a4b07819d732adc79137025f2caa52b6f991f355575316f  vendor/sources/vein/crates/vein-core/src/fleet_index.rs
 bb39d3ca4abb90ce8c74d8b355cc7b11ebdcdfb715e88bc97f0234fc6a899448  vendor/sources/vein/crates/vein-core/src/index.rs
 743fd4f703637df75201c816f97e5726bd64c811008efd9a43936ec35247bf30  vendor/sources/vein/crates/vein-core/src/intern.rs
 6aa0adb320857bf8d2da9a2a64fce9e55713c0c7350595137a0ba3c860081747  vendor/sources/vein/crates/vein-core/src/lang/mod.rs
