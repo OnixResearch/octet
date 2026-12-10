@@ -12,15 +12,20 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::anti_unify::{AntiUnification, helper_name, render_helper_with_vis};
+use super::cross_crate::{
+    CrateCheckCtx, CrateIndependenceResult, TargetStdEnv, check_crate_independent,
+    normalize_env_for_std_env,
+};
 use super::diff::render_unified_diff;
 use super::edits::{
-    FlattenedUseKind, TARGET_MODULE_HEADER, apply_file_edits, block_byte_span, collect_needed_uses,
-    extract_fn_source_with_vis, fn_item_start_byte,
+    FlattenedUse, FlattenedUseKind, TARGET_MODULE_HEADER, apply_file_edits, block_byte_span,
+    collect_needed_uses, extract_fn_source_with_vis_and_rewrites, fn_item_start_byte,
 };
 use super::equivalence::{EquivalenceCheck, check_strict_alpha_equivalence, free_identifiers};
 use super::methods::plan_private_inline;
 use super::planner::{
-    FnSite, Planner, UnitIdentity, build_delegation_call, delegate_body_edit, find_crate_root_file,
+    FnSite, Planner, UnitIdentity, build_delegation_call, delegate_fn_edits, find_crate_root_file,
     module_path_from_crate_file, resolve_extract_target, spans_overlap, split_crate_src_prefix,
     visibility_rank,
 };
@@ -76,6 +81,11 @@ pub(super) enum CallStyle {
         target_prefix: String,
         /// Member crate directory prefix -> Rust identifier naming the target crate there.
         dep_idents: BTreeMap<String, String>,
+        /// External crate root identifiers verified as unconditionally compatible across
+        /// source crates and the target crate.
+        allowed_external_roots: BTreeSet<String>,
+        /// Target crate `std` / `#![no_std]` + edition environment.
+        std_env: TargetStdEnv,
     },
 }
 
@@ -120,6 +130,7 @@ impl GroupTarget {
             CallStyle::CrossCrate {
                 target_prefix,
                 dep_idents,
+                ..
             } => {
                 let prefix = split_crate_src_prefix(member_path)
                     .map(|(prefix, _)| prefix)
@@ -191,6 +202,9 @@ impl<'a> Planner<'a> {
             let exact = cluster.exact_kind == ExactMatchKind::ExactNormalizedAst;
             let mut groups: BTreeMap<(&str, &str, &str), Vec<CodeUnitRef>> = BTreeMap::new();
             for member in &cluster.members {
+                if self.is_read_only(member) {
+                    continue;
+                }
                 let strict = if exact {
                     ""
                 } else {
@@ -264,6 +278,14 @@ impl<'a> Planner<'a> {
         target: &GroupTarget,
         mode: GroupMode,
     ) -> Result<(), String> {
+        if members.iter().any(|m| self.is_read_only(m))
+            || self.config.read_only_repos.contains(&target.repo)
+        {
+            return Err(format!(
+                "refusing to auto-extract involving read-only repository `{}`",
+                target.repo
+            ));
+        }
         let (reference, others) = members
             .split_first()
             .ok_or_else(|| "empty clone group".to_owned())?;
@@ -400,9 +422,10 @@ impl<'a> Planner<'a> {
                 continue;
             }
             let call = build_delegation_call(&call_path, &site.func.sig, &[], &[])?;
-            edits.push(delegate_body_edit(
+            edits.extend(delegate_fn_edits(
                 site.unit,
                 site.src,
+                &site.func.sig,
                 &site.func.block,
                 &call,
                 format!("Delegate `{}` to `{call_path}`", site.unit.symbol),
@@ -502,6 +525,10 @@ impl<'a> Planner<'a> {
         let name_taken = target_state.fn_names.contains(&name)
             || target_state.imports.contains_key(&name)
             || target_state.unimported_free.contains(&name)
+            || self
+                .helper_names
+                .get(&target_key)
+                .is_some_and(|names| names.contains(&name))
             || existing.is_some_and(|e| e.idents.contains(&name))
             || target_src.is_some_and(|s| s.contains(&format!("fn {name}(")));
         if name_taken {
@@ -517,111 +544,255 @@ impl<'a> Planner<'a> {
             free_idents.extend(free_identifiers(member.func, &member.env.pattern_env()));
         }
         let needs = BodyNeeds::for_fn(&free_idents, reference.func);
-        let mut added = check_target_module(&reference.env, &needs, existing, target_state)?;
         let needed_uses = collect_needed_uses(reference.file, reference.func, needs.uses_methods)?;
-        if matches!(target.calls, CallStyle::CrossCrate { .. }) {
-            super::cross_crate::check_crate_independent(
-                reference.func,
-                &needed_uses,
-                &free_idents,
-                &reference.env,
-            )?;
-        }
-
-        // Carry over only the canonical single-leaf imports the helper needs, omitting
-        // leaves already imported by the target and failing on any conflicting binding.
-        let mut emit_uses = Vec::new();
-        for leaf in needed_uses {
-            match leaf.kind {
-                FlattenedUseKind::Binding => {
-                    if let Some(binding) = &leaf.binding {
-                        if let Some(existing_target) = existing {
-                            if existing_target.env.local_items.contains(binding) {
-                                return Err(format!(
-                                    "target module `{path}` already defines `{binding}`, conflicting with `{}`",
-                                    leaf.statement
-                                ));
-                            }
-                            if let Some(existing_keys) = existing_target.env.imports.get(binding) {
-                                if existing_keys.contains(&leaf.env_key) {
-                                    continue;
-                                }
-                                return Err(format!(
-                                    "target module `{path}` already imports `{binding}` from a different path than `{}`",
-                                    leaf.statement
-                                ));
-                            }
-                        }
-                        if target_state.fn_names.contains(binding) {
-                            return Err(format!(
-                                "target module `{path}` already defines `{binding}`, conflicting with `{}`",
-                                leaf.statement
-                            ));
-                        }
-                        if let Some(planned_keys) = target_state.imports.get(binding)
-                            && !planned_keys.contains(&leaf.env_key)
-                        {
-                            return Err(format!(
-                                "target module `{path}` already plans to import `{binding}` from a different path than `{}`",
-                                leaf.statement
-                            ));
-                        }
-                        added
-                            .imports
-                            .entry(binding.clone())
-                            .or_default()
-                            .insert(leaf.env_key);
-                    }
-                    emit_uses.push(leaf.statement);
-                }
-                FlattenedUseKind::AnonymousTrait => {
-                    if existing.is_some_and(|e| e.env.trait_candidates.contains(&leaf.env_key)) {
-                        continue;
-                    }
-                    emit_uses.push(leaf.statement);
-                }
-                FlattenedUseKind::Glob => {
-                    if existing.is_some_and(|e| e.env.globs.contains(&leaf.env_key)) {
-                        continue;
-                    }
-                    emit_uses.push(leaf.statement);
-                }
+        let (effective_env, crate_check) = match &target.calls {
+            CallStyle::CrossCrate {
+                allowed_external_roots,
+                std_env,
+                ..
+            } => {
+                let checked = check_crate_independent(&CrateCheckCtx {
+                    src: reference.src,
+                    func: reference.func,
+                    uses: &needed_uses,
+                    free_idents: &free_idents,
+                    env: &reference.env,
+                    allowed_external_roots,
+                    std_env: *std_env,
+                })?;
+                (normalize_env_for_std_env(&reference.env, *std_env), checked)
             }
-        }
+            CallStyle::SameCrate => (
+                Cow::Borrowed(reference.env.as_ref()),
+                CrateIndependenceResult {
+                    fn_span_rewrites: Vec::new(),
+                    rewritten_uses: needed_uses,
+                },
+            ),
+        };
+        let mut added = check_target_module(&effective_env, &needs, existing, target_state)?;
+        let emit_uses = filter_target_uses(
+            path,
+            crate_check.rewritten_uses,
+            existing,
+            target_state,
+            &mut added,
+        )?;
 
-        let mut fn_source =
-            extract_fn_source_with_vis(reference.src, reference.func, target.vis.keyword())?;
+        let mut fn_source = extract_fn_source_with_vis_and_rewrites(
+            reference.src,
+            reference.func,
+            target.vis.keyword(),
+            &crate_check.fn_span_rewrites,
+        )?;
         if !fn_source.ends_with('\n') {
             fn_source.push('\n');
         }
-        let target_edit = |kind: FileEditKind, replacement: String, description: String| FileEdit {
-            repo: target.repo.clone(),
-            path: path.to_owned(),
-            kind,
-            start_byte: 0,
-            end_byte: 0,
-            replacement,
-            description,
-        };
-        // One `//!` header for a new module, deduplicated imports below it, and the helper.
-        let mut edits = Vec::new();
-        if target_src.is_none() {
-            edits.push(target_edit(
-                FileEditKind::EnsureHeader,
-                TARGET_MODULE_HEADER.to_owned(),
-                format!("Ensure module header in `{path}`"),
-            ));
-        }
-        for u in emit_uses {
-            let description = format!("Ensure `{u}` in `{path}`");
-            edits.push(target_edit(FileEditKind::EnsureImport, u, description));
-        }
-        edits.push(target_edit(
-            FileEditKind::CreateOrAppendFile,
+        let edits = build_target_module_edits(
+            target,
+            target_src.is_none(),
+            emit_uses,
             fn_source,
             format!("Extract `{} fn {name}` into `{path}`", target.vis.keyword()),
-        ));
+        );
         Ok((edits, added))
+    }
+
+    /// Extract a cross-file or cross-crate literal-parameterized pair (`canon`, `dup`) into
+    /// a single shared helper inside `target`, delegating both functions with their own
+    /// literal arguments.
+    pub(super) fn extract_parameterized_to_target(
+        &mut self,
+        canon: &FnSite<'_>,
+        dup: &FnSite<'_>,
+        au: &AntiUnification,
+        target: &GroupTarget,
+    ) -> Result<(), String> {
+        if self.is_read_only(canon.unit)
+            || self.is_read_only(dup.unit)
+            || self.config.read_only_repos.contains(&target.repo)
+        {
+            return Err(format!(
+                "refusing to auto-extract involving read-only repository `{}`",
+                target.repo
+            ));
+        }
+        let target_key: SourceKey = (target.repo.clone(), target.path.clone());
+        let target_src = self.sources.get(&target_key).map(String::as_str);
+        let target_file = self.parsed_files.get(&target_key);
+        let target_env = self.file_envs.get(&target_key);
+        if target_src.is_some() && target_file.is_none() {
+            return Err(format!(
+                "existing target module `{}` failed to parse",
+                target.path
+            ));
+        }
+        let target_idents = target_file.map(file_idents);
+        let existing = match (target_env, target_idents.as_ref()) {
+            (Some(env), Some(idents)) => Some(ExistingTarget { env, idents }),
+            _ => None,
+        };
+
+        // Prove every free identifier in BOTH functions resolves identically across files.
+        let mut free_idents = free_identifiers(canon.func, &canon.env.pattern_env());
+        free_idents.extend(free_identifiers(dup.func, &dup.env.pattern_env()));
+        let needs = BodyNeeds::for_fn(&free_idents, canon.func);
+        check_cross_file_resolution(
+            (&canon.unit.path, &canon.env),
+            (&dup.unit.path, &dup.env),
+            &needs,
+        )?;
+
+        let empty = TargetModuleState::default();
+        let target_state = self.target_modules.get(&target_key).unwrap_or(&empty);
+        let needed_uses = collect_needed_uses(canon.file, canon.func, needs.uses_methods)?;
+        let (effective_env, crate_check) = match &target.calls {
+            CallStyle::CrossCrate {
+                allowed_external_roots,
+                std_env,
+                ..
+            } => {
+                let checked = check_crate_independent(&CrateCheckCtx {
+                    src: canon.src,
+                    func: canon.func,
+                    uses: &needed_uses,
+                    free_idents: &free_idents,
+                    env: &canon.env,
+                    allowed_external_roots,
+                    std_env: *std_env,
+                })?;
+                (normalize_env_for_std_env(&canon.env, *std_env), checked)
+            }
+            CallStyle::SameCrate => (
+                Cow::Borrowed(canon.env.as_ref()),
+                CrateIndependenceResult {
+                    fn_span_rewrites: Vec::new(),
+                    rewritten_uses: needed_uses,
+                },
+            ),
+        };
+        let mut added =
+            check_target_module(&effective_env, &needs, existing.as_ref(), target_state)?;
+
+        // Choose a collision-free helper name in `target`, checking existing idents,
+        // planned target-module symbols/imports, earlier parameterized helpers, and new
+        // `use` bindings.
+        let mut taken: BTreeSet<String> = BTreeSet::new();
+        if let Some(e) = existing.as_ref() {
+            taken.extend(e.idents.iter().cloned());
+        }
+        taken.extend(target_state.fn_names.iter().cloned());
+        taken.extend(target_state.imports.keys().cloned());
+        taken.extend(target_state.unimported_free.iter().cloned());
+        for leaf in &crate_check.rewritten_uses {
+            if let Some(binding) = &leaf.binding {
+                taken.insert(binding.clone());
+            }
+        }
+        let planned_helpers = self
+            .helper_names
+            .get(&target_key)
+            .cloned()
+            .unwrap_or_default();
+        let name = helper_name(&canon.func.sig.ident, &taken, &planned_helpers);
+
+        let emit_uses = filter_target_uses(
+            &target.path,
+            crate_check.rewritten_uses,
+            existing.as_ref(),
+            target_state,
+            &mut added,
+        )?;
+
+        let mut fn_source = render_helper_with_vis(
+            canon.src,
+            canon.func,
+            target.vis.keyword(),
+            &name,
+            au,
+            "",
+            &crate_check.fn_span_rewrites,
+        )?;
+        if !fn_source.ends_with('\n') {
+            fn_source.push('\n');
+        }
+
+        let mut edits = build_target_module_edits(
+            target,
+            target_src.is_none(),
+            emit_uses,
+            fn_source,
+            format!(
+                "Extract parameterized `{} fn {name}` into `{}`",
+                target.vis.keyword(),
+                target.path
+            ),
+        );
+        let decl = self.mod_decl_edit(target)?;
+        edits.extend(decl.iter().cloned());
+        edits.extend(target.extra_edits.iter().cloned());
+
+        let canon_call_path = target.call_path(&canon.unit.path, &name)?;
+        let dup_call_path = target.call_path(&dup.unit.path, &name)?;
+        let canon_call =
+            build_delegation_call(&canon_call_path, &canon.func.sig, &[], &au.left_args())?;
+        let dup_call = build_delegation_call(&dup_call_path, &dup.func.sig, &[], &au.right_args())?;
+        edits.extend(delegate_fn_edits(
+            canon.unit,
+            canon.src,
+            &canon.func.sig,
+            &canon.func.block,
+            &canon_call,
+            format!("Delegate `{}` to `{canon_call_path}`", canon.unit.symbol),
+        )?);
+        edits.extend(delegate_fn_edits(
+            dup.unit,
+            dup.src,
+            &dup.func.sig,
+            &dup.func.block,
+            &dup_call,
+            format!("Delegate `{}` to `{dup_call_path}`", dup.unit.symbol),
+        )?);
+
+        let preview_diff = self.checked_group_preview(&edits)?;
+        let summary = format!(
+            "Parameterize {}::{} & {}::{} -> {canon_call_path}({} literal parameter(s))",
+            canon.unit.path,
+            canon.unit.symbol,
+            dup.unit.path,
+            dup.unit.symbol,
+            au.holes.len()
+        );
+        self.commit(ExtractionAction {
+            id: format!("extract-{}", self.next_seq()),
+            kind: target.kind,
+            canonical: canon.unit.clone(),
+            duplicate: dup.unit.clone(),
+            edits,
+            summary,
+            preview_diff,
+        })?;
+
+        self.target_modules
+            .entry(target_key.clone())
+            .or_default()
+            .merge(name.clone(), added);
+        self.helper_names
+            .entry(target_key)
+            .or_default()
+            .insert(name);
+        if let Some(decl) = decl {
+            self.planned_mod_decls
+                .entry((decl.repo.clone(), decl.path.clone()))
+                .or_default()
+                .insert(mod_decl_name(&decl.replacement), decl.replacement.clone());
+        }
+        let canon_id = UnitIdentity::from_ref(canon.unit);
+        let dup_id = UnitIdentity::from_ref(dup.unit);
+        self.delegated_to.insert(dup_id.clone(), canon.unit.clone());
+        self.rewritten.insert(canon_id);
+        self.rewritten.insert(dup_id);
+        Ok(())
     }
 
     /// A helper planned into `target_key` by an earlier action that `reference` may reuse.
@@ -776,6 +947,9 @@ impl<'a> Planner<'a> {
             if key.1.ends_with(".rs") {
                 syn::parse_file(&updated)
                     .map_err(|e| format!("rewritten `{}` does not parse: {e}", key.1))?;
+            } else if key.1.ends_with(".toml") {
+                toml::from_str::<toml::Value>(&updated)
+                    .map_err(|e| format!("rewritten `{}` is not valid TOML: {e}", key.1))?;
             }
             diffs.push(render_unified_diff(
                 &key.1,
@@ -839,6 +1013,7 @@ fn is_delegation_to_target(site: &FnSite<'_>, target: &GroupTarget) -> bool {
         CallStyle::CrossCrate {
             target_prefix,
             dep_idents,
+            ..
         } => {
             let Some((prefix, _)) = split_crate_src_prefix(&site.unit.path) else {
                 return false;
@@ -918,6 +1093,123 @@ fn declared_mod_vis(file: &syn::File, name: &str) -> Option<syn::Visibility> {
         syn::Item::Mod(m) if m.ident == name => Some(m.vis.clone()),
         _ => None,
     })
+}
+
+/// Carry over only the canonical single-leaf imports a helper needs, omitting leaves
+/// already imported by the target and failing on any conflicting binding.
+fn filter_target_uses(
+    path: &str,
+    needed_uses: Vec<FlattenedUse>,
+    existing: Option<&ExistingTarget<'_>>,
+    target_state: &TargetModuleState,
+    added: &mut TargetModuleState,
+) -> Result<Vec<String>, String> {
+    let mut emit_uses = Vec::new();
+    for leaf in needed_uses {
+        match leaf.kind {
+            FlattenedUseKind::Binding => {
+                if let Some(binding) = &leaf.binding {
+                    if let Some(existing_target) = existing {
+                        if existing_target.env.local_items.contains(binding) {
+                            return Err(format!(
+                                "target module `{path}` already defines `{binding}`, conflicting with `{}`",
+                                leaf.statement
+                            ));
+                        }
+                        if let Some(existing_keys) = existing_target.env.imports.get(binding) {
+                            if existing_keys.contains(&leaf.env_key) {
+                                continue;
+                            }
+                            return Err(format!(
+                                "target module `{path}` already imports `{binding}` from a different path than `{}`",
+                                leaf.statement
+                            ));
+                        }
+                    }
+                    if target_state.fn_names.contains(binding) {
+                        return Err(format!(
+                            "target module `{path}` already defines `{binding}`, conflicting with `{}`",
+                            leaf.statement
+                        ));
+                    }
+                    if let Some(planned_keys) = target_state.imports.get(binding)
+                        && !planned_keys.contains(&leaf.env_key)
+                    {
+                        return Err(format!(
+                            "target module `{path}` already plans to import `{binding}` from a different path than `{}`",
+                            leaf.statement
+                        ));
+                    }
+                    added
+                        .imports
+                        .entry(binding.clone())
+                        .or_default()
+                        .insert(leaf.env_key);
+                }
+                emit_uses.push(leaf.statement);
+            }
+            FlattenedUseKind::AnonymousTrait => {
+                if existing.is_some_and(|e| e.env.trait_candidates.contains(&leaf.env_key)) {
+                    continue;
+                }
+                emit_uses.push(leaf.statement);
+            }
+            FlattenedUseKind::Glob => {
+                if existing.is_some_and(|e| e.env.globs.contains(&leaf.env_key)) {
+                    continue;
+                }
+                emit_uses.push(leaf.statement);
+            }
+        }
+    }
+    Ok(emit_uses)
+}
+
+/// Build the target-module edits (optional `//!` header, deduplicated imports, and
+/// appended helper item).
+fn build_target_module_edits(
+    target: &GroupTarget,
+    create_module: bool,
+    emit_uses: Vec<String>,
+    fn_source: String,
+    append_description: String,
+) -> Vec<FileEdit> {
+    let path = target.path.as_str();
+    let target_edit = |kind: FileEditKind, replacement: String, description: String| FileEdit {
+        repo: target.repo.clone(),
+        path: path.to_owned(),
+        kind,
+        start_byte: 0,
+        end_byte: 0,
+        replacement,
+        description,
+    };
+    let mut edits = Vec::new();
+    if create_module {
+        if target.kind == ExtractionActionKind::NewSharedCrateExtract {
+            edits.push(target_edit(
+                FileEditKind::CreateFile,
+                format!("{TARGET_MODULE_HEADER}\n"),
+                format!("Create `{path}` with module header"),
+            ));
+        } else {
+            edits.push(target_edit(
+                FileEditKind::EnsureHeader,
+                TARGET_MODULE_HEADER.to_owned(),
+                format!("Ensure module header in `{path}`"),
+            ));
+        }
+    }
+    for u in emit_uses {
+        let description = format!("Ensure `{u}` in `{path}`");
+        edits.push(target_edit(FileEditKind::EnsureImport, u, description));
+    }
+    edits.push(target_edit(
+        FileEditKind::CreateOrAppendFile,
+        fn_source,
+        append_description,
+    ));
+    edits
 }
 
 /// Module name of a `<vis> mod <name>;` declaration line.
@@ -1268,16 +1560,10 @@ mod tests {
         // Feed the post-Run-1 files into Run 2 with the exact same config.
         let mut round2_files: Vec<(&str, String)> = Vec::new();
         for (path, orig) in &files {
-            let text = updated
-                .get(*path)
-                .cloned()
-                .unwrap_or_else(|| orig.clone());
+            let text = updated.get(*path).cloned().unwrap_or_else(|| orig.clone());
             round2_files.push((*path, text));
         }
-        round2_files.push((
-            "src/vein_shared.rs",
-            updated["src/vein_shared.rs"].clone(),
-        ));
+        round2_files.push(("src/vein_shared.rs", updated["src/vein_shared.rs"].clone()));
         let (plan2, _) = run_plan(&round2_files, &cfg);
         assert!(plan2.actions.is_empty(), "{:#?}", plan2.actions);
         assert!(
@@ -1303,7 +1589,10 @@ mod tests {
             "use std::collections::BTreeMap as HashMap;",
         );
         let files = vec![
-            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n".to_owned()),
+            (
+                "src/lib.rs",
+                "pub mod a;\npub mod b;\npub mod c;\n".to_owned(),
+            ),
             ("src/a.rs", private("count_a", "xs", "m", "use_a")),
             ("src/b.rs", private("count_b", "ys", "n", "use_b")),
             ("src/c.rs", bad_c),
@@ -1312,8 +1601,16 @@ mod tests {
             run_plan(&files, &shared(PrivateInlinePolicy::InlineCrossFilePrivate));
         assert_eq!(plan.actions.len(), 1, "{:#?}", plan.manual_plans);
         let out = apply_all(&plan, &sources);
-        assert!(!out["src/a.rs"].contains("fn count_a"), "{}", out["src/a.rs"]);
-        assert!(!out["src/b.rs"].contains("fn count_b"), "{}", out["src/b.rs"]);
+        assert!(
+            !out["src/a.rs"].contains("fn count_a"),
+            "{}",
+            out["src/a.rs"]
+        );
+        assert!(
+            !out["src/b.rs"].contains("fn count_b"),
+            "{}",
+            out["src/b.rs"]
+        );
         assert!(
             !plan.manual_plans.is_empty(),
             "incompatible member `c` must still get a manual plan even when `a` was inlined"

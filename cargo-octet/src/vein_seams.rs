@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use vein_core::Analyzer;
 use vein_core::CrossRepoPolicy;
 use vein_core::TestPolicy;
+use vein_core::fleet_index::FleetLeafIndex;
 use vein_core::octet_api::OctetSeamCheckConfig;
 use vein_core::octet_api::OctetSeamDiagnostic;
 use vein_core::octet_api::SeamSeverity;
@@ -43,6 +44,8 @@ const DEFAULT_LIMITS: WalkLimits = WalkLimits {
     max_file_bytes: 2 * 1024 * 1024,
     max_depth: 64,
 };
+/// Maximum allowed serialized `FleetLeafIndex` JSON file size (16 MiB).
+const MAX_FLEET_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Bounds on one `seams` walk; exceeding `max_files` or `max_depth` fails closed.
 #[derive(Clone, Copy, Debug)]
@@ -122,17 +125,26 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
     }
     corpus.sources.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
     corpus.skipped.sort_by(|left, right| (&left.repo, &left.path).cmp(&(&right.repo, &right.path)));
+    let fleet_index = match &args.fleet_index {
+        Some(path) if args.output_format == OutputFormat::Sarif => {
+            return Err(
+                "`--fleet-index` cannot be combined with `--output-format sarif`; use `human` or `json`".to_owned()
+            );
+        }
+        Some(path) => Some(load_fleet_index(path)?),
+        None => None,
+    };
     let config = seam_config(args);
     match args.output_format {
         OutputFormat::Human => {
-            let diagnostics = vein_core::octet_api::check_sources_for_seams(&corpus.sources, &config);
+            let diagnostics = collect_diagnostics(&corpus.sources, fleet_index.as_ref(), &config);
             Ok(SeamsOutcome {
                 rendered: render_human(&targets, &corpus, &config, &diagnostics),
                 seams_found: !diagnostics.is_empty(),
             })
         }
         OutputFormat::Json => {
-            let diagnostics = vein_core::octet_api::check_sources_for_seams(&corpus.sources, &config);
+            let diagnostics = collect_diagnostics(&corpus.sources, fleet_index.as_ref(), &config);
             Ok(SeamsOutcome {
                 rendered: render_json(&targets, &corpus, &config, &diagnostics)?,
                 seams_found: !diagnostics.is_empty(),
@@ -152,6 +164,34 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
             })
         }
     }
+}
+
+fn collect_diagnostics(
+    sources: &[(String, String, String)],
+    fleet_index: Option<&FleetLeafIndex>,
+    config: &OctetSeamCheckConfig,
+) -> Vec<OctetSeamDiagnostic> {
+    let mut diagnostics = vein_core::octet_api::check_sources_for_seams(sources, config);
+    if let Some(index) = fleet_index {
+        diagnostics.extend(vein_core::octet_api::check_sources_against_fleet_index(sources, index, config));
+    }
+    diagnostics
+}
+
+fn load_fleet_index(path: &Path) -> Result<FleetLeafIndex, String> {
+    let canonical =
+        std::fs::canonicalize(path).map_err(|error| format!("resolve fleet index `{}`: {error}", path.display()))?;
+    let parent = canonical
+        .parent()
+        .ok_or_else(|| format!("fleet index `{}` has no parent directory", canonical.display()))?;
+    let file_name = canonical
+        .file_name()
+        .ok_or_else(|| format!("fleet index `{}` has no file name", canonical.display()))?;
+    let root = SourceRoot::open_existing(parent)?;
+    let relative = RootRelativePath::current().join_child(file_name)?;
+    let bytes = root.read_bounded(&relative, MAX_FLEET_INDEX_BYTES)?;
+    FleetLeafIndex::from_json_bytes(&bytes)
+        .map_err(|error| format!("invalid fleet index `{}`: {error}", path.display()))
 }
 
 /// One path selects same-repo pairs and several select cross-repo pairs, unless overridden.
@@ -727,5 +767,73 @@ mod tests {
         ]);
         assert_eq!(report["min_fn_tokens"], 400);
         assert_eq!(report["rule_counts"], serde_json::json!({ "vein/type-shape-clone": 2 }));
+    }
+
+    #[test]
+    fn vein_seams_fleet_index_blocks_owned_leaf_duplicates_with_delegation_advice() {
+        use vein_core::fleet_index::LeafCrateInput;
+        use vein_core::index::AnalysisConfig;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let leaf_src = r#"pub fn is_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+"#;
+        let fleet_index = FleetLeafIndex::build(
+            &[LeafCrateInput {
+                crate_name: "content_identity_core".to_owned(),
+                package_name: "content-identity-core".to_owned(),
+                repo: "content-identity-core".to_owned(),
+                files: vec![("src/lib.rs".to_owned(), leaf_src.to_owned())],
+            }],
+            &AnalysisConfig::default(),
+        );
+        let index_path = temp.path().join("fleet-index.json");
+        fs::write(&index_path, fleet_index.to_json_bytes().expect("encode fleet index")).expect("write fleet index");
+
+        let consumer = temp.path().join("consumer-service");
+        write(
+            &consumer,
+            "src/lib.rs",
+            r#"fn local_blake3_check(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+"#,
+        );
+
+        let args = parse_args(&[
+            "--output-format",
+            "json",
+            "--fleet-index",
+            index_path.to_str().expect("utf8"),
+            "--fail-on-seams",
+            consumer.to_str().expect("utf8"),
+        ]);
+        let outcome = execute(&args, DEFAULT_LIMITS).expect("fleet-index seams run");
+        assert!(outcome.seams_found);
+        assert_eq!(exit_code(&args, &outcome), SEAMS_FOUND_EXIT);
+
+        let report: serde_json::Value = serde_json::from_str(&outcome.rendered).expect("valid json");
+        assert_eq!(report["rule_counts"]["vein/fleet-leaf-duplicate"], 1, "{report:#}");
+        let diag = &report["diagnostics"][0];
+        assert_eq!(diag["rule_id"], "vein/fleet-leaf-duplicate", "{diag:#}");
+        assert_eq!(diag["counterpart_symbol"], "content_identity_core::is_blake3_hex", "{diag:#}");
+        assert!(
+            diag["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("delegate to `content_identity_core::is_blake3_hex")),
+            "{diag:#}"
+        );
+
+        // SARIF + --fleet-index fails closed clearly.
+        let sarif_args = parse_args(&[
+            "--output-format",
+            "sarif",
+            "--fleet-index",
+            index_path.to_str().expect("utf8"),
+            consumer.to_str().expect("utf8"),
+        ]);
+        let error = execute(&sarif_args, DEFAULT_LIMITS).expect_err("sarif with fleet-index rejected");
+        assert!(error.contains("cannot be combined with `--output-format sarif`"), "{error}");
     }
 }

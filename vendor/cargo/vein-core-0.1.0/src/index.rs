@@ -18,11 +18,55 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::cluster::{
-    ClusterEdge, DisjointSet, SeamCluster, StructuralTypeCluster, TypeShape,
-    build_seam_clusters, build_structural_type_clusters, canonical_unit_order,
+    ClusterEdge, DisjointSet, SeamCluster, StructuralTypeCluster, TypeShape, build_seam_clusters,
+    build_structural_type_clusters_with_scope, canonical_unit_order,
 };
 use crate::intern::{MinHashSignature, lsh_band_keys, sorted_intersection_count};
-use crate::normalize::UnitKind;
+use crate::normalize::{UnitKind, Visibility};
+
+/// Provenance of a scanned repository or package.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum SourceRole {
+    #[default]
+    FirstParty,
+    DirectDependency,
+    TransitiveDependency,
+}
+
+impl SourceRole {
+    /// Whether this source originates from an external/dependency package rather than first-party code.
+    pub fn is_dependency(self) -> bool {
+        !matches!(self, Self::FirstParty)
+    }
+
+    /// Whether this source originates from a first-party repository.
+    pub fn is_first_party(self) -> bool {
+        matches!(self, Self::FirstParty)
+    }
+}
+
+/// Controls whether dependency code units are matched only against first-party
+/// code or also against other dependencies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DepMatchScope {
+    #[default]
+    FirstPartyVsDeps,
+    IncludeDepVsDep,
+}
 
 /// Controls whether similarity matches must cross repository boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -86,6 +130,12 @@ pub struct AnalysisConfig {
     /// Sub-function AST block clone detection policy.
     #[serde(default)]
     pub block_detection: BlockDetectionPolicy,
+    /// Controls whether dependency units match only against first-party code or also each other.
+    #[serde(default)]
+    pub dep_match_scope: DepMatchScope,
+    /// When `true`, skip non-public items from dependency repositories.
+    #[serde(default)]
+    pub dep_public_only: bool,
 }
 
 fn default_lsh_threshold_units() -> usize {
@@ -108,6 +158,8 @@ impl Default for AnalysisConfig {
             test_policy: TestPolicy::ExcludeTests,
             lsh_threshold_units: default_lsh_threshold_units(),
             block_detection: BlockDetectionPolicy::Disabled,
+            dep_match_scope: DepMatchScope::FirstPartyVsDeps,
+            dep_public_only: false,
         }
     }
 }
@@ -132,6 +184,12 @@ pub struct CodeUnitRef {
     pub literal_blake3: String,
     #[serde(default)]
     pub is_test: bool,
+    #[serde(default)]
+    pub role: SourceRole,
+    #[serde(default)]
+    pub visibility: Visibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
 }
 
 /// One discovered structural similarity seam between two code units.
@@ -293,6 +351,18 @@ pub fn score_index(
     )
 }
 
+/// Inputs for internal scoring with explicit dependency-only repo tracking.
+pub(crate) struct ScoreInput<'a> {
+    pub units: &'a [CodeUnitRef],
+    pub shingles: &'a [Vec<u64>],
+    pub type_repos: &'a BTreeMap<String, BTreeSet<String>>,
+    pub type_shapes: &'a [TypeShape],
+    pub dep_only_repos: &'a BTreeSet<String>,
+    pub files_indexed: usize,
+    pub files_skipped_parse_error: usize,
+    pub config: &'a AnalysisConfig,
+}
+
 /// Two-tier scoring over sorted, deduplicated shingle sets (`shingles[i]` belongs to `units[i]`).
 pub fn score_index_fast(
     units: &[CodeUnitRef],
@@ -303,6 +373,49 @@ pub fn score_index_fast(
     files_skipped_parse_error: usize,
     config: &AnalysisConfig,
 ) -> AnalysisReport {
+    let mut first_party_repos: BTreeSet<&str> = BTreeSet::new();
+    let mut dep_repos: BTreeSet<&str> = BTreeSet::new();
+    for u in units {
+        if u.role.is_first_party() {
+            first_party_repos.insert(u.repo.as_str());
+        } else {
+            dep_repos.insert(u.repo.as_str());
+        }
+    }
+    for ts in type_shapes {
+        if ts.role.is_first_party() {
+            first_party_repos.insert(ts.repo.as_str());
+        } else {
+            dep_repos.insert(ts.repo.as_str());
+        }
+    }
+    let dep_only_repos: BTreeSet<String> = dep_repos
+        .difference(&first_party_repos)
+        .map(|s| (*s).to_owned())
+        .collect();
+    score_index_with_input(ScoreInput {
+        units,
+        shingles,
+        type_repos,
+        type_shapes,
+        dep_only_repos: &dep_only_repos,
+        files_indexed,
+        files_skipped_parse_error,
+        config,
+    })
+}
+
+pub(crate) fn score_index_with_input(input: ScoreInput<'_>) -> AnalysisReport {
+    let ScoreInput {
+        units,
+        shingles,
+        type_repos,
+        type_shapes,
+        dep_only_repos,
+        files_indexed,
+        files_skipped_parse_error,
+        config,
+    } = input;
     let n = units.len().min(shingles.len());
     let ctx = Ctx {
         units: &units[..n],
@@ -310,7 +423,13 @@ pub fn score_index_fast(
         config,
     };
     let mut active: Vec<usize> = (0..n)
-        .filter(|&i| config.test_policy.admits(units[i].is_test))
+        .filter(|&i| {
+            let u = &units[i];
+            config.test_policy.admits(u.is_test)
+                && !(u.role.is_dependency()
+                    && config.dep_public_only
+                    && u.visibility != Visibility::Public)
+        })
         .collect();
     // Every later stage (groups, Tier 2 nodes, candidate pairs, edges) follows this
     // order, so the input permutation of `units` cannot leak into the report.
@@ -351,9 +470,13 @@ pub fn score_index_fast(
         files_skipped_parse_error,
         units_indexed: units.len(),
         matches,
-        repeated_types: repeated_types(type_repos, config),
+        repeated_types: repeated_types(type_repos, dep_only_repos, config),
         clusters: build_seam_clusters(ctx.units, &groups, &edges),
-        structural_type_clusters: build_structural_type_clusters(type_shapes, config.cross_repo),
+        structural_type_clusters: build_structural_type_clusters_with_scope(
+            type_shapes,
+            config.cross_repo,
+            config.dep_match_scope,
+        ),
     }
 }
 
@@ -363,6 +486,8 @@ struct Node {
     members: Vec<usize>,
     /// `Some(repo)` when every member lives in the same repo.
     single_repo: Option<String>,
+    /// `true` when at least one member of this node is first-party.
+    has_first_party: bool,
 }
 
 struct Ctx<'a> {
@@ -373,8 +498,25 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn cross_ok(&self, a: usize, b: usize) -> bool {
-        self.config.cross_repo == CrossRepoPolicy::IncludeSameRepo
-            || self.units[a].repo != self.units[b].repo
+        let ua = &self.units[a];
+        let ub = &self.units[b];
+        if self.config.cross_repo == CrossRepoPolicy::CrossRepoOnly && ua.repo == ub.repo {
+            return false;
+        }
+        // Suppress cross-repo self-clones between two discovered dependency checkouts
+        // of the exact same package (e.g. `syn@1` vs `syn@2`, or two git revisions of
+        // an `--owned-org` dependency such as `artifact-auth-core:rev1` vs `:rev2`).
+        // Explicitly scanned CLI repos have `package_name: None`.
+        if ua.repo != ub.repo
+            && let (Some(pa), Some(pb)) = (&ua.package_name, &ub.package_name)
+            && pa == pb
+        {
+            return false;
+        }
+        match self.config.dep_match_scope {
+            DepMatchScope::FirstPartyVsDeps => ua.role.is_first_party() || ub.role.is_first_party(),
+            DepMatchScope::IncludeDepVsDep => true,
+        }
     }
 
     fn unit_order(&self, a: usize, b: usize) -> Ordering {
@@ -438,8 +580,19 @@ impl Ctx<'_> {
         (shared, jaccard, containment)
     }
 
-    fn make_match(&self, a: usize, b: usize, shared: usize, jaccard: f64, containment: f64) -> CloneMatch {
-        let (l, r) = if self.unit_order(a, b) == Ordering::Greater { (b, a) } else { (a, b) };
+    fn make_match(
+        &self,
+        a: usize,
+        b: usize,
+        shared: usize,
+        jaccard: f64,
+        containment: f64,
+    ) -> CloneMatch {
+        let (l, r) = if self.unit_order(a, b) == Ordering::Greater {
+            (b, a)
+        } else {
+            (a, b)
+        };
         CloneMatch {
             kind: self.units[l].kind,
             jaccard,
@@ -459,27 +612,47 @@ impl Ctx<'_> {
         ranked: &mut Vec<(usize, CloneMatch)>,
         edges: &mut Vec<ClusterEdge>,
     ) {
-        let Some((&canon, rest)) = group.split_first() else {
-            return;
+        let anchor = match self.config.dep_match_scope {
+            DepMatchScope::FirstPartyVsDeps => {
+                let Some(&fp) = group.iter().find(|&&m| self.units[m].role.is_first_party()) else {
+                    return;
+                };
+                fp
+            }
+            DepMatchScope::IncludeDepVsDep => {
+                let Some(&first) = group.first() else {
+                    return;
+                };
+                first
+            }
         };
-        let alt = group
+        let Some(alt) = group
             .iter()
             .copied()
-            .find(|&m| self.units[m].repo != self.units[canon].repo);
-        if self.config.cross_repo == CrossRepoPolicy::CrossRepoOnly && alt.is_none() {
+            .find(|&m| m != anchor && self.cross_ok(anchor, m))
+        else {
             return;
-        }
-        // Under CrossRepoOnly, members sharing the canonical's repo attach to `alt`.
-        let star: Vec<(usize, usize)> = rest
+        };
+        // Members that cannot pair directly with `anchor` (e.g. same repo under
+        // CrossRepoOnly, or same dep package under IncludeDepVsDep) attach to `alt`
+        // only when `(alt, m)` itself obeys `cross_ok`.
+        let star: Vec<(usize, usize)> = group
             .iter()
-            .filter_map(|&m| {
-                if self.cross_ok(canon, m) {
-                    Some((canon, m))
+            .copied()
+            .filter(|&m| m != anchor)
+            .filter_map(|m| {
+                if self.cross_ok(anchor, m) {
+                    Some((anchor, m))
+                } else if m != alt && self.cross_ok(alt, m) {
+                    Some((alt, m))
                 } else {
-                    alt.map(|a| (a, m))
+                    None
                 }
             })
             .collect();
+        if star.is_empty() {
+            return;
+        }
         for &(a, b) in &star {
             let (_, jaccard, _) = self.overlap(a, b);
             edges.push(ClusterEdge {
@@ -500,7 +673,11 @@ impl Ctx<'_> {
         } else {
             star
         };
-        for (rank, (a, b)) in pairs.into_iter().take(EXACT_MAX_PAIRS_PER_BUCKET).enumerate() {
+        for (rank, (a, b)) in pairs
+            .into_iter()
+            .take(EXACT_MAX_PAIRS_PER_BUCKET)
+            .enumerate()
+        {
             let (shared, jaccard, containment) = self.overlap(a, b);
             ranked.push((rank, self.make_match(a, b, shared, jaccard, containment)));
         }
@@ -534,10 +711,12 @@ impl Ctx<'_> {
                     .iter()
                     .all(|&m| &self.units[m].repo == repo)
                     .then(|| repo.clone());
+                let has_first_party = members.iter().any(|&m| self.units[m].role.is_first_party());
                 Some(Node {
                     rep: i,
                     members,
                     single_repo,
+                    has_first_party,
                 })
             })
             .collect()
@@ -552,14 +731,20 @@ impl Ctx<'_> {
             }
         }
         let min_shared = self.config.min_shared_shingles.max(1);
+        let fp_only_scope = self.config.dep_match_scope == DepMatchScope::FirstPartyVsDeps;
         let mut counts = vec![0usize; nodes.len()];
         let mut touched: Vec<usize> = Vec::new();
         let mut out: Vec<(usize, usize)> = Vec::new();
         for (p, node) in nodes.iter().enumerate() {
             for h in &self.shingles[node.rep] {
-                let Some(list) = postings.get(h) else { continue };
+                let Some(list) = postings.get(h) else {
+                    continue;
+                };
                 let start = list.partition_point(|&q| q <= p);
                 for &q in &list[start..] {
+                    if fp_only_scope && !node.has_first_party && !nodes[q].has_first_party {
+                        continue;
+                    }
                     if counts[q] == 0 {
                         touched.push(q);
                     }
@@ -578,20 +763,51 @@ impl Ctx<'_> {
     }
 
     /// MinHash/LSH candidate pairs `(p, q)`, `p < q`, sharing at least one band bucket.
+    ///
+    /// Under [`DepMatchScope::FirstPartyVsDeps`], each band bucket is partitioned into
+    /// first-party nodes and dependency-only nodes so `(dep, dep)` pairs are never
+    /// generated, avoiding O(k^2) blowups on dependency boilerplate buckets.
     fn lsh_candidates(&self, nodes: &[Node]) -> Vec<(usize, usize)> {
         let mut entries: Vec<(u8, u64, usize)> = nodes
             .iter()
             .enumerate()
             .flat_map(|(ni, node)| {
                 let sig = MinHashSignature::from_shingles(&self.shingles[node.rep]);
-                lsh_band_keys(&sig).into_iter().map(move |(band, key)| (band, key, ni))
+                lsh_band_keys(&sig)
+                    .into_iter()
+                    .map(move |(band, key)| (band, key, ni))
             })
             .collect();
         entries.sort_unstable();
         let mut out: Vec<(usize, usize)> = Vec::new();
-        for run in entries.chunk_by(|x, y| x.0 == y.0 && x.1 == y.1) {
-            for (pi, &(_, _, p)) in run.iter().enumerate() {
-                out.extend(run[pi + 1..].iter().map(|&(_, _, q)| (p, q)));
+        match self.config.dep_match_scope {
+            DepMatchScope::FirstPartyVsDeps => {
+                for run in entries.chunk_by(|x, y| x.0 == y.0 && x.1 == y.1) {
+                    let mut fp_nodes: Vec<usize> = Vec::new();
+                    let mut dep_only_nodes: Vec<usize> = Vec::new();
+                    for &(_, _, ni) in run {
+                        if nodes[ni].has_first_party {
+                            fp_nodes.push(ni);
+                        } else {
+                            dep_only_nodes.push(ni);
+                        }
+                    }
+                    for (pi, &p) in fp_nodes.iter().enumerate() {
+                        for &q in &fp_nodes[pi + 1..] {
+                            out.push((p.min(q), p.max(q)));
+                        }
+                        for &q in &dep_only_nodes {
+                            out.push((p.min(q), p.max(q)));
+                        }
+                    }
+                }
+            }
+            DepMatchScope::IncludeDepVsDep => {
+                for run in entries.chunk_by(|x, y| x.0 == y.0 && x.1 == y.1) {
+                    for (pi, &(_, _, p)) in run.iter().enumerate() {
+                        out.extend(run[pi + 1..].iter().map(|&(_, _, q)| (p.min(q), p.max(q))));
+                    }
+                }
             }
         }
         out.sort_unstable();
@@ -599,7 +815,7 @@ impl Ctx<'_> {
         out
     }
 
-    /// Pick concrete endpoints for a node pair honoring the cross-repo policy.
+    /// Pick concrete endpoints for a node pair honoring the cross-repo and dep-match policies.
     fn endpoints(&self, p: &Node, q: &Node) -> Option<(usize, usize)> {
         if self.cross_ok(p.rep, q.rep) {
             return Some((p.rep, q.rep));
@@ -607,14 +823,27 @@ impl Ctx<'_> {
         if let Some(&m) = q.members.iter().find(|&&m| self.cross_ok(p.rep, m)) {
             return Some((p.rep, m));
         }
-        p.members
-            .iter()
-            .find(|&&m| self.cross_ok(m, q.rep))
-            .map(|&m| (m, q.rep))
+        if let Some(&m) = p.members.iter().find(|&&m| self.cross_ok(m, q.rep)) {
+            return Some((m, q.rep));
+        }
+        for &a in &p.members {
+            for &b in &q.members {
+                if self.cross_ok(a, b) {
+                    return Some((a, b));
+                }
+            }
+        }
+        None
     }
 
     fn verify_near(&self, p: &Node, q: &Node) -> Option<(CloneMatch, ClusterEdge)> {
         if self.units[p.rep].kind != self.units[q.rep].kind {
+            return None;
+        }
+        if self.config.dep_match_scope == DepMatchScope::FirstPartyVsDeps
+            && !p.has_first_party
+            && !q.has_first_party
+        {
             return None;
         }
         if self.config.cross_repo == CrossRepoPolicy::CrossRepoOnly
@@ -657,14 +886,18 @@ fn match_order(a: &(usize, CloneMatch), b: &(usize, CloneMatch)) -> Ordering {
 
 fn repeated_types(
     type_repos: &BTreeMap<String, BTreeSet<String>>,
+    dep_only_repos: &BTreeSet<String>,
     config: &AnalysisConfig,
 ) -> Vec<RepeatedType> {
+    let require_first_party = config.dep_match_scope == DepMatchScope::FirstPartyVsDeps;
     let mut repeated: Vec<RepeatedType> = type_repos
         .iter()
         .filter(|(name, repos)| {
             repos.len() >= config.min_type_repos
                 && name.len() >= 5
                 && !GENERIC_TYPE_STOPWORDS.contains(&name.as_str())
+                && (!require_first_party
+                    || repos.iter().any(|r| !dep_only_repos.contains(r.as_str())))
         })
         .map(|(name, repos)| RepeatedType {
             name: name.clone(),
@@ -687,7 +920,12 @@ mod tests {
 
     fn tokens(seed: u64, len: usize) -> Vec<String> {
         (0..len as u64)
-            .map(|i| format!("t{}", mix64(seed.wrapping_mul(1_000_003).wrapping_add(i)) % 512))
+            .map(|i| {
+                format!(
+                    "t{}",
+                    mix64(seed.wrapping_mul(1_000_003).wrapping_add(i)) % 512
+                )
+            })
             .collect()
     }
 
@@ -705,6 +943,9 @@ mod tests {
             strict_blake3: strict.to_owned(),
             literal_blake3: String::new(),
             is_test: false,
+            role: SourceRole::FirstParty,
+            visibility: Visibility::Public,
+            package_name: None,
         }
     }
 
@@ -721,12 +962,23 @@ mod tests {
         }
 
         fn score(&self, cfg: &AnalysisConfig) -> AnalysisReport {
-            score_index_fast(&self.units, &self.shingles, &BTreeMap::new(), &[], 0, 0, cfg)
+            score_index_fast(
+                &self.units,
+                &self.shingles,
+                &BTreeMap::new(),
+                &[],
+                0,
+                0,
+                cfg,
+            )
         }
     }
 
     fn strict_of(m: &CloneMatch) -> (&str, &str) {
-        (m.left.strict_blake3.as_str(), m.right.strict_blake3.as_str())
+        (
+            m.left.strict_blake3.as_str(),
+            m.right.strict_blake3.as_str(),
+        )
     }
 
     #[test]
@@ -754,9 +1006,18 @@ mod tests {
         assert_eq!(big_cluster.exact_kind, ExactMatchKind::ExactNormalizedAst);
         assert_eq!(report.clusters.len(), 2);
 
-        let big_pairs = report.matches.iter().filter(|m| strict_of(m).0 == "big").count();
+        let big_pairs = report
+            .matches
+            .iter()
+            .filter(|m| strict_of(m).0 == "big")
+            .count();
         assert_eq!(big_pairs, EXACT_MAX_PAIRS_PER_BUCKET);
-        assert!(report.matches.iter().any(|m| strict_of(m) == ("pair", "pair")));
+        assert!(
+            report
+                .matches
+                .iter()
+                .any(|m| strict_of(m) == ("pair", "pair"))
+        );
 
         // Even with a tiny match budget, the second seam is not crowded out.
         let tight = fx.score(&AnalysisConfig {
@@ -764,7 +1025,12 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(tight.matches.len(), 2);
-        assert!(tight.matches.iter().any(|m| strict_of(m) == ("pair", "pair")));
+        assert!(
+            tight
+                .matches
+                .iter()
+                .any(|m| strict_of(m) == ("pair", "pair"))
+        );
         assert_eq!(tight.clusters[0].member_count, 25);
     }
 
@@ -774,8 +1040,14 @@ mod tests {
             let base = tokens(100 + k, 200);
             let mut variant = base.clone();
             variant[100] = "MUTATED".to_owned();
-            fx.add(unit(&format!("a{k}"), &format!("f{k}"), &format!("s{k}a"), 40), &base);
-            fx.add(unit(&format!("b{k}"), &format!("f{k}"), &format!("s{k}b"), 40), &variant);
+            fx.add(
+                unit(&format!("a{k}"), &format!("f{k}"), &format!("s{k}a"), 40),
+                &base,
+            );
+            fx.add(
+                unit(&format!("b{k}"), &format!("f{k}"), &format!("s{k}b"), 40),
+                &variant,
+            );
         }
         fx
     }
@@ -838,9 +1110,15 @@ mod tests {
         let mut legacy_b = unit("b", "f", "", 10);
         legacy_a.blake3 = "h".to_owned();
         legacy_b.blake3 = "h".to_owned();
-        assert_eq!(classify_exact(&legacy_a, &legacy_b), ExactMatchKind::ExactNormalizedAst);
+        assert_eq!(
+            classify_exact(&legacy_a, &legacy_b),
+            ExactMatchKind::ExactNormalizedAst
+        );
         legacy_b.blake3 = "g".to_owned();
-        assert_eq!(classify_exact(&legacy_a, &legacy_b), ExactMatchKind::NearClone);
+        assert_eq!(
+            classify_exact(&legacy_a, &legacy_b),
+            ExactMatchKind::NearClone
+        );
     }
 
     #[test]
@@ -860,9 +1138,27 @@ mod tests {
         let kinds: Vec<ExactMatchKind> = report.matches.iter().map(|m| m.exact_ast_match).collect();
         // Clique of 3 (one strict pair, two literal pairs) + exactly one Tier 2 pair.
         assert_eq!(report.matches.len(), 4);
-        assert_eq!(kinds.iter().filter(|k| **k == ExactMatchKind::ExactNormalizedAst).count(), 1);
-        assert_eq!(kinds.iter().filter(|k| **k == ExactMatchKind::LiteralParameterized).count(), 2);
-        assert_eq!(kinds.iter().filter(|k| **k == ExactMatchKind::NearClone).count(), 1);
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| **k == ExactMatchKind::ExactNormalizedAst)
+                .count(),
+            1
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| **k == ExactMatchKind::LiteralParameterized)
+                .count(),
+            2
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| **k == ExactMatchKind::NearClone)
+                .count(),
+            1
+        );
         assert_eq!(report.clusters.len(), 1);
         assert_eq!(report.clusters[0].member_count, 4);
         assert_eq!(report.clusters[0].exact_kind, ExactMatchKind::NearClone);
@@ -973,7 +1269,325 @@ mod tests {
         let json = serde_json::to_string(&v1).unwrap_or_default();
         assert!(json.contains("\"schema_version\":1"), "{json}");
         assert!(!json.contains("literal-parameterized"), "{json}");
-        assert_eq!(v1.matches[0].exact_ast_match, ExactMatchKind::ExactNormalizedAst);
-        assert_eq!(v1.clusters[0].exact_kind, ExactMatchKind::ExactNormalizedAst);
+        assert_eq!(
+            v1.matches[0].exact_ast_match,
+            ExactMatchKind::ExactNormalizedAst
+        );
+        assert_eq!(
+            v1.clusters[0].exact_kind,
+            ExactMatchKind::ExactNormalizedAst
+        );
+    }
+
+    fn dep_unit(
+        repo: &str,
+        pkg: &str,
+        symbol: &str,
+        strict: &str,
+        role: SourceRole,
+        vis: Visibility,
+    ) -> CodeUnitRef {
+        CodeUnitRef {
+            repo: repo.to_owned(),
+            path: "src/lib.rs".to_owned(),
+            kind: UnitKind::Function,
+            symbol: symbol.to_owned(),
+            start_line: 1,
+            end_line: 30,
+            line_count: 30,
+            token_count: 60,
+            blake3: String::new(),
+            strict_blake3: strict.to_owned(),
+            literal_blake3: String::new(),
+            is_test: false,
+            role,
+            visibility: vis,
+            package_name: Some(pkg.to_owned()),
+        }
+    }
+
+    #[test]
+    fn first_party_vs_deps_suppresses_dep_dep_and_anchors_on_first_party() {
+        let mut fx = Fixture::default();
+        let body_a = tokens(70, 120);
+        // Two deps matching each other only — must be dropped under FirstPartyVsDeps.
+        fx.add(
+            dep_unit(
+                "dep:cargo:aaa@1.0",
+                "aaa",
+                "dep_only",
+                "dep-only-hash",
+                SourceRole::DirectDependency,
+                Visibility::Public,
+            ),
+            &body_a,
+        );
+        fx.add(
+            dep_unit(
+                "dep:cargo:bbb@1.0",
+                "bbb",
+                "dep_only",
+                "dep-only-hash",
+                SourceRole::TransitiveDependency,
+                Visibility::Public,
+            ),
+            &body_a,
+        );
+
+        // Mixed exact group where dep repo names sort BEFORE first-party repo name `"zzz-app"`.
+        let body_b = tokens(71, 120);
+        fx.add(
+            dep_unit(
+                "dep:cargo:alpha@1.0",
+                "alpha",
+                "shared_fn",
+                "mixed-hash",
+                SourceRole::DirectDependency,
+                Visibility::Public,
+            ),
+            &body_b,
+        );
+        fx.add(
+            dep_unit(
+                "dep:cargo:beta@1.0",
+                "beta",
+                "shared_fn",
+                "mixed-hash",
+                SourceRole::TransitiveDependency,
+                Visibility::Public,
+            ),
+            &body_b,
+        );
+        fx.add(unit("zzz-app", "my_fn", "mixed-hash", 30), &body_b);
+
+        let report = fx.score(&AnalysisConfig::default());
+        assert_eq!(report.clusters.len(), 1);
+        let c = &report.clusters[0];
+        assert_eq!(c.category, crate::cluster::SeamCategory::DependencyReuse);
+        assert_eq!(c.member_count, 3);
+        // Role-first canonical ordering guarantees FirstParty leads even though "dep:..." < "zzz-app".
+        assert_eq!(c.members[0].repo, "zzz-app");
+        assert_eq!(c.members[0].role, SourceRole::FirstParty);
+        assert_eq!(report.matches.len(), 2);
+        for m in &report.matches {
+            assert_eq!(m.left.repo, "zzz-app");
+            assert!(m.left.role.is_first_party());
+            assert!(m.right.role.is_dependency());
+        }
+    }
+
+    #[test]
+    fn include_dep_vs_dep_allows_distinct_pkgs_but_suppresses_multi_version_self_clones() {
+        let mut fx = Fixture::default();
+        let syn_toks = tokens(80, 140);
+        // syn@1 vs syn@2: same package_name ("syn") -> suppressed!
+        fx.add(
+            dep_unit(
+                "dep:cargo:syn@1.0.109",
+                "syn",
+                "parse_ident",
+                "syn-exact",
+                SourceRole::DirectDependency,
+                Visibility::Public,
+            ),
+            &syn_toks,
+        );
+        fx.add(
+            dep_unit(
+                "dep:cargo:syn@2.0.90",
+                "syn",
+                "parse_ident",
+                "syn-exact",
+                SourceRole::DirectDependency,
+                Visibility::Public,
+            ),
+            &syn_toks,
+        );
+        // Distinct external packages foo@1 vs bar@1 -> allowed under IncludeDepVsDep!
+        let other_toks = tokens(81, 140);
+        fx.add(
+            dep_unit(
+                "dep:cargo:foo@1.0.0",
+                "foo",
+                "helper",
+                "other-exact",
+                SourceRole::DirectDependency,
+                Visibility::Public,
+            ),
+            &other_toks,
+        );
+        fx.add(
+            dep_unit(
+                "dep:cargo:bar@1.0.0",
+                "bar",
+                "helper",
+                "other-exact",
+                SourceRole::DirectDependency,
+                Visibility::Public,
+            ),
+            &other_toks,
+        );
+
+        let report = fx.score(&AnalysisConfig {
+            dep_match_scope: DepMatchScope::IncludeDepVsDep,
+            ..Default::default()
+        });
+        assert_eq!(report.matches.len(), 1);
+        assert_eq!(report.matches[0].left.package_name.as_deref(), Some("bar"));
+        assert_eq!(report.matches[0].right.package_name.as_deref(), Some("foo"));
+        assert!(
+            report
+                .matches
+                .iter()
+                .all(|m| m.left.package_name.as_deref() != Some("syn"))
+        );
+    }
+
+    #[test]
+    fn dep_public_only_skips_private_and_restricted_dep_units() {
+        let mut fx = Fixture::default();
+        let toks = tokens(90, 120);
+        let mut fp = unit("app", "priv_fp", "h1", 30);
+        fp.visibility = Visibility::Private;
+        fx.add(fp, &toks);
+        fx.add(
+            dep_unit(
+                "dep:cargo:lib-priv@1.0",
+                "lib-priv",
+                "internal_fn",
+                "h1",
+                SourceRole::DirectDependency,
+                Visibility::Private,
+            ),
+            &toks,
+        );
+        fx.add(
+            dep_unit(
+                "dep:cargo:lib-res@1.0",
+                "lib-res",
+                "crate_fn",
+                "h1",
+                SourceRole::DirectDependency,
+                Visibility::Restricted,
+            ),
+            &toks,
+        );
+        fx.add(
+            dep_unit(
+                "dep:cargo:lib-pub@1.0",
+                "lib-pub",
+                "public_fn",
+                "h1",
+                SourceRole::DirectDependency,
+                Visibility::Public,
+            ),
+            &toks,
+        );
+
+        let report = fx.score(&AnalysisConfig {
+            dep_public_only: true,
+            ..Default::default()
+        });
+        assert_eq!(report.matches.len(), 1);
+        assert_eq!(report.matches[0].left.repo, "app");
+        assert_eq!(report.matches[0].right.repo, "dep:cargo:lib-pub@1.0");
+    }
+
+    #[test]
+    fn asymmetric_lsh_never_emits_dep_dep_candidate_pairs_under_first_party_vs_deps() {
+        let mut fx = Fixture::default();
+        let base = tokens(200, 200);
+        // 12 near-identical dependency units that all land in the same LSH band buckets.
+        for i in 0..12 {
+            let mut variant = base.clone();
+            variant[10 + i] = format!("DEP_MUT_{i}");
+            fx.add(
+                dep_unit(
+                    &format!("dep:cargo:pkg{i:02}@1.0"),
+                    &format!("pkg{i:02}"),
+                    "boilerplate",
+                    &format!("dep-s-{i}"),
+                    SourceRole::DirectDependency,
+                    Visibility::Public,
+                ),
+                &variant,
+            );
+        }
+        // 1 first-party near-clone of the bucket.
+        let mut fp_variant = base.clone();
+        fp_variant[150] = "FP_MUT".to_owned();
+        fx.add(unit("my-app", "my_fn", "fp-s", 40), &fp_variant);
+
+        let cfg = AnalysisConfig {
+            lsh_threshold_units: 2,
+            dep_match_scope: DepMatchScope::FirstPartyVsDeps,
+            ..Default::default()
+        };
+        let ctx = Ctx {
+            units: &fx.units,
+            shingles: &fx.shingles,
+            config: &cfg,
+        };
+        let mut active: Vec<usize> = (0..fx.units.len()).collect();
+        active.sort_by(|&a, &b| ctx.unit_order(a, b));
+        let groups = ctx.exact_groups(&active);
+        let nodes = ctx.tier2_nodes(&active, &groups);
+        let candidates = ctx.lsh_candidates(&nodes);
+        assert!(!candidates.is_empty());
+        // Every single LSH candidate pair must include a first-party node — zero (dep, dep) pairs!
+        for &(p, q) in &candidates {
+            assert!(p < q);
+            assert!(
+                nodes[p].has_first_party || nodes[q].has_first_party,
+                "asymmetric LSH leaked dep-dep pair ({p}, {q})"
+            );
+        }
+
+        let report = fx.score(&cfg);
+        assert!(!report.matches.is_empty());
+        assert!(
+            report
+                .matches
+                .iter()
+                .all(|m| m.left.role.is_first_party() && m.right.role.is_dependency())
+        );
+    }
+
+    #[test]
+    fn owned_dep_multi_revision_self_clones_are_suppressed_while_cli_repo_still_matches() {
+        let mut fx = Fixture::default();
+        let toks = tokens(99, 120);
+
+        let mut rev1 = unit("artifact-auth-core:2ea438ea", "validate_policy", "same", 40);
+        rev1.role = SourceRole::FirstParty;
+        rev1.package_name = Some("artifact-auth-core".to_owned());
+
+        let mut rev2 = unit("artifact-auth-core:b10f0c71", "validate_policy", "same", 40);
+        rev2.role = SourceRole::FirstParty;
+        rev2.package_name = Some("artifact-auth-core".to_owned());
+
+        fx.add(rev1.clone(), &toks);
+        fx.add(rev2.clone(), &toks);
+
+        let report_only_revs = fx.score(&AnalysisConfig::default());
+        assert!(
+            report_only_revs.matches.is_empty() && report_only_revs.clusters.is_empty(),
+            "two revisions of the same discovered package must never self-match: {:?}",
+            report_only_revs.matches
+        );
+
+        // An explicitly scanned CLI repo (`package_name: None`) still matches against it.
+        let cli_repo = unit("kiln", "validate_policy", "same", 40);
+        fx.add(cli_repo, &toks);
+        let report_with_cli = fx.score(&AnalysisConfig::default());
+        assert!(!report_with_cli.matches.is_empty());
+        assert!(
+            report_with_cli
+                .matches
+                .iter()
+                .all(|m| m.left.repo == "kiln" || m.right.repo == "kiln"),
+            "every match must involve the CLI repo, not rev1 <-> rev2: {:?}",
+            report_with_cli.matches
+        );
     }
 }
