@@ -838,7 +838,7 @@ fn function_address_record(
 }
 
 fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH && value.chars().all(|character| character.is_ascii_hexdigit())
+    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn is_blake3_identity(value: &str) -> bool {
@@ -2553,5 +2553,13 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].lint, LINT_FUNCTION_ADDRESS_OVERCLAIM);
         assert_eq!(findings[0].severity, WARNING_SEVERITY);
+    }
+
+    #[test]
+    fn blake3_hex_rejects_uppercase_digests() {
+        assert!(is_blake3_hex(&"a".repeat(BLAKE3_HEX_LENGTH)));
+        assert!(!is_blake3_hex(&"A".repeat(BLAKE3_HEX_LENGTH)));
+        assert!(!is_blake3_hex(&"C".repeat(BLAKE3_HEX_LENGTH)));
+        assert!(!is_blake3_identity(&format!("blake3:{}", "A".repeat(BLAKE3_HEX_LENGTH))));
     }
 }
