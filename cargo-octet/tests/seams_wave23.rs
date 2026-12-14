@@ -186,3 +186,137 @@ fn cli_seams_semantic_drift_flags_uppercase_hex_and_ignores_length_only_diffs() 
     let len_json: serde_json::Value = serde_json::from_slice(&len_out.stdout).expect("parse length-only JSON");
     assert!(len_json["rule_counts"].get("vein/semantic-drift").is_none(), "{len_json:#}");
 }
+
+#[test]
+fn cli_seams_rust_nickel_drift_flags_weaker_hex_contract_and_ignores_blake3_algorithm_tag() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("rust-nickel-demo");
+    write_source(
+        &repo,
+        "src/lib.rs",
+        r#"pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#,
+    );
+    write_source(
+        &repo,
+        "schemas/contracts.ncl",
+        r#"{
+  Blake3Algorithm = std.contract.from_predicate (fun value => std.is_string value && value == "BLAKE3"),
+  Blake3Hex = std.contract.from_predicate (fun s => std.string.is_match "^[0-9a-fA-F]{64}$" s),
+}
+"#,
+    );
+
+    // Without `--rust-nickel-drift`, default mode stays backwards-compatible and exits 0.
+    let default_out = Command::new(CARGO_OCTET_BIN)
+        .args(["octet", "seams", "--output-format", "json", "--fail-on-seams"])
+        .arg(&repo)
+        .output()
+        .expect("run default seams");
+    assert!(
+        default_out.status.success(),
+        "default seams should exit 0; stdout={} stderr={}",
+        String::from_utf8_lossy(&default_out.stdout),
+        String::from_utf8_lossy(&default_out.stderr),
+    );
+    let default_json: serde_json::Value =
+        serde_json::from_slice(&default_out.stdout).expect("parse default seams JSON");
+    assert!(default_json["diagnostics"].as_array().expect("diagnostics").is_empty());
+
+    // With `--rust-nickel-drift --fail-on-seams`, weaker `Blake3Hex` contract is flagged with
+    // `vein/rust-nickel-drift` while `Blake3Algorithm` literal-enum tag is suppressed.
+    let drift_out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--rust-nickel-drift",
+            "--output-format",
+            "json",
+            "--fail-on-seams",
+        ])
+        .arg(&repo)
+        .output()
+        .expect("run rust-nickel-drift seams");
+    assert_eq!(
+        drift_out.status.code(),
+        Some(1),
+        "rust-nickel-drift seams should exit 1; stdout={} stderr={}",
+        String::from_utf8_lossy(&drift_out.stdout),
+        String::from_utf8_lossy(&drift_out.stderr),
+    );
+    let drift_json: serde_json::Value =
+        serde_json::from_slice(&drift_out.stdout).expect("parse rust-nickel-drift JSON");
+    assert_eq!(drift_json["rule_counts"]["vein/rust-nickel-drift"], 1, "{drift_json:#}");
+    let diagnostics = drift_json["diagnostics"].as_array().expect("diagnostics");
+    assert_eq!(diagnostics.len(), 1, "{drift_json:#}");
+    assert_eq!(diagnostics[0]["rule_id"], "vein/rust-nickel-drift");
+    assert_eq!(diagnostics[0]["symbol"], "Blake3Hex");
+    assert_eq!(diagnostics[0]["path"], "schemas/contracts.ncl");
+    assert_eq!(diagnostics[0]["counterpart_symbol"], "is_blake3_hex");
+    assert_eq!(diagnostics[0]["counterpart_path"], "src/lib.rs");
+
+    // SARIF output emits `vein/rust-nickel-drift` anchored at the Nickel contract.
+    let sarif_out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--rust-nickel-drift",
+            "--output-format",
+            "sarif",
+            "--fail-on-seams",
+        ])
+        .arg(&repo)
+        .output()
+        .expect("run rust-nickel-drift sarif");
+    assert_eq!(sarif_out.status.code(), Some(1));
+    let sarif: serde_json::Value = serde_json::from_slice(&sarif_out.stdout).expect("parse rust-nickel-drift SARIF");
+    assert_eq!(sarif["version"], "2.1.0");
+    let results = sarif["runs"][0]["results"].as_array().expect("SARIF results");
+    assert!(
+        results.iter().any(|result| result["ruleId"] == "vein/rust-nickel-drift"
+            && result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                == "rust-nickel-demo/schemas/contracts.ncl"),
+        "{sarif:#}"
+    );
+
+    // Repository with only `Blake3Algorithm` literal-enum tag stays silent and exits 0.
+    let tag_only = temp.path().join("blake3-tag-only");
+    write_source(
+        &tag_only,
+        "src/lib.rs",
+        r#"pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#,
+    );
+    write_source(
+        &tag_only,
+        "schemas/algo.ncl",
+        r#"{
+  Blake3Algorithm = std.contract.from_predicate (fun value => std.is_string value && value == "BLAKE3"),
+}
+"#,
+    );
+    let tag_out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--rust-nickel-drift",
+            "--output-format",
+            "json",
+            "--fail-on-seams",
+        ])
+        .arg(&tag_only)
+        .output()
+        .expect("run tag-only rust-nickel-drift");
+    assert!(
+        tag_out.status.success(),
+        "Blake3Algorithm tag-only repo should exit 0; stdout={} stderr={}",
+        String::from_utf8_lossy(&tag_out.stdout),
+        String::from_utf8_lossy(&tag_out.stderr),
+    );
+    let tag_json: serde_json::Value = serde_json::from_slice(&tag_out.stdout).expect("parse tag-only JSON");
+    assert!(tag_json["rule_counts"].get("vein/rust-nickel-drift").is_none(), "{tag_json:#}");
+}

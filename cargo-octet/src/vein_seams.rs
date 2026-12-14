@@ -16,9 +16,11 @@ use vein_core::CrossRepoPolicy;
 use vein_core::TestPolicy;
 use vein_core::fleet_index::FleetLeafIndex;
 use vein_core::index::AnalysisReport;
+use vein_core::nickel_rust_equiv::find_rust_nickel_candidates;
 use vein_core::octet_api::OctetSeamCheckConfig;
 use vein_core::octet_api::OctetSeamDiagnostic;
 use vein_core::octet_api::RULE_ALGO_EQUIV;
+use vein_core::octet_api::RULE_RUST_NICKEL_DRIFT;
 use vein_core::octet_api::RULE_SEMANTIC_DRIFT;
 use vein_core::octet_api::SeamSeverity;
 use vein_core::semantic_drift::SemanticDriftConfig;
@@ -33,6 +35,7 @@ const SCHEMA_VERSION: &str = "octet-seams/v1";
 const SEAMS_FOUND_EXIT: i32 = 1;
 const MAX_TARGETS: usize = 64;
 const RUST_SOURCE_SUFFIX: &str = ".rs";
+const NICKEL_SOURCE_SUFFIX: &str = ".ncl";
 /// Directory names never descended into; hidden entries are skipped separately.
 const SKIPPED_DIRS: [&str; 4] = ["target", "vendor", "node_modules", "result"];
 /// Prefix of Nix output links such as `result-bin`.
@@ -75,11 +78,25 @@ struct SkippedSource {
     reason: &'static str,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceKind {
+    Rust,
+    Nickel,
+}
+
 #[derive(Debug, Default)]
 struct Corpus {
-    /// `(repo, path, source)` triples, sorted by repo then path.
+    /// `(repo, path, source)` triples for Rust files, sorted by repo then path.
     sources: Vec<(String, String, String)>,
+    /// `(repo, path, source)` triples for Nickel files when `--rust-nickel-drift` is enabled.
+    nickel_sources: Vec<(String, String, String)>,
     skipped: Vec<SkippedSource>,
+}
+
+impl Corpus {
+    fn total_files(&self) -> usize {
+        self.sources.len() + self.nickel_sources.len()
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -123,11 +140,13 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
             root: SourceRoot::open_existing(path)?,
             repo: &target.repo,
             include_tests: args.include_tests,
+            include_nickel: args.rust_nickel_drift,
             limits,
         };
         walker.collect(&mut corpus)?;
     }
     corpus.sources.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+    corpus.nickel_sources.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
     corpus.skipped.sort_by(|left, right| (&left.repo, &left.path).cmp(&(&right.repo, &right.path)));
     let fleet_index = match &args.fleet_index {
         Some(path) if args.output_format == OutputFormat::Sarif => {
@@ -141,14 +160,14 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
     let config = seam_config(args);
     match args.output_format {
         OutputFormat::Human => {
-            let diagnostics = collect_diagnostics(&corpus.sources, fleet_index.as_ref(), &config, args.semantic_drift);
+            let diagnostics = collect_diagnostics(&corpus, fleet_index.as_ref(), &config, args);
             Ok(SeamsOutcome {
                 rendered: render_human(&targets, &corpus, &config, &diagnostics),
                 seams_found: !diagnostics.is_empty(),
             })
         }
         OutputFormat::Json => {
-            let diagnostics = collect_diagnostics(&corpus.sources, fleet_index.as_ref(), &config, args.semantic_drift);
+            let diagnostics = collect_diagnostics(&corpus, fleet_index.as_ref(), &config, args);
             Ok(SeamsOutcome {
                 rendered: render_json(&targets, &corpus, &config, &diagnostics)?,
                 seams_found: !diagnostics.is_empty(),
@@ -160,7 +179,7 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
                 analyzer.ingest_source(repo, path, source);
             }
             let report = analyzer.finish();
-            let extra_diagnostics = collect_sarif_extra_diagnostics(&corpus.sources, &config, args.semantic_drift);
+            let extra_diagnostics = collect_sarif_extra_diagnostics(&corpus, &config, args);
             let mut rendered = render_sarif_with_extras(&report, &extra_diagnostics)?;
             rendered.push('\n');
             Ok(SeamsOutcome {
@@ -174,50 +193,103 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
 }
 
 fn collect_diagnostics(
-    sources: &[(String, String, String)],
+    corpus: &Corpus,
     fleet_index: Option<&FleetLeafIndex>,
     config: &OctetSeamCheckConfig,
-    include_semantic_drift: bool,
+    args: &SeamsArgs,
 ) -> Vec<OctetSeamDiagnostic> {
-    let mut diagnostics = vein_core::octet_api::check_sources_for_seams(sources, config);
+    let mut diagnostics = vein_core::octet_api::check_sources_for_seams(&corpus.sources, config);
     if let Some(index) = fleet_index {
-        diagnostics.extend(vein_core::octet_api::check_sources_against_fleet_index(sources, index, config));
+        diagnostics.extend(vein_core::octet_api::check_sources_against_fleet_index(&corpus.sources, index, config));
     }
-    if include_semantic_drift {
+    if args.semantic_drift {
         let drift_config = SemanticDriftConfig::default();
         diagnostics.extend(vein_core::octet_api::check_sources_for_semantic_drift(
-            sources,
+            &corpus.sources,
             drift_config.min_nodes,
             drift_config.min_similarity,
             SeamSeverity::Warning,
         ));
+    }
+    if args.rust_nickel_drift {
+        diagnostics.extend(collect_rust_nickel_drift_diagnostics(&corpus.sources, &corpus.nickel_sources));
     }
     diagnostics
 }
 
 fn collect_sarif_extra_diagnostics(
-    sources: &[(String, String, String)],
+    corpus: &Corpus,
     config: &OctetSeamCheckConfig,
-    include_semantic_drift: bool,
+    args: &SeamsArgs,
 ) -> Vec<OctetSeamDiagnostic> {
     let mut extra = Vec::new();
     if config.include_algo_equiv {
         extra.extend(
-            vein_core::octet_api::check_sources_for_seams(sources, config)
+            vein_core::octet_api::check_sources_for_seams(&corpus.sources, config)
                 .into_iter()
                 .filter(|diagnostic| diagnostic.rule_id == RULE_ALGO_EQUIV),
         );
     }
-    if include_semantic_drift {
+    if args.semantic_drift {
         let drift_config = SemanticDriftConfig::default();
         extra.extend(vein_core::octet_api::check_sources_for_semantic_drift(
-            sources,
+            &corpus.sources,
             drift_config.min_nodes,
             drift_config.min_similarity,
             SeamSeverity::Warning,
         ));
     }
+    if args.rust_nickel_drift {
+        extra.extend(collect_rust_nickel_drift_diagnostics(&corpus.sources, &corpus.nickel_sources));
+    }
     extra
+}
+
+fn collect_rust_nickel_drift_diagnostics(
+    rust_sources: &[(String, String, String)],
+    nickel_sources: &[(String, String, String)],
+) -> Vec<OctetSeamDiagnostic> {
+    if rust_sources.is_empty() || nickel_sources.is_empty() {
+        return Vec::new();
+    }
+    let min_nodes = SemanticDriftConfig::default().min_nodes;
+    let candidates = find_rust_nickel_candidates(rust_sources, nickel_sources, min_nodes);
+    let mut diagnostics = Vec::new();
+    for candidate in candidates {
+        if candidate.rust_ir == candidate.nickel_ir {
+            continue;
+        }
+        let stems_note = if candidate.shared_stems.is_empty() {
+            String::new()
+        } else {
+            format!(" (shared stems: {})", candidate.shared_stems.join(", "))
+        };
+        diagnostics.push(OctetSeamDiagnostic {
+            rule_id: RULE_RUST_NICKEL_DRIFT.to_owned(),
+            severity: SeamSeverity::Warning,
+            repo: candidate.nickel_site.repo,
+            path: candidate.nickel_site.path,
+            start_line: candidate.nickel_site.line,
+            end_line: candidate.nickel_site.line,
+            symbol: candidate.nickel_site.symbol.clone(),
+            counterpart_repo: candidate.rust_site.repo.clone(),
+            counterpart_path: candidate.rust_site.path.clone(),
+            counterpart_symbol: candidate.rust_site.symbol.clone(),
+            counterpart_start_line: candidate.rust_site.line,
+            jaccard: 1.0,
+            message: format!(
+                "Nickel contract `{}` may semantically diverge from paired Rust validator `{}` \
+                 at {}:{}:{}{stems_note}; align the contract and validator \
+                 (run `vein --find-rust-nickel-drift` for a Lean 4 equivalence/counterexample proof)",
+                candidate.nickel_site.symbol,
+                candidate.rust_site.symbol,
+                candidate.rust_site.repo,
+                candidate.rust_site.path,
+                candidate.rust_site.line,
+            ),
+        });
+    }
+    diagnostics
 }
 
 fn load_fleet_index(path: &Path) -> Result<FleetLeafIndex, String> {
@@ -300,6 +372,7 @@ struct Walker<'a> {
     root: SourceRoot,
     repo: &'a str,
     include_tests: bool,
+    include_nickel: bool,
     limits: WalkLimits,
 }
 
@@ -328,7 +401,10 @@ impl Walker<'_> {
                     }
                     RootEntryKind::Dir => pending.push((child, depth + 1)),
                     RootEntryKind::File if name.ends_with(RUST_SOURCE_SUFFIX) => {
-                        self.read_source(corpus, &child, entry.len)?;
+                        self.read_source(corpus, &child, entry.len, SourceKind::Rust)?;
+                    }
+                    RootEntryKind::File if self.include_nickel && name.ends_with(NICKEL_SOURCE_SUFFIX) => {
+                        self.read_source(corpus, &child, entry.len, SourceKind::Nickel)?;
                     }
                     RootEntryKind::File | RootEntryKind::Symlink | RootEntryKind::Other => {}
                 }
@@ -337,12 +413,18 @@ impl Walker<'_> {
         Ok(())
     }
 
-    fn read_source(&self, corpus: &mut Corpus, relative: &RootRelativePath, len: u64) -> Result<(), String> {
+    fn read_source(
+        &self,
+        corpus: &mut Corpus,
+        relative: &RootRelativePath,
+        len: u64,
+        kind: SourceKind,
+    ) -> Result<(), String> {
         if len > self.limits.max_file_bytes {
             self.skip(corpus, relative, SKIP_OVERSIZE);
             return Ok(());
         }
-        if corpus.sources.len() >= self.limits.max_files {
+        if corpus.total_files() >= self.limits.max_files {
             return Err(format!(
                 "seams walk exceeds {} source files at `{}/{}`; narrow the target paths",
                 self.limits.max_files,
@@ -352,7 +434,13 @@ impl Walker<'_> {
         }
         let bytes = self.root.read_bounded(relative, self.limits.max_file_bytes)?;
         match String::from_utf8(bytes) {
-            Ok(source) => corpus.sources.push((self.repo.to_owned(), relative.display(), source)),
+            Ok(source) => {
+                let triple = (self.repo.to_owned(), relative.display(), source);
+                match kind {
+                    SourceKind::Rust => corpus.sources.push(triple),
+                    SourceKind::Nickel => corpus.nickel_sources.push(triple),
+                }
+            }
             Err(_) => self.skip(corpus, relative, SKIP_NOT_UTF8),
         }
         Ok(())
@@ -420,7 +508,7 @@ fn render_human(
     out.push_str(&format!(
         "octet seams: {} diagnostics in {} files across {} repositories ({}); pairs={} tests={} min_tokens={}\n",
         diagnostics.len(),
-        corpus.sources.len(),
+        corpus.total_files(),
         targets.len(),
         if counts.is_empty() { "no seams" } else { counts.as_str() },
         cross_repo_label(config.analysis.cross_repo),
@@ -446,7 +534,7 @@ fn render_json(
         test_policy: config.analysis.test_policy,
         min_fn_tokens: config.analysis.min_fn_tokens,
         targets,
-        files_scanned: corpus.sources.len(),
+        files_scanned: corpus.total_files(),
         skipped: &corpus.skipped,
         rule_counts: rule_counts(diagnostics),
         diagnostics,
@@ -521,6 +609,11 @@ fn extra_sarif_rule_descriptor(rule_id: &str) -> serde_json::Value {
             "semantic-drift",
             "Same-domain semantic drift",
             "Function semantically diverges from the canonical pure Rust implementation family in the same domain; align or delegate to the canonical definition.",
+        ),
+        RULE_RUST_NICKEL_DRIFT => (
+            "rust-nickel-drift",
+            "Rust <-> Nickel contract drift",
+            "Nickel contract predicate may semantically diverge from its paired pure Rust validator; align both definitions or run `vein --find-rust-nickel-drift` for a Lean 4 proof.",
         ),
         _ => (rule_id, "Vein seam diagnostic", "Seam diagnostic emitted by vein-core."),
     };
@@ -1271,5 +1364,131 @@ mod tests {
         assert!(cross_report["rule_counts"].get("vein/semantic-drift").is_none(), "{cross_report:#}");
         assert!(!cross_outcome.seams_found, "{cross_report:#}");
         assert_eq!(exit_code(&cross_args, &cross_outcome), 0);
+    }
+
+    #[test]
+    fn vein_seams_rust_nickel_drift_flags_weaker_hex_contract_and_suppresses_literal_enum() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("mantle-demo");
+        write(
+            &repo,
+            "src/hash.rs",
+            r#"pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#,
+        );
+        write(
+            &repo,
+            "schemas/hash.ncl",
+            r#"{
+  Blake3Algorithm = std.contract.from_predicate (fun value => std.is_string value && value == "BLAKE3"),
+  Blake3HexContract = std.contract.from_predicate (fun s => std.string.is_match "^[0-9a-fA-F]{64}$" s),
+}
+"#,
+        );
+        let path = repo.to_str().expect("utf8");
+
+        // Default mode does not scan `.ncl` files and emits no rust-nickel-drift diagnostics.
+        for format in ["human", "json", "sarif"] {
+            let default_args = parse_args(&["--output-format", format, "--fail-on-seams", path]);
+            let default_outcome = execute(&default_args, DEFAULT_LIMITS).expect("default seams");
+            assert!(!default_outcome.seams_found, "default {format} should stay silent:\n{}", default_outcome.rendered);
+            assert_eq!(exit_code(&default_args, &default_outcome), 0, "{format}");
+        }
+        let default_json = json_report(&["--output-format", "json", path]);
+        assert_eq!(default_json["files_scanned"], 1, "{default_json:#}");
+
+        // Opt-in `--rust-nickel-drift` flags `Blake3HexContract` while suppressing `Blake3Algorithm`.
+        let human_args = parse_args(&["--rust-nickel-drift", "--fail-on-seams", path]);
+        let human_outcome = execute(&human_args, DEFAULT_LIMITS).expect("rust-nickel-drift human");
+        assert!(human_outcome.seams_found);
+        assert_eq!(exit_code(&human_args, &human_outcome), SEAMS_FOUND_EXIT);
+        assert!(
+            human_outcome.rendered.contains("warning[vein/rust-nickel-drift] mantle-demo/schemas/hash.ncl:"),
+            "{}",
+            human_outcome.rendered
+        );
+        assert!(!human_outcome.rendered.contains("Blake3Algorithm"), "{}", human_outcome.rendered);
+
+        let json_args = parse_args(&[
+            "--output-format",
+            "json",
+            "--rust-nickel-drift",
+            "--fail-on-seams",
+            path,
+        ]);
+        let json_outcome = execute(&json_args, DEFAULT_LIMITS).expect("rust-nickel-drift json");
+        assert!(json_outcome.seams_found);
+        assert_eq!(exit_code(&json_args, &json_outcome), SEAMS_FOUND_EXIT);
+        let report: serde_json::Value = serde_json::from_str(&json_outcome.rendered).expect("valid json");
+        assert_eq!(report["files_scanned"], 2, "{report:#}");
+        assert_eq!(report["rule_counts"]["vein/rust-nickel-drift"], 1, "{report:#}");
+        let drift_diags: Vec<&serde_json::Value> = diagnostics_of(&report)
+            .iter()
+            .filter(|diagnostic| diagnostic["rule_id"] == "vein/rust-nickel-drift")
+            .collect();
+        assert_eq!(drift_diags.len(), 1, "{report:#}");
+        assert_eq!(drift_diags[0]["repo"], "mantle-demo");
+        assert_eq!(drift_diags[0]["path"], "schemas/hash.ncl");
+        assert_eq!(drift_diags[0]["symbol"], "Blake3HexContract");
+        assert_eq!(drift_diags[0]["counterpart_path"], "src/hash.rs");
+        assert_eq!(drift_diags[0]["counterpart_symbol"], "is_blake3_hex");
+        assert_eq!(drift_diags[0]["severity"], "warning");
+
+        let sarif_args = parse_args(&[
+            "--output-format",
+            "sarif",
+            "--rust-nickel-drift",
+            "--fail-on-seams",
+            path,
+        ]);
+        let sarif_outcome = execute(&sarif_args, DEFAULT_LIMITS).expect("rust-nickel-drift sarif");
+        assert!(sarif_outcome.seams_found);
+        assert_eq!(exit_code(&sarif_args, &sarif_outcome), SEAMS_FOUND_EXIT);
+        let sarif: serde_json::Value = serde_json::from_str(&sarif_outcome.rendered).expect("valid sarif");
+        let results = sarif["runs"][0]["results"].as_array().expect("sarif results");
+        let drift_results: Vec<&serde_json::Value> =
+            results.iter().filter(|result| result["ruleId"] == "vein/rust-nickel-drift").collect();
+        assert_eq!(drift_results.len(), 1, "{sarif:#}");
+        assert_eq!(
+            drift_results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "mantle-demo/schemas/hash.ncl"
+        );
+        assert_eq!(
+            drift_results[0]["relatedLocations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "mantle-demo/src/hash.rs"
+        );
+
+        // Literal-enum tag contract alone stays completely silent.
+        let tag_only = temp.path().join("tag-only");
+        write(
+            &tag_only,
+            "src/hash.rs",
+            r#"pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#,
+        );
+        write(
+            &tag_only,
+            "schemas/algo.ncl",
+            r#"{
+  Blake3Algorithm = std.contract.from_predicate (fun value => std.is_string value && value == "BLAKE3"),
+}
+"#,
+        );
+        let tag_args = parse_args(&[
+            "--output-format",
+            "json",
+            "--rust-nickel-drift",
+            "--fail-on-seams",
+            tag_only.to_str().expect("utf8"),
+        ]);
+        let tag_outcome = execute(&tag_args, DEFAULT_LIMITS).expect("tag-only rust-nickel-drift");
+        let tag_report: serde_json::Value = serde_json::from_str(&tag_outcome.rendered).expect("valid json");
+        assert!(tag_report["rule_counts"].get("vein/rust-nickel-drift").is_none(), "{tag_report:#}");
+        assert!(!tag_outcome.seams_found, "{tag_report:#}");
+        assert_eq!(exit_code(&tag_args, &tag_outcome), 0);
     }
 }

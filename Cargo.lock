@@ -1449,7 +1449,7 @@ dependencies = [
 [[package]]
 name = "vein-core"
 version = "0.1.0"
-source = "git+ssh://git@github.com/OnixResearch/vein.git?rev=0312faff89f2583219ab7e5037054658f78436dc#0312faff89f2583219ab7e5037054658f78436dc"
+source = "git+ssh://git@github.com/OnixResearch/vein.git?rev=89a51be672df7a59bf94abf86d8c28d479a3f9f3#89a51be672df7a59bf94abf86d8c28d479a3f9f3"
 dependencies = [
  "blake3",
  "proc-macro2",
