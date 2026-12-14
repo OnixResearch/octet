@@ -1,0 +1,730 @@
+//! Pure, zero-I/O semantic-drift candidate discovery and Lean 4 `bv_decide` counterexample
+//! parser.
+//!
+//! Groups pure Rust functions by `(signature, algo_hash)` into equivalence classes, finds
+//! high-similarity or same-named **non-equivalent** class pairs of the same type signature,
+//! and synthesizes Lean 4 probes (`equiv`, `canonical → drift`, `drift → canonical`, and
+//! pointwise `bv_decide` counterexample extraction). When `vein-cli` runs these probes
+//! through Lean 4, `strictly-weaker` drift sites (such as validators accepting uppercase hex
+//! where the canonical family requires lowercase) are reported with concrete counterexamples.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::algo_equiv::{IndexedAlgoFn, index_algo_functions};
+use crate::extract::lean_proof::{extract_lean_sig_key, synthesize_lean_drift_probes};
+
+/// Configuration for [`find_semantic_drift_candidates`].
+#[derive(Debug, Clone, Copy)]
+pub struct SemanticDriftConfig {
+    /// Minimum e-graph IR nodes per function (default `3`).
+    pub min_nodes: usize,
+    /// Minimum normalized canonical-IR token Jaccard similarity to compare two distinct
+    /// equivalence classes that do not share a symbol name (default `0.55`).
+    pub min_similarity: f64,
+}
+
+impl Default for SemanticDriftConfig {
+    fn default() -> Self {
+        Self {
+            min_nodes: 3,
+            min_similarity: 0.55,
+        }
+    }
+}
+
+/// Source location of one function participating in a semantic-drift class.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct DriftSite {
+    pub repo: String,
+    pub path: String,
+    pub symbol: String,
+    pub line: usize,
+}
+
+/// Relationship between a drift class and its canonical (majority) counterpart, determined
+/// by Lean 4 kernel probes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DriftRelation {
+    /// `∀ x, canonical(x) = true → drift(x) = true`, and `∃ x, drift(x) ≠ canonical(x)`.
+    /// High-severity validation weakening (e.g. accepting uppercase hex or missing a guard).
+    StrictlyWeaker,
+    /// `∀ x, drift(x) = true → canonical(x) = true`, and `∃ x, drift(x) ≠ canonical(x)`.
+    /// Stricter domain refinement (e.g. additionally rejecting all-zero digests).
+    StrictlyStronger,
+    /// Neither direction holds universally; the two implementations diverge on both sides.
+    Incomparable,
+    /// Lean 4 proved full equivalence even though the e-graph hashes differed.
+    ProvenEquivalent,
+}
+
+/// A pair of distinct same-signature pure function equivalence classes ready for Lean 4
+/// drift probing.
+#[derive(Debug, Clone)]
+pub struct DriftCandidate {
+    pub canonical_algo_hash: String,
+    pub drift_algo_hash: String,
+    pub canonical_sites: Vec<DriftSite>,
+    pub drift_sites: Vec<DriftSite>,
+    pub signature_key: String,
+    pub shared_names: Vec<String>,
+    pub token_similarity: f64,
+    pub canonical_ir: String,
+    pub drift_ir: String,
+    pub equiv_probe_lean: String,
+    pub left_implies_right_lean: Option<String>,
+    pub right_implies_left_lean: Option<String>,
+    pub pointwise_cex_lean: Option<String>,
+}
+
+/// Verified semantic-drift finding emitted by `vein --find-semantic-drift`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SemanticDriftFinding {
+    pub canonical_algo_hash: String,
+    pub drift_algo_hash: String,
+    pub relation: DriftRelation,
+    pub signature_key: String,
+    pub shared_names: Vec<String>,
+    pub token_similarity: f64,
+    pub canonical_ir: String,
+    pub drift_ir: String,
+    pub canonical_sites: Vec<DriftSite>,
+    pub drift_sites: Vec<DriftSite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterexample: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_input_witness: Option<String>,
+    #[serde(default)]
+    pub high_confidence: bool,
+}
+
+/// Return whether two canonical IRs differ *only* in their integer literal constants
+/// (e.g., 40-char git SHA-1 vs 64-char BLAKE3 hex), which typically reflects distinct domain
+/// formats rather than accidental policy weakening.
+pub fn is_length_constant_only_diff(canonical_ir: &str, drift_ir: &str) -> bool {
+    fn mask_ints(ir: &str) -> String {
+        let mut out = String::with_capacity(ir.len());
+        let bytes = ir.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if ir[i..].starts_with("int(")
+                && let Some(close) = ir[i + 4..].find(')')
+            {
+                out.push_str("int(*)");
+                i += 4 + close + 1;
+                continue;
+            }
+            if let Some(ch) = ir[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out
+    }
+    canonical_ir != drift_ir && mask_ints(canonical_ir) == mask_ints(drift_ir)
+}
+
+/// Generic boilerplate tokens ignored when checking domain-name affinity between two
+/// function clusters.
+const DOMAIN_NAME_STOPWORDS: &[&str] = &[
+    "is",
+    "valid",
+    "validate",
+    "check",
+    "verify",
+    "parse",
+    "safe",
+    "good",
+    "ok",
+    "from",
+    "to",
+    "as",
+    "get",
+    "has",
+    "of",
+    "the",
+    "for",
+    "in",
+    "non",
+    "empty",
+    "ascii",
+    "lower",
+    "lowercase",
+    "upper",
+    "uppercase",
+    "str",
+    "bytes",
+    "byte",
+    "char",
+    "len",
+    "length",
+    "canonical",
+    "admissible",
+    "allowed",
+    "expected",
+    "value",
+    "input",
+    "fn",
+];
+
+fn extract_domain_stems(sites: &[DriftSite]) -> BTreeSet<String> {
+    let mut stems = BTreeSet::new();
+    for site in sites {
+        let leaf = site
+            .symbol
+            .rsplit("::")
+            .next()
+            .unwrap_or(site.symbol.as_str());
+        for raw in leaf.split('_') {
+            let tok = raw.to_ascii_lowercase();
+            if tok.len() >= 3 && !DOMAIN_NAME_STOPWORDS.contains(&tok.as_str()) {
+                stems.insert(tok);
+            }
+        }
+    }
+    stems
+}
+
+/// Returns `true` when the canonical and drifting function clusters refer to the same
+/// domain concept (either an exact shared function name or at least one shared
+/// domain-specific identifier stem like `blake3`, `digest`, `hex`, `path`, `segment`).
+pub fn has_domain_name_affinity(
+    canonical_sites: &[DriftSite],
+    drift_sites: &[DriftSite],
+    shared_names: &[String],
+) -> bool {
+    if !shared_names.is_empty() {
+        return true;
+    }
+    let canon_stems = extract_domain_stems(canonical_sites);
+    let drift_stems = extract_domain_stems(drift_sites);
+    canon_stems.iter().any(|stem| drift_stems.contains(stem))
+}
+
+/// Inputs for domain-affinity high-confidence drift classification.
+#[derive(Debug, Clone, Copy)]
+pub struct DriftConfidenceInput<'a> {
+    pub relation: DriftRelation,
+    pub canonical_ir: &'a str,
+    pub drift_ir: &'a str,
+    pub shared_names: &'a [String],
+    pub canonical_sites: &'a [DriftSite],
+    pub drift_sites: &'a [DriftSite],
+    pub counterexample: Option<&'a str>,
+    pub include_cross_domain: bool,
+}
+
+/// Evaluate whether a semantic-drift finding is high-confidence enough to gate CI under
+/// `--fail-on-weaker-drift`, factoring in domain-name affinity unless `include_cross_domain`
+/// is set.
+pub fn is_high_confidence_drift_with_affinity(input: &DriftConfidenceInput<'_>) -> bool {
+    if !is_high_confidence_drift(
+        input.relation,
+        input.canonical_ir,
+        input.drift_ir,
+        input.shared_names,
+        input.canonical_sites.len(),
+        input.counterexample,
+    ) {
+        return false;
+    }
+    if input.include_cross_domain {
+        return true;
+    }
+    has_domain_name_affinity(input.canonical_sites, input.drift_sites, input.shared_names)
+}
+
+/// Content-addressed BLAKE3 fingerprint of a [`DriftCandidate`]'s synthesized Lean 4 probes.
+///
+/// Keying the CLI's persistent probe cache on this fingerprint guarantees that any change to
+/// the functions or `lean_proof.rs` codegen invalidates the cached verdict automatically.
+pub fn drift_probe_fingerprint(cand: &DriftCandidate) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"vein-drift-probe-v1\0");
+    hasher.update(cand.equiv_probe_lean.as_bytes());
+    hasher.update(b"\0lr\0");
+    if let Some(src) = &cand.left_implies_right_lean {
+        hasher.update(src.as_bytes());
+    }
+    hasher.update(b"\0rl\0");
+    if let Some(src) = &cand.right_implies_left_lean {
+        hasher.update(src.as_bytes());
+    }
+    hasher.update(b"\0cex\0");
+    if let Some(src) = &cand.pointwise_cex_lean {
+        hasher.update(src.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Evaluate whether a semantic-drift finding is high-confidence enough to gate CI under
+/// `--fail-on-weaker-drift`: excludes intentional length-constant-only diffs (like 40 vs 64)
+/// and requires either an exact shared function name or a multi-site canonical majority with
+/// a concrete counterexample.
+pub fn is_high_confidence_drift(
+    relation: DriftRelation,
+    canonical_ir: &str,
+    drift_ir: &str,
+    shared_names: &[String],
+    canonical_site_count: usize,
+    counterexample: Option<&str>,
+) -> bool {
+    if relation == DriftRelation::ProvenEquivalent {
+        return false;
+    }
+    if is_length_constant_only_diff(canonical_ir, drift_ir) {
+        return false;
+    }
+    if !shared_names.is_empty()
+        && (canonical_site_count >= 2
+            || (relation == DriftRelation::StrictlyWeaker && counterexample.is_some()))
+    {
+        return true;
+    }
+    relation == DriftRelation::StrictlyWeaker
+        && canonical_site_count >= 2
+        && counterexample.is_some()
+}
+
+fn extract_ir_len_constant(ir: &str) -> Option<usize> {
+    let marker = "(eq (len $";
+    let start = ir.find(marker)?;
+    let tail = &ir[start + marker.len()..];
+    let int_start = tail.find("int(")?;
+    let after = &tail[int_start + 4..];
+    let end = after.find(')')?;
+    after[..end]
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0 && n <= 256)
+}
+
+fn extract_ir_strip_prefix(ir: &str) -> Option<String> {
+    let marker = "(strip_prefix $P0 str(\"";
+    let start = ir.find(marker)?;
+    let tail = &ir[start + marker.len()..];
+    let end = tail.find("\"))")?;
+    Some(tail[..end].to_owned())
+}
+
+fn extract_cex_byte(counterexample: &str) -> Option<u8> {
+    let (_, rhs) = counterexample.split_once('=')?;
+    let num_tok = rhs.split_whitespace().next()?;
+    num_tok.parse::<u8>().ok()
+}
+
+/// Lift a byte-level `bv_decide` counterexample (or structural guard difference like the
+/// non-zero record guard `byte(48)`) into a concrete full `&str` witness input (e.g.
+/// `"CCCC...C"` or `"0000...0"`).
+pub fn synthesize_full_input_witness(
+    canonical_ir: &str,
+    drift_ir: &str,
+    counterexample: Option<&str>,
+) -> Option<String> {
+    let prefix = extract_ir_strip_prefix(canonical_ir)
+        .or_else(|| extract_ir_strip_prefix(drift_ir))
+        .unwrap_or_default();
+    let len = extract_ir_len_constant(canonical_ir).or_else(|| extract_ir_len_constant(drift_ir));
+
+    if let Some(cex) = counterexample
+        && let Some(b) = extract_cex_byte(cex)
+        && b.is_ascii_graphic()
+    {
+        let ch = char::from(b);
+        let body = ch.to_string().repeat(len.unwrap_or(1));
+        return Some(format!("{prefix}{body}"));
+    }
+
+    // All-zero record digest refinement (`iter_any (bytes $P0) $B0 (ne $B0 byte(48))`):
+    let zero_guard = "(ne $B0 byte(48))";
+    if (canonical_ir.contains(zero_guard) ^ drift_ir.contains(zero_guard))
+        && let Some(n) = len
+    {
+        return Some(format!("{prefix}{}", "0".repeat(n)));
+    }
+
+    None
+}
+
+/// Classify a candidate pair from the boolean pass/fail outcomes of its Lean 4 probes.
+pub fn classify_drift_probes(
+    equiv_ok: bool,
+    left_implies_right_ok: bool,
+    right_implies_left_ok: bool,
+) -> DriftRelation {
+    if equiv_ok {
+        DriftRelation::ProvenEquivalent
+    } else if left_implies_right_ok && !right_implies_left_ok {
+        DriftRelation::StrictlyWeaker
+    } else if !left_implies_right_ok && right_implies_left_ok {
+        DriftRelation::StrictlyStronger
+    } else {
+        DriftRelation::Incomparable
+    }
+}
+
+fn ir_token_set(ir: &str) -> BTreeSet<String> {
+    ir.split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn jaccard_tokens(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    let inter = a.intersection(b).count();
+    let union = a.union(b).count();
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+struct DriftClass {
+    algo_hash: String,
+    canonical_ir: String,
+    ir_tokens: BTreeSet<String>,
+    names: BTreeSet<String>,
+    sites: Vec<DriftSite>,
+    rep: IndexedAlgoFn,
+}
+
+/// Discover same-signature, non-equivalent pure function equivalence classes across `sources`
+/// and synthesize Lean 4 equivalence, implication, and counterexample probes for each pair.
+pub fn find_semantic_drift_candidates(
+    sources: &[(String, String, String)],
+    config: &SemanticDriftConfig,
+) -> Vec<DriftCandidate> {
+    let groups = index_algo_functions(sources, config.min_nodes);
+
+    // Bucket Lean-translatable equivalence classes by their exact pure Rust signature key.
+    let mut by_sig: BTreeMap<String, Vec<DriftClass>> = BTreeMap::new();
+    for members in groups.into_values() {
+        let mut by_sig_local: BTreeMap<String, Vec<IndexedAlgoFn>> = BTreeMap::new();
+        for member in members {
+            if let Some(sig_key) = extract_lean_sig_key(&member.item_fn) {
+                by_sig_local.entry(sig_key).or_default().push(member);
+            }
+        }
+        for (sig_key, sig_members) in by_sig_local {
+            let mut iter = sig_members.into_iter();
+            let Some(rep) = iter.next() else {
+                continue;
+            };
+            let mut sites = vec![DriftSite {
+                repo: rep.repo.clone(),
+                path: rep.path.clone(),
+                symbol: rep.symbol.clone(),
+                line: rep.line,
+            }];
+            let mut names = BTreeSet::from([rep.symbol.clone()]);
+            for m in iter {
+                names.insert(m.symbol.clone());
+                sites.push(DriftSite {
+                    repo: m.repo,
+                    path: m.path,
+                    symbol: m.symbol,
+                    line: m.line,
+                });
+            }
+            sites.sort();
+            let ir_tokens = ir_token_set(&rep.canonical_ir);
+            by_sig.entry(sig_key).or_default().push(DriftClass {
+                algo_hash: rep.algo_hash.clone(),
+                canonical_ir: rep.canonical_ir.clone(),
+                ir_tokens,
+                names,
+                sites,
+                rep,
+            });
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for (sig_key, mut classes) in by_sig {
+        if classes.len() < 2 {
+            continue;
+        }
+        // Order deterministically: largest class first, then earliest site.
+        classes.sort_by(|a, b| {
+            (
+                std::cmp::Reverse(a.sites.len()),
+                a.sites.first(),
+                a.algo_hash.as_str(),
+            )
+                .cmp(&(
+                    std::cmp::Reverse(b.sites.len()),
+                    b.sites.first(),
+                    b.algo_hash.as_str(),
+                ))
+        });
+
+        for i in 0..classes.len() {
+            for j in (i + 1)..classes.len() {
+                let canon = &classes[i];
+                let drift = &classes[j];
+                if canon.algo_hash == drift.algo_hash {
+                    continue;
+                }
+                let shared_names: Vec<String> =
+                    canon.names.intersection(&drift.names).cloned().collect();
+                let sim = jaccard_tokens(&canon.ir_tokens, &drift.ir_tokens);
+                if shared_names.is_empty() && sim < config.min_similarity {
+                    continue;
+                }
+                let Some(probes) = synthesize_lean_drift_probes(
+                    &canon.rep.item_fn,
+                    &drift.rep.item_fn,
+                    &canon.rep.lean_ctx,
+                    &drift.rep.lean_ctx,
+                ) else {
+                    continue;
+                };
+                candidates.push(DriftCandidate {
+                    canonical_algo_hash: canon.algo_hash.clone(),
+                    drift_algo_hash: drift.algo_hash.clone(),
+                    canonical_sites: canon.sites.clone(),
+                    drift_sites: drift.sites.clone(),
+                    signature_key: sig_key.clone(),
+                    shared_names,
+                    token_similarity: sim,
+                    canonical_ir: canon.canonical_ir.clone(),
+                    drift_ir: drift.canonical_ir.clone(),
+                    equiv_probe_lean: probes.equiv_lean,
+                    left_implies_right_lean: probes.left_implies_right_lean,
+                    right_implies_left_lean: probes.right_implies_left_lean,
+                    pointwise_cex_lean: probes.pointwise_cex_lean,
+                });
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        (
+            a.shared_names.is_empty(),
+            std::cmp::Reverse(a.canonical_sites.len()),
+            std::cmp::Reverse(a.drift_sites.len()),
+            a.canonical_sites.first(),
+            a.drift_sites.first(),
+        )
+            .cmp(&(
+                b.shared_names.is_empty(),
+                std::cmp::Reverse(b.canonical_sites.len()),
+                std::cmp::Reverse(b.drift_sites.len()),
+                b.canonical_sites.first(),
+                b.drift_sites.first(),
+            ))
+    });
+    candidates
+}
+
+/// Extract concrete variable assignments from Lean 4 `bv_decide` counterexample output,
+/// annotating printable ASCII byte values (e.g. `b = 67 ('C')`).
+pub fn parse_bv_decide_counterexample(lean_output: &str) -> Option<String> {
+    let marker = "consider the following assignment:";
+    let idx = lean_output.find(marker)?;
+    let tail = &lean_output[idx + marker.len()..];
+    let mut assignments = Vec::new();
+    for line in tail.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !assignments.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if trimmed.starts_with("error:")
+            || trimmed.starts_with("warning:")
+            || trimmed.starts_with('/')
+        {
+            break;
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            let var = lhs.trim();
+            let val = rhs.trim();
+            if var.is_empty() || val.is_empty() {
+                continue;
+            }
+            if let Ok(byte_val) = val.parse::<u8>()
+                && byte_val.is_ascii_graphic()
+                && var == "b"
+            {
+                assignments.push(format!("{var} = {byte_val} ('{}')", char::from(byte_val)));
+            } else {
+                assignments.push(format!("{var} = {val}"));
+            }
+        } else if !assignments.is_empty() {
+            break;
+        }
+    }
+    if assignments.is_empty() {
+        None
+    } else {
+        Some(assignments.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bv_decide_ascii_byte_and_scalar_counterexamples() {
+        let out = "file.lean:10:2: error: The prover found a counterexample, consider the following assignment:\nb = 67\n";
+        assert_eq!(
+            parse_bv_decide_counterexample(out).as_deref(),
+            Some("b = 67 ('C')")
+        );
+
+        let scalar_out = "Consider the following assignment:\n";
+        assert!(parse_bv_decide_counterexample(scalar_out).is_none());
+
+        let multi = "error: The prover found a counterexample, consider the following assignment:\narg_0 = 10\narg_1 = 20\n";
+        assert_eq!(
+            parse_bv_decide_counterexample(multi).as_deref(),
+            Some("arg_0 = 10, arg_1 = 20")
+        );
+    }
+
+    #[test]
+    fn finds_uppercase_hex_drift_candidate_with_shared_name_and_probes() {
+        let sources = vec![
+            (
+                "mantle".to_owned(),
+                "crates/a/src/lib.rs".to_owned(),
+                "pub fn is_blake3_hex(v: &str) -> bool { v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) }".to_owned(),
+            ),
+            (
+                "mantle".to_owned(),
+                "crates/b/src/lib.rs".to_owned(),
+                "pub fn valid_digest(v: &str) -> bool { v.len() == 64 && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }".to_owned(),
+            ),
+            (
+                "mantle".to_owned(),
+                "src/drift.rs".to_owned(),
+                "pub fn is_blake3_hex(v: &str) -> bool { v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()) }".to_owned(),
+            ),
+        ];
+        let cands = find_semantic_drift_candidates(&sources, &SemanticDriftConfig::default());
+        assert_eq!(cands.len(), 1);
+        let c = &cands[0];
+        assert_eq!(c.canonical_sites.len(), 2);
+        assert_eq!(c.drift_sites.len(), 1);
+        assert_eq!(c.shared_names, vec!["is_blake3_hex".to_owned()]);
+        assert!(c.left_implies_right_lean.is_some());
+        assert!(c.right_implies_left_lean.is_some());
+        assert!(c.pointwise_cex_lean.is_some());
+    }
+
+    #[test]
+    fn high_confidence_filter_suppresses_length_only_diffs_and_synthesizes_full_witness() {
+        let ir_64 =
+            "(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_lower_hex $B0)))";
+        let ir_40 =
+            "(and (eq (len $P0) int(40)) (iter_all (bytes $P0) $B0 (is_ascii_lower_hex $B0)))";
+        let ir_any =
+            "(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_hexdigit $B0)))";
+        let ir_rec = "(and (and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_lower_hex $B0))) (iter_any (bytes $P0) $B0 (ne $B0 byte(48))))";
+
+        assert!(is_length_constant_only_diff(ir_64, ir_40));
+        assert!(!is_length_constant_only_diff(ir_64, ir_any));
+        assert!(!is_high_confidence_drift(
+            DriftRelation::Incomparable,
+            ir_64,
+            ir_40,
+            &["is_hex".to_owned()],
+            10,
+            None
+        ));
+        assert!(is_high_confidence_drift(
+            DriftRelation::StrictlyWeaker,
+            ir_64,
+            ir_any,
+            &["is_blake3_hex".to_owned()],
+            28,
+            Some("b = 67 ('C')")
+        ));
+        assert_eq!(
+            synthesize_full_input_witness(ir_64, ir_any, Some("b = 67 ('C')")),
+            Some("C".repeat(64))
+        );
+        assert_eq!(
+            synthesize_full_input_witness(ir_64, ir_rec, None),
+            Some("0".repeat(64))
+        );
+    }
+
+    #[test]
+    fn domain_name_affinity_eliminates_cross_domain_false_positives() {
+        let ir_strict =
+            "(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_lower_hex $B0)))";
+        let ir_weak =
+            "(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_hexdigit $B0)))";
+        let site = |sym: &str| DriftSite {
+            repo: "mantle".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            symbol: sym.to_owned(),
+            line: 1,
+        };
+
+        // Cross-domain pair (`is_valid_derivation_name` vs `identifier`): suppressed by default,
+        // allowed when `include_cross_domain == true`.
+        let canon_ident = vec![
+            site("identifier"),
+            site("identifier_ref"),
+            site("identifier"),
+        ];
+        let drift_drv = vec![
+            site("is_valid_derivation_name"),
+            site("is_valid_derivation_name"),
+        ];
+        assert!(!has_domain_name_affinity(&canon_ident, &drift_drv, &[]));
+        assert!(!is_high_confidence_drift_with_affinity(
+            &DriftConfidenceInput {
+                relation: DriftRelation::StrictlyWeaker,
+                canonical_ir: ir_strict,
+                drift_ir: ir_weak,
+                shared_names: &[],
+                canonical_sites: &canon_ident,
+                drift_sites: &drift_drv,
+                counterexample: Some("b = 63 ('?')"),
+                include_cross_domain: false,
+            }
+        ));
+        assert!(is_high_confidence_drift_with_affinity(
+            &DriftConfidenceInput {
+                relation: DriftRelation::StrictlyWeaker,
+                canonical_ir: ir_strict,
+                drift_ir: ir_weak,
+                shared_names: &[],
+                canonical_sites: &canon_ident,
+                drift_sites: &drift_drv,
+                counterexample: Some("b = 63 ('?')"),
+                include_cross_domain: true,
+            }
+        ));
+
+        // Same domain stem (`valid_blake3_digest` vs `is_blake3_hex`): high confidence even without
+        // identical symbol names.
+        let canon_b3 = vec![site("is_blake3_hex"), site("valid_digest")];
+        let drift_b3 = vec![site("valid_blake3_digest")];
+        assert!(has_domain_name_affinity(&canon_b3, &drift_b3, &[]));
+        assert!(is_high_confidence_drift_with_affinity(
+            &DriftConfidenceInput {
+                relation: DriftRelation::StrictlyWeaker,
+                canonical_ir: ir_strict,
+                drift_ir: ir_weak,
+                shared_names: &[],
+                canonical_sites: &canon_b3,
+                drift_sites: &drift_b3,
+                counterexample: Some("b = 67 ('C')"),
+                include_cross_domain: false,
+            }
+        ));
+    }
+}

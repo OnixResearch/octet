@@ -17,8 +17,10 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::visit::Visit;
 
+use crate::cluster::type_kind_rank;
 use crate::index::{AnalysisConfig, ExactMatchKind, TestPolicy};
 use crate::intern::compute_shingles_tokens;
+use crate::lang::SourceLanguage;
 use crate::normalize::{
     ExtractedUnit, FileExtraction, TypeDeclKind, UnitKind, Visibility, extract_syn_file,
     hash_tokens,
@@ -355,7 +357,7 @@ impl FleetLeafIndex {
         for (idx, entry) in self.type_entries.iter().enumerate() {
             if !entry.shape_hash.is_empty() {
                 self.type_shape_index
-                    .entry((type_decl_kind_key(entry.kind), entry.shape_hash.clone()))
+                    .entry((type_kind_rank(entry.kind), entry.shape_hash.clone()))
                     .or_default()
                     .push(idx);
             }
@@ -394,7 +396,11 @@ impl FleetLeafIndex {
         unit: &ExtractedUnit,
         config: &AnalysisConfig,
     ) -> Vec<FleetLeafMatch> {
-        if !matches!(unit.kind, UnitKind::Function | UnitKind::Method) {
+        let is_lean_stmt =
+            unit.kind == UnitKind::Block
+                && (unit.symbol_name.ends_with("#statement")
+                    || unit.symbol_name.ends_with("#spec"));
+        if !matches!(unit.kind, UnitKind::Function | UnitKind::Method) && !is_lean_stmt {
             return Vec::new();
         }
         let strict_tokens = strip_leading_visibility_tokens(&unit.strict_tokens);
@@ -572,7 +578,7 @@ impl FleetLeafIndex {
         if !is_nontrivial_shape(shape) {
             return Vec::new();
         }
-        let key = (type_decl_kind_key(shape.kind), shape.shape_blake3.clone());
+        let key = (type_kind_rank(shape.kind), shape.shape_blake3.clone());
         let Some(indices) = self.type_shape_index.get(&key) else {
             return Vec::new();
         };
@@ -605,14 +611,28 @@ pub fn extract_source_for_fleet_query(
     source: &str,
     config: &AnalysisConfig,
 ) -> Option<FileExtraction> {
-    let file = syn::parse_file(source).ok()?;
+    extract_source_for_fleet_query_for_language(SourceLanguage::Rust, source, config)
+}
+
+/// Language-aware variant of [`extract_source_for_fleet_query`].
+pub fn extract_source_for_fleet_query_for_language(
+    lang: SourceLanguage,
+    source: &str,
+    config: &AnalysisConfig,
+) -> Option<FileExtraction> {
     let min_tokens = effective_leaf_min_tokens(config);
-    Some(extract_syn_file(
-        &file,
-        source.lines().count(),
-        min_tokens,
-        usize::MAX,
-    ))
+    match lang {
+        SourceLanguage::Rust => {
+            let file = syn::parse_file(source).ok()?;
+            Some(extract_syn_file(
+                &file,
+                source.lines().count(),
+                min_tokens,
+                usize::MAX,
+            ))
+        }
+        other => crate::lang::extract_source_for_language(other, source, min_tokens, usize::MAX),
+    }
 }
 
 fn effective_leaf_min_tokens(config: &AnalysisConfig) -> usize {
@@ -626,7 +646,7 @@ fn effective_leaf_min_tokens_for_kind(config: &AnalysisConfig, kind: UnitKind) -
     }
 }
 
-fn admits_test_policy(policy: TestPolicy, is_test: bool) -> bool {
+pub(crate) fn admits_test_policy(policy: TestPolicy, is_test: bool) -> bool {
     match policy {
         TestPolicy::ExcludeTests => !is_test,
         TestPolicy::IncludeTests => true,
@@ -636,14 +656,6 @@ fn admits_test_policy(policy: TestPolicy, is_test: bool) -> bool {
 
 fn is_nontrivial_shape(shape: &TypeShape) -> bool {
     !shape.shape_blake3.is_empty() && (shape.member_count >= 2 || !shape.serde_attrs.is_empty())
-}
-
-fn type_decl_kind_key(kind: TypeDeclKind) -> u8 {
-    match kind {
-        TypeDeclKind::Struct => 0,
-        TypeDeclKind::Enum => 1,
-        TypeDeclKind::Trait => 2,
-    }
 }
 
 fn normalize_repo_slug(s: &str) -> &str {
@@ -790,7 +802,14 @@ fn index_single_crate(
     normalized_files.dedup_by(|later, first| later.0 == first.0);
 
     let mut parsed_files: Vec<ParsedCrateFile> = Vec::new();
+    let mut lean_files: Vec<(String, &str)> = Vec::new();
     for (source_path, source) in normalized_files {
+        if SourceLanguage::from_path(&source_path) == Some(SourceLanguage::Lean) {
+            if !SourceLanguage::Lean.is_test_path(&source_path) {
+                lean_files.push((source_path, source));
+            }
+            continue;
+        }
         let Some(mod_segments) =
             library_module_segments_for_root(&source_path, normalized_lib_root.as_deref())
         else {
@@ -928,11 +947,7 @@ fn index_single_crate(
             if shape.is_test || !is_nontrivial_shape(shape) {
                 continue;
             }
-            let key = (
-                type_decl_kind_key(shape.kind),
-                shape.name.clone(),
-                shape.line,
-            );
+            let key = (type_kind_rank(shape.kind), shape.name.clone(), shape.line);
             let Some(type_meta) = meta.types.get(&key) else {
                 continue;
             };
@@ -965,17 +980,159 @@ fn index_single_crate(
         }
     }
 
+    const MAX_LEAN_SIG_TEMPLATE_BYTES: usize = 4096;
+
+    for (source_path, source) in lean_files {
+        let extracted = crate::lang::lean::extract_lean(source, min_fn_tokens, usize::MAX);
+        let full_decl_spans: BTreeMap<(&str, usize), usize> = extracted
+            .units
+            .iter()
+            .filter(|u| matches!(u.kind, UnitKind::Function | UnitKind::Method))
+            .map(|u| ((u.symbol_name.as_str(), u.start_line), u.end_line))
+            .collect();
+        for unit in &extracted.units {
+            let is_stmt = unit.kind == UnitKind::Block && unit.symbol_name.ends_with("#statement");
+            if unit.is_test
+                || unit.visibility != Visibility::Public
+                || (!matches!(unit.kind, UnitKind::Function | UnitKind::Method) && !is_stmt)
+            {
+                continue;
+            }
+            if unit.normalized_tokens.len() < min_fn_tokens {
+                continue;
+            }
+            let mut shingles = compute_shingles_tokens(&unit.normalized_tokens, shingle_width);
+            shingles.sort_unstable();
+            shingles.dedup();
+            let fn_name = unit
+                .symbol_name
+                .rsplit("::")
+                .next()
+                .unwrap_or(&unit.symbol_name)
+                .to_owned();
+            let qualified_path = format!("{}::{}", input.crate_name, unit.symbol_name);
+            let param_count = unit
+                .normalized_tokens
+                .iter()
+                .filter_map(|t| t.strip_prefix("$p")?.parse::<usize>().ok())
+                .max()
+                .map_or(0, |m| m + 1);
+            let signature = if is_stmt
+                && let Some(base_symbol) = unit.symbol_name.strip_suffix("#statement")
+                && let Some(&full_end_line) = full_decl_spans.get(&(base_symbol, unit.start_line))
+                && let Some(template) = slice_lean_decl_template(
+                    source,
+                    unit.start_line,
+                    full_end_line,
+                    MAX_LEAN_SIG_TEMPLATE_BYTES,
+                ) {
+                format!("lean {} := {template}", unit.symbol_name)
+            } else {
+                format!("lean {} ({source_path})", unit.symbol_name)
+            };
+            fn_entries.push(FleetLeafEntry {
+                crate_name: input.crate_name.clone(),
+                package_name: input.package_name.clone(),
+                repo: input.repo.clone(),
+                qualified_path,
+                fn_name,
+                signature,
+                param_count,
+                source_path: source_path.clone(),
+                start_line: unit.start_line,
+                end_line: unit.end_line,
+                token_count: unit.normalized_tokens.len(),
+                ast_hash: unit.strict_blake3.clone(),
+                literal_blind_hash: unit.literal_blake3.clone(),
+                shingles,
+                unit_kind: unit.kind,
+            });
+        }
+        for shape in &extracted.type_shapes {
+            if shape.is_test || !is_nontrivial_shape(shape) {
+                continue;
+            }
+            type_entries.push(FleetTypeEntry {
+                crate_name: input.crate_name.clone(),
+                package_name: input.package_name.clone(),
+                repo: input.repo.clone(),
+                qualified_path: format!("{}::{}", input.crate_name, shape.name),
+                name: shape.name.clone(),
+                kind: shape.kind,
+                canonical_signature: shape.canonical_signature.clone(),
+                shape_hash: shape.shape_blake3.clone(),
+                source_path: source_path.clone(),
+                line: shape.line,
+            });
+        }
+    }
+
     fn_entries.sort_by(entry_sort_order);
     type_entries.sort_by(type_entry_sort_order);
     (fn_entries, type_entries)
 }
 
-fn normalize_rel_path(path: &str) -> String {
+/// Normalize a repo- or crate-relative path to forward slashes with no leading `./`.
+pub fn normalize_rel_path(path: &str) -> String {
     let mut normalized = path.replace('\\', "/");
     while let Some(stripped) = normalized.strip_prefix("./") {
         normalized = stripped.to_owned();
     }
     normalized
+}
+
+fn floor_utf8_boundary(s: &str, limit: usize) -> usize {
+    let mut cut = limit.min(s.len());
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
+}
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes without splitting a character.
+///
+/// When `s` exceeds `max_bytes`, appends `"\n... [truncated]"` whenever `max_bytes`
+/// is large enough to hold the suffix, keeping the total byte length `<= max_bytes`.
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    const SUFFIX: &str = "\n... [truncated]";
+    if max_bytes <= SUFFIX.len() {
+        return s[..floor_utf8_boundary(s, max_bytes)].to_owned();
+    }
+    let cut = floor_utf8_boundary(s, max_bytes - SUFFIX.len());
+    let mut out = String::with_capacity(cut + SUFFIX.len());
+    out.push_str(&s[..cut]);
+    out.push_str(SUFFIX);
+    out
+}
+
+/// Slice 1-based inclusive lines `[start_line..=end_line]` from Lean `source`, trimmed and
+/// bounded to at most `max_bytes` UTF-8 bytes.
+fn slice_lean_decl_template(
+    source: &str,
+    start_line: usize,
+    end_line: usize,
+    max_bytes: usize,
+) -> Option<String> {
+    let start_idx = start_line.saturating_sub(1);
+    let end_idx = end_line.max(start_line);
+    let count = end_idx.saturating_sub(start_idx);
+    if count == 0 || max_bytes == 0 {
+        return None;
+    }
+    let sliced: String = source
+        .lines()
+        .skip(start_idx)
+        .take(count)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trimmed = sliced.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_utf8_bytes(trimmed, max_bytes))
 }
 
 /// Derive crate-internal module segments for a Rust library source file, returning
@@ -1472,7 +1629,7 @@ impl<'ast> Visit<'ast> for FileMetaVisitor {
         let is_public = self.fn_depth == 0 && matches!(node.vis, syn::Visibility::Public(_));
         self.meta.types.insert(
             (
-                type_decl_kind_key(TypeDeclKind::Trait),
+                type_kind_rank(TypeDeclKind::Trait),
                 node.ident.to_string(),
                 node.ident.span().start().line,
             ),
@@ -1523,7 +1680,7 @@ impl<'ast> Visit<'ast> for FileMetaVisitor {
         let is_public = self.fn_depth == 0 && matches!(node.vis, syn::Visibility::Public(_));
         self.meta.types.insert(
             (
-                type_decl_kind_key(TypeDeclKind::Struct),
+                type_kind_rank(TypeDeclKind::Struct),
                 node.ident.to_string(),
                 node.ident.span().start().line,
             ),
@@ -1539,7 +1696,7 @@ impl<'ast> Visit<'ast> for FileMetaVisitor {
         let is_public = self.fn_depth == 0 && matches!(node.vis, syn::Visibility::Public(_));
         self.meta.types.insert(
             (
-                type_decl_kind_key(TypeDeclKind::Enum),
+                type_kind_rank(TypeDeclKind::Enum),
                 node.ident.to_string(),
                 node.ident.span().start().line,
             ),
@@ -2253,5 +2410,98 @@ pub fn hex_nibble(b: u8) -> Option<u8> {
             paths.contains(&"domain_leaf::hex_nibble"),
             "small free function should still be indexed: {paths:?}"
         );
+    }
+
+    #[test]
+    fn indexes_and_queries_lean_defs_theorem_statements_and_structures() {
+        let leaf = LeafCrateInput {
+            crate_name: "vermilion_vstd".to_owned(),
+            package_name: "vermilion-vstd".to_owned(),
+            repo: "vermilion".to_owned(),
+            files: vec![(
+                "lean/Vstd/Seq.lean".to_owned(),
+                concat!(
+                    "structure SliceView where\n",
+                    "  base : Nat\n",
+                    "  len : Nat\n",
+                    "  cap : Nat\n\n",
+                    "def clampIndex (xs : List Int) (limit : Int) : Int :=\n",
+                    "  let acc := xs.foldl (fun s x => if x > limit then s + limit else s + x) 0\n",
+                    "  if acc > 0 then acc else limit\n\n",
+                    "theorem clamp_nonneg (a b c : Nat) (h1 : a ≤ b) (h2 : b ≤ c) : a + b ≤ b + c + c := by\n",
+                    "  omega\n",
+                )
+                .to_owned(),
+            )],
+        };
+        let cfg = AnalysisConfig {
+            min_fn_tokens: 10,
+            ..AnalysisConfig::default()
+        };
+        let index = FleetLeafIndex::build(&[leaf], &cfg);
+        assert!(
+            index
+                .entries
+                .iter()
+                .any(|e| e.fn_name == "clampIndex" && e.source_path == "lean/Vstd/Seq.lean"),
+            "expected Lean def indexed: {:?}",
+            index.entries
+        );
+        let stmt_entry = index
+            .entries
+            .iter()
+            .find(|e| e.fn_name == "clamp_nonneg#statement")
+            .unwrap_or_else(|| panic!("expected Lean #statement indexed: {:?}", index.entries));
+        assert!(
+            stmt_entry
+                .signature
+                .starts_with("lean clamp_nonneg#statement := theorem clamp_nonneg"),
+            "expected bounded theorem body stored in #statement signature: {}",
+            stmt_entry.signature
+        );
+        assert!(
+            index.type_entries.iter().any(|t| t.name == "SliceView"),
+            "expected Lean structure indexed: {:?}",
+            index.type_entries
+        );
+
+        let candidate = concat!(
+            "def boundIdx (items : List Int) (bound : Int) : Int :=\n",
+            "  let total := items.foldl (fun t y => if y > bound then t + bound else t + y) 0\n",
+            "  if total > 0 then total else bound\n",
+        );
+        let extracted = extract_source_for_fleet_query_for_language(
+            crate::lang::SourceLanguage::Lean,
+            candidate,
+            &cfg,
+        )
+        .expect("lean query extraction");
+        let hits = index.query_extraction("lean/App.lean", &extracted, &cfg);
+        assert!(
+            hits.iter().any(|h| h.best_match.entry.fn_name == "clampIndex"),
+            "expected Lean fleet query match: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn normalize_rel_path_and_truncate_utf8_bytes_behave_deterministically() {
+        assert_eq!(normalize_rel_path("././src\\lib.rs"), "src/lib.rs");
+        assert_eq!(normalize_rel_path("src/mod.rs"), "src/mod.rs");
+
+        assert_eq!(truncate_utf8_bytes("hello", 10), "hello");
+        assert_eq!(truncate_utf8_bytes("hello", 5), "hello");
+        assert_eq!(truncate_utf8_bytes("hello", 0), "");
+
+        // 4-byte emoji repeated; boundary must never split a char and must stay <= max_bytes.
+        let emojis = "🦀".repeat(20);
+        let truncated = truncate_utf8_bytes(&emojis, 25);
+        assert!(truncated.len() <= 25);
+        assert!(truncated.ends_with("\n... [truncated]"));
+        assert!(truncated.starts_with("🦀🦀"));
+
+        // When max_bytes <= suffix len, truncate cleanly without suffix.
+        let small = truncate_utf8_bytes(&emojis, 6);
+        assert!(small.len() <= 6);
+        assert_eq!(small, "🦀");
     }
 }

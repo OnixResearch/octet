@@ -15,9 +15,13 @@ use vein_core::Analyzer;
 use vein_core::CrossRepoPolicy;
 use vein_core::TestPolicy;
 use vein_core::fleet_index::FleetLeafIndex;
+use vein_core::index::AnalysisReport;
 use vein_core::octet_api::OctetSeamCheckConfig;
 use vein_core::octet_api::OctetSeamDiagnostic;
+use vein_core::octet_api::RULE_ALGO_EQUIV;
+use vein_core::octet_api::RULE_SEMANTIC_DRIFT;
 use vein_core::octet_api::SeamSeverity;
+use vein_core::semantic_drift::SemanticDriftConfig;
 
 use crate::cap_fs::RootEntryKind;
 use crate::cap_fs::RootRelativePath;
@@ -137,14 +141,14 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
     let config = seam_config(args);
     match args.output_format {
         OutputFormat::Human => {
-            let diagnostics = collect_diagnostics(&corpus.sources, fleet_index.as_ref(), &config);
+            let diagnostics = collect_diagnostics(&corpus.sources, fleet_index.as_ref(), &config, args.semantic_drift);
             Ok(SeamsOutcome {
                 rendered: render_human(&targets, &corpus, &config, &diagnostics),
                 seams_found: !diagnostics.is_empty(),
             })
         }
         OutputFormat::Json => {
-            let diagnostics = collect_diagnostics(&corpus.sources, fleet_index.as_ref(), &config);
+            let diagnostics = collect_diagnostics(&corpus.sources, fleet_index.as_ref(), &config, args.semantic_drift);
             Ok(SeamsOutcome {
                 rendered: render_json(&targets, &corpus, &config, &diagnostics)?,
                 seams_found: !diagnostics.is_empty(),
@@ -156,11 +160,14 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
                 analyzer.ingest_source(repo, path, source);
             }
             let report = analyzer.finish();
-            let mut rendered = vein_core::sarif::render_sarif(&report)?;
+            let extra_diagnostics = collect_sarif_extra_diagnostics(&corpus.sources, &config, args.semantic_drift);
+            let mut rendered = render_sarif_with_extras(&report, &extra_diagnostics)?;
             rendered.push('\n');
             Ok(SeamsOutcome {
                 rendered,
-                seams_found: !report.matches.is_empty() || !report.structural_type_clusters.is_empty(),
+                seams_found: !report.matches.is_empty()
+                    || !report.structural_type_clusters.is_empty()
+                    || !extra_diagnostics.is_empty(),
             })
         }
     }
@@ -170,12 +177,47 @@ fn collect_diagnostics(
     sources: &[(String, String, String)],
     fleet_index: Option<&FleetLeafIndex>,
     config: &OctetSeamCheckConfig,
+    include_semantic_drift: bool,
 ) -> Vec<OctetSeamDiagnostic> {
     let mut diagnostics = vein_core::octet_api::check_sources_for_seams(sources, config);
     if let Some(index) = fleet_index {
         diagnostics.extend(vein_core::octet_api::check_sources_against_fleet_index(sources, index, config));
     }
+    if include_semantic_drift {
+        let drift_config = SemanticDriftConfig::default();
+        diagnostics.extend(vein_core::octet_api::check_sources_for_semantic_drift(
+            sources,
+            drift_config.min_nodes,
+            drift_config.min_similarity,
+            SeamSeverity::Warning,
+        ));
+    }
     diagnostics
+}
+
+fn collect_sarif_extra_diagnostics(
+    sources: &[(String, String, String)],
+    config: &OctetSeamCheckConfig,
+    include_semantic_drift: bool,
+) -> Vec<OctetSeamDiagnostic> {
+    let mut extra = Vec::new();
+    if config.include_algo_equiv {
+        extra.extend(
+            vein_core::octet_api::check_sources_for_seams(sources, config)
+                .into_iter()
+                .filter(|diagnostic| diagnostic.rule_id == RULE_ALGO_EQUIV),
+        );
+    }
+    if include_semantic_drift {
+        let drift_config = SemanticDriftConfig::default();
+        extra.extend(vein_core::octet_api::check_sources_for_semantic_drift(
+            sources,
+            drift_config.min_nodes,
+            drift_config.min_similarity,
+            SeamSeverity::Warning,
+        ));
+    }
+    extra
 }
 
 fn load_fleet_index(path: &Path) -> Result<FleetLeafIndex, String> {
@@ -210,6 +252,7 @@ fn seam_config(args: &SeamsArgs) -> OctetSeamCheckConfig {
     if let Some(min_tokens) = args.min_tokens {
         config.analysis.min_fn_tokens = min_tokens;
     }
+    config.include_algo_equiv = args.algo_equiv;
     config
 }
 
@@ -412,6 +455,170 @@ fn render_json(
         serde_json::to_string_pretty(&report).map_err(|error| format!("serialize seams report: {error}"))?;
     rendered.push('\n');
     Ok(rendered)
+}
+
+fn render_sarif_with_extras(
+    report: &AnalysisReport,
+    extra_diagnostics: &[OctetSeamDiagnostic],
+) -> Result<String, String> {
+    if extra_diagnostics.is_empty() {
+        return vein_core::sarif::render_sarif(report);
+    }
+    let mut log = vein_core::sarif::build_sarif_value(report);
+    let mut rule_indices = BTreeMap::new();
+    let rules = log
+        .pointer_mut("/runs/0/tool/driver/rules")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| "vein SARIF log missing runs[0].tool.driver.rules array".to_owned())?;
+    for diagnostic in extra_diagnostics {
+        if !rule_indices.contains_key(diagnostic.rule_id.as_str()) {
+            let index = rules.len();
+            rules.push(extra_sarif_rule_descriptor(&diagnostic.rule_id));
+            rule_indices.insert(diagnostic.rule_id.as_str(), index);
+        }
+    }
+    let results = log
+        .pointer_mut("/runs/0/results")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| "vein SARIF log missing runs[0].results array".to_owned())?;
+    let mut seen_algo_pairs = BTreeSet::new();
+    for diagnostic in extra_diagnostics {
+        if diagnostic.rule_id == RULE_ALGO_EQUIV {
+            let left = (
+                diagnostic.repo.as_str(),
+                diagnostic.path.as_str(),
+                diagnostic.symbol.as_str(),
+                diagnostic.start_line,
+            );
+            let right = (
+                diagnostic.counterpart_repo.as_str(),
+                diagnostic.counterpart_path.as_str(),
+                diagnostic.counterpart_symbol.as_str(),
+                diagnostic.counterpart_start_line,
+            );
+            let pair = if left <= right { (left, right) } else { (right, left) };
+            if !seen_algo_pairs.insert(pair) {
+                continue;
+            }
+        }
+        let rule_index = rule_indices
+            .get(diagnostic.rule_id.as_str())
+            .copied()
+            .ok_or_else(|| format!("missing SARIF rule index for `{}`", diagnostic.rule_id))?;
+        results.push(extra_diagnostic_sarif_result(diagnostic, rule_index));
+    }
+    serde_json::to_string_pretty(&log).map_err(|error| format!("serialize seams SARIF log: {error}"))
+}
+
+fn extra_sarif_rule_descriptor(rule_id: &str) -> serde_json::Value {
+    let (name, short, full) = match rule_id {
+        RULE_ALGO_EQUIV => (
+            "algo-equiv",
+            "Algorithmically equivalent pure function",
+            "Two pure Rust functions normalize to the same canonical IR under bounded e-graph equality saturation; consolidate behind a single shared implementation.",
+        ),
+        RULE_SEMANTIC_DRIFT => (
+            "semantic-drift",
+            "Same-domain semantic drift",
+            "Function semantically diverges from the canonical pure Rust implementation family in the same domain; align or delegate to the canonical definition.",
+        ),
+        _ => (rule_id, "Vein seam diagnostic", "Seam diagnostic emitted by vein-core."),
+    };
+    serde_json::json!({
+        "id": rule_id,
+        "name": name,
+        "shortDescription": { "text": short },
+        "fullDescription": { "text": full },
+        "defaultConfiguration": { "level": "warning" },
+    })
+}
+
+fn extra_diagnostic_sarif_result(diagnostic: &OctetSeamDiagnostic, rule_index: usize) -> serde_json::Value {
+    let start_line = diagnostic.start_line.max(1);
+    let end_line = diagnostic.end_line.max(start_line);
+    let counterpart_line = diagnostic.counterpart_start_line.max(1);
+    let start_str = start_line.to_string();
+    let counterpart_line_str = counterpart_line.to_string();
+    let fingerprint = sarif_fingerprint(&[
+        &diagnostic.rule_id,
+        &diagnostic.repo,
+        &diagnostic.path,
+        &diagnostic.symbol,
+        &start_str,
+        &diagnostic.counterpart_repo,
+        &diagnostic.counterpart_path,
+        &diagnostic.counterpart_symbol,
+        &counterpart_line_str,
+    ]);
+    serde_json::json!({
+        "ruleId": diagnostic.rule_id,
+        "ruleIndex": rule_index,
+        "level": severity_label(diagnostic.severity),
+        "message": { "text": diagnostic.message },
+        "locations": [{
+            "physicalLocation": sarif_physical_location(&diagnostic.repo, &diagnostic.path, start_line, end_line),
+        }],
+        "relatedLocations": [{
+            "id": 1,
+            "physicalLocation": sarif_physical_location(
+                &diagnostic.counterpart_repo,
+                &diagnostic.counterpart_path,
+                counterpart_line,
+                counterpart_line,
+            ),
+            "message": {
+                "text": format!(
+                    "Counterpart `{}` ({}/{}:{})",
+                    diagnostic.counterpart_symbol,
+                    diagnostic.counterpart_repo,
+                    diagnostic.counterpart_path,
+                    counterpart_line,
+                )
+            },
+        }],
+        "partialFingerprints": { "primaryLocationLineHash": fingerprint },
+        "properties": {
+            "symbol": diagnostic.symbol,
+            "counterpartSymbol": diagnostic.counterpart_symbol,
+            "similarity": format!("{:.3}", diagnostic.jaccard),
+        },
+    })
+}
+
+fn sarif_physical_location(repo: &str, path: &str, start_line: usize, end_line: usize) -> serde_json::Value {
+    let start = start_line.max(1);
+    let end = end_line.max(start);
+    serde_json::json!({
+        "artifactLocation": { "uri": sarif_artifact_uri(repo, path) },
+        "region": { "startLine": start, "endLine": end },
+    })
+}
+
+fn sarif_artifact_uri(repo: &str, path: &str) -> String {
+    let raw = if repo.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{repo}/{path}")
+    };
+    let mut encoded = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn sarif_fingerprint(parts: &[&str]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for part in parts {
+        hasher.update(part.as_bytes());
+        hasher.update(&[0x1f]);
+    }
+    let hex = hasher.finalize().to_hex();
+    format!("{}:1", &hex.as_str()[..16])
 }
 
 #[cfg(test)]
@@ -835,5 +1042,234 @@ mod tests {
         ]);
         let error = execute(&sarif_args, DEFAULT_LIMITS).expect_err("sarif with fleet-index rejected");
         assert!(error.contains("cannot be combined with `--output-format sarif`"), "{error}");
+    }
+
+    #[test]
+    fn vein_seams_algo_equiv_detects_for_loop_vs_iterator_and_is_opt_in() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_a = temp.path().join("alpha");
+        let repo_b = temp.path().join("beta");
+        write(
+            &repo_a,
+            "src/lib.rs",
+            r#"pub fn is_hex_iter(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#,
+        );
+        write(
+            &repo_b,
+            "src/lib.rs",
+            r#"pub fn is_hex_loop(input: &str) -> bool {
+    if input.len() != 64 {
+        return false;
+    }
+    for byte in input.bytes() {
+        if !(byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()) {
+            return false;
+        }
+    }
+    true
+}
+"#,
+        );
+        let a = repo_a.to_str().expect("utf8");
+        let b = repo_b.to_str().expect("utf8");
+
+        // Default mode stays backwards-compatible and emits no algo-equiv diagnostics.
+        for format in ["human", "json", "sarif"] {
+            let default_args = parse_args(&["--output-format", format, "--fail-on-seams", a, b]);
+            let default_outcome = execute(&default_args, DEFAULT_LIMITS).expect("default seams");
+            assert!(!default_outcome.seams_found, "default {format} should stay silent:\n{}", default_outcome.rendered);
+            assert_eq!(exit_code(&default_args, &default_outcome), 0, "{format}");
+        }
+
+        // Opt-in `--algo-equiv` detects the non-syntactic pair in human, JSON, and SARIF, and
+        // gates `--fail-on-seams`.
+        let human_args = parse_args(&["--algo-equiv", "--fail-on-seams", a, b]);
+        let human_outcome = execute(&human_args, DEFAULT_LIMITS).expect("algo-equiv human");
+        assert!(human_outcome.seams_found);
+        assert_eq!(exit_code(&human_args, &human_outcome), SEAMS_FOUND_EXIT);
+        assert!(human_outcome.rendered.contains("warning[vein/algo-equiv]"), "{}", human_outcome.rendered);
+
+        let json = json_report(&["--output-format", "json", "--algo-equiv", a, b]);
+        assert_eq!(json["rule_counts"]["vein/algo-equiv"], 2, "{json:#}");
+        assert_eq!(rules_at(&json, "src/lib.rs"), BTreeSet::from(["vein/algo-equiv".to_owned()]));
+
+        let sarif_args = parse_args(&["--output-format", "sarif", "--algo-equiv", "--fail-on-seams", a, b]);
+        let sarif_outcome = execute(&sarif_args, DEFAULT_LIMITS).expect("algo-equiv sarif");
+        assert!(sarif_outcome.seams_found);
+        assert_eq!(exit_code(&sarif_args, &sarif_outcome), SEAMS_FOUND_EXIT);
+        let sarif: serde_json::Value = serde_json::from_str(&sarif_outcome.rendered).expect("valid sarif");
+        let results = sarif["runs"][0]["results"].as_array().expect("sarif results");
+        assert_eq!(results.len(), 1, "{sarif:#}");
+        assert_eq!(results[0]["ruleId"], "vein/algo-equiv", "{sarif:#}");
+    }
+
+    #[test]
+    fn vein_seams_semantic_drift_flags_uppercase_hex_and_suppresses_length_and_cross_domain() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_a = temp.path().join("canon-a");
+        let repo_b = temp.path().join("canon-b");
+        let repo_c = temp.path().join("drifting");
+        write(
+            &repo_a,
+            "src/a.rs",
+            r#"pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#,
+        );
+        write(
+            &repo_b,
+            "src/b.rs",
+            r#"pub fn valid_digest(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+"#,
+        );
+        write(
+            &repo_c,
+            "src/drift.rs",
+            r#"pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())
+}
+"#,
+        );
+        let a = repo_a.to_str().expect("utf8");
+        let b = repo_b.to_str().expect("utf8");
+        let c = repo_c.to_str().expect("utf8");
+
+        // Default mode emits no semantic-drift diagnostics.
+        let default_json = json_report(&["--output-format", "json", a, b, c]);
+        assert!(default_json["rule_counts"].get("vein/semantic-drift").is_none(), "{default_json:#}");
+
+        // Opt-in `--semantic-drift` flags the uppercase-hex drift in human, JSON, and SARIF, and
+        // gates `--fail-on-seams`.
+        let human_args = parse_args(&["--semantic-drift", "--fail-on-seams", a, b, c]);
+        let human_outcome = execute(&human_args, DEFAULT_LIMITS).expect("semantic-drift human");
+        assert!(human_outcome.seams_found);
+        assert_eq!(exit_code(&human_args, &human_outcome), SEAMS_FOUND_EXIT);
+        assert!(
+            human_outcome.rendered.contains("warning[vein/semantic-drift] drifting/src/drift.rs:"),
+            "{}",
+            human_outcome.rendered
+        );
+
+        let json_args = parse_args(&[
+            "--output-format",
+            "json",
+            "--semantic-drift",
+            "--fail-on-seams",
+            a,
+            b,
+            c,
+        ]);
+        let json_outcome = execute(&json_args, DEFAULT_LIMITS).expect("semantic-drift json");
+        assert!(json_outcome.seams_found);
+        assert_eq!(exit_code(&json_args, &json_outcome), SEAMS_FOUND_EXIT);
+        let report: serde_json::Value = serde_json::from_str(&json_outcome.rendered).expect("valid json");
+        assert_eq!(report["rule_counts"]["vein/semantic-drift"], 1, "{report:#}");
+        let drift_diags: Vec<&serde_json::Value> = diagnostics_of(&report)
+            .iter()
+            .filter(|diagnostic| diagnostic["rule_id"] == "vein/semantic-drift")
+            .collect();
+        assert_eq!(drift_diags.len(), 1, "{report:#}");
+        assert_eq!(drift_diags[0]["repo"], "drifting");
+        assert_eq!(drift_diags[0]["path"], "src/drift.rs");
+        assert_eq!(drift_diags[0]["symbol"], "is_blake3_hex");
+        assert_eq!(drift_diags[0]["severity"], "warning");
+
+        let sarif_args = parse_args(&[
+            "--output-format",
+            "sarif",
+            "--semantic-drift",
+            "--fail-on-seams",
+            a,
+            b,
+            c,
+        ]);
+        let sarif_outcome = execute(&sarif_args, DEFAULT_LIMITS).expect("semantic-drift sarif");
+        assert!(sarif_outcome.seams_found);
+        assert_eq!(exit_code(&sarif_args, &sarif_outcome), SEAMS_FOUND_EXIT);
+        let sarif: serde_json::Value = serde_json::from_str(&sarif_outcome.rendered).expect("valid sarif");
+        let results = sarif["runs"][0]["results"].as_array().expect("sarif results");
+        let drift_results: Vec<&serde_json::Value> =
+            results.iter().filter(|result| result["ruleId"] == "vein/semantic-drift").collect();
+        assert_eq!(drift_results.len(), 1, "{sarif:#}");
+        assert_eq!(
+            drift_results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "drifting/src/drift.rs"
+        );
+
+        // 40-vs-64 length-only diff must stay silent under `--semantic-drift`.
+        let len_64 = temp.path().join("blake3-repo");
+        let len_40 = temp.path().join("sha1-repo");
+        write(
+            &len_64,
+            "src/blake3.rs",
+            r#"pub fn is_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#,
+        );
+        write(
+            &len_40,
+            "src/sha1.rs",
+            r#"pub fn is_hex(v: &str) -> bool {
+    v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#,
+        );
+        let len_args = parse_args(&[
+            "--output-format",
+            "json",
+            "--min-tokens",
+            "400",
+            "--semantic-drift",
+            "--fail-on-seams",
+            len_64.to_str().expect("utf8"),
+            len_40.to_str().expect("utf8"),
+        ]);
+        let len_outcome = execute(&len_args, DEFAULT_LIMITS).expect("length-only semantic drift");
+        let len_report: serde_json::Value = serde_json::from_str(&len_outcome.rendered).expect("valid json");
+        assert!(len_report["rule_counts"].get("vein/semantic-drift").is_none(), "{len_report:#}");
+        assert!(!len_outcome.seams_found, "{len_report:#}");
+        assert_eq!(exit_code(&len_args, &len_outcome), 0);
+
+        // Cross-domain pair (`identifier` vs `is_valid_derivation_name`) must also stay silent.
+        let ident_repo = temp.path().join("ident-repo");
+        let drv_repo = temp.path().join("drv-repo");
+        write(
+            &ident_repo,
+            "src/ident.rs",
+            r#"pub fn identifier(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+"#,
+        );
+        write(
+            &drv_repo,
+            "src/drv.rs",
+            r#"pub fn is_valid_derivation_name(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+"#,
+        );
+        let cross_args = parse_args(&[
+            "--output-format",
+            "json",
+            "--min-tokens",
+            "400",
+            "--semantic-drift",
+            "--fail-on-seams",
+            ident_repo.to_str().expect("utf8"),
+            drv_repo.to_str().expect("utf8"),
+        ]);
+        let cross_outcome = execute(&cross_args, DEFAULT_LIMITS).expect("cross-domain semantic drift");
+        let cross_report: serde_json::Value = serde_json::from_str(&cross_outcome.rendered).expect("valid json");
+        assert!(cross_report["rule_counts"].get("vein/semantic-drift").is_none(), "{cross_report:#}");
+        assert!(!cross_outcome.seams_found, "{cross_report:#}");
+        assert_eq!(exit_code(&cross_args, &cross_outcome), 0);
     }
 }

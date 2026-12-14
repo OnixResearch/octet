@@ -19,15 +19,18 @@ use std::collections::BTreeMap;
 use crate::Analyzer;
 use crate::cluster::canonical_unit_order;
 use crate::fleet_index::{
-    FleetExtractionMatch, FleetLeafIndex, FleetTypeEntry, extract_source_for_fleet_query,
+    FleetExtractionMatch, FleetLeafIndex, FleetTypeEntry, admits_test_policy,
+    extract_source_for_fleet_query_for_language,
 };
 use crate::index::{
     AnalysisConfig, AnalysisReport, BlockDetectionPolicy, CloneMatch, CodeUnitRef, CrossRepoPolicy,
-    ExactMatchKind, TestPolicy, classify_exact,
+    ExactMatchKind, classify_exact,
 };
 use crate::intern::compute_shingles_tokens;
-use crate::normalize::{FileExtraction, TypeDeclKind, UnitKind};
+use crate::lang::SourceLanguage;
+use crate::normalize::{FileExtraction, TypeDeclKind};
 use crate::types::TypeShape;
+use crate::vein_shared::{exact_kind_str, kind_strength, type_kind_label, unit_kind_label};
 
 /// Rule for units whose normalized ASTs are identical, literals included.
 pub const RULE_EXACT_CLONE: &str = "vein/exact-clone";
@@ -39,6 +42,16 @@ pub const RULE_NEAR_CLONE: &str = "vein/near-clone";
 pub const RULE_TYPE_SHAPE_CLONE: &str = "vein/type-shape-clone";
 /// Rule for candidate code or types duplicating an owned leaf-crate helper/type in a [`FleetLeafIndex`].
 pub const RULE_FLEET_LEAF_DUPLICATE: &str = "vein/fleet-leaf-duplicate";
+/// Rule for pure Rust functions proven algorithmically equivalent by bounded e-graph saturation.
+pub const RULE_ALGO_EQUIV: &str = "vein/algo-equiv";
+/// Rule for same-domain pure Rust functions that semantically diverge from their canonical family.
+pub const RULE_SEMANTIC_DRIFT: &str = "vein/semantic-drift";
+/// Rule for Rust validators/contracts that semantically diverge from their Nickel counterpart.
+pub const RULE_RUST_NICKEL_DRIFT: &str = "vein/rust-nickel-drift";
+
+/// Default minimum e-graph IR node count used when [`check_sources_for_seams`] runs
+/// algorithmic equivalence checks (`include_algo_equiv: true`).
+const DEFAULT_ALGO_EQUIV_MIN_NODES: usize = 3;
 
 /// Lint severity of a seam diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -69,6 +82,10 @@ pub struct OctetSeamDiagnostic {
     pub message: String,
 }
 
+fn default_algo_equiv_severity() -> SeamSeverity {
+    SeamSeverity::Warning
+}
+
 /// Analysis thresholds plus per-rule severities.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OctetSeamCheckConfig {
@@ -78,6 +95,10 @@ pub struct OctetSeamCheckConfig {
     pub near_severity: SeamSeverity,
     pub type_shape_severity: SeamSeverity,
     pub include_type_shapes: bool,
+    #[serde(default = "default_algo_equiv_severity")]
+    pub algo_equiv_severity: SeamSeverity,
+    #[serde(default)]
+    pub include_algo_equiv: bool,
 }
 
 impl Default for OctetSeamCheckConfig {
@@ -89,6 +110,8 @@ impl Default for OctetSeamCheckConfig {
             near_severity: SeamSeverity::Note,
             type_shape_severity: SeamSeverity::Note,
             include_type_shapes: true,
+            algo_equiv_severity: default_algo_equiv_severity(),
+            include_algo_equiv: false,
         }
     }
 }
@@ -105,7 +128,7 @@ impl OctetSeamCheckConfig {
 
 /// Whether `snippet` parses as a Rust file containing at least one top-level `fn` item
 /// with a `self` receiver (which must be wrapped in an `impl` block to extract as a
-/// [`UnitKind::Method`]).
+/// [`crate::normalize::UnitKind::Method`]).
 ///
 /// Uses `syn::parse_file` directly so doc comments, string literals, generic `Fn(...)`
 /// bounds, and arbitrary `self` receiver types are handled by the real Rust grammar.
@@ -120,7 +143,8 @@ pub fn snippet_has_top_level_receiver_fn(snippet: &str) -> bool {
 
 /// Analyze every `(repo, path, source)` triple and flag both sides of every reported
 /// clone match, plus (when `include_type_shapes`) every member of every structural
-/// type cluster. Sources that fail to parse are skipped.
+/// type cluster and (when `include_algo_equiv`) deduplicated algorithmic equivalences.
+/// Sources that fail to parse are skipped.
 pub fn check_sources_for_seams(
     sources: &[(String, String, String)],
     config: &OctetSeamCheckConfig,
@@ -129,7 +153,153 @@ pub fn check_sources_for_seams(
     for (repo, path, source) in sources {
         analyzer.ingest_source(repo, path, source);
     }
-    diagnostics_from_report(&analyzer.finish(), config)
+    let mut out = diagnostics_from_report(&analyzer.finish(), config);
+    if config.include_algo_equiv {
+        let algo_diags = check_sources_for_algo_equiv(
+            sources,
+            DEFAULT_ALGO_EQUIV_MIN_NODES,
+            config.algo_equiv_severity,
+        );
+        let prior_len = out.len();
+        for diag in algo_diags {
+            if config.analysis.cross_repo == CrossRepoPolicy::CrossRepoOnly
+                && diag.repo == diag.counterpart_repo
+            {
+                continue;
+            }
+            if out[..prior_len]
+                .iter()
+                .any(|prior| prior_covers_algo_diag(prior, &diag))
+            {
+                continue;
+            }
+            out.push(diag);
+        }
+    }
+    out
+}
+
+/// Analyze `(repo, path, source)` triples for pure Rust functions that are algorithmically
+/// equivalent under bounded e-graph saturation (including non-syntactic rewrites such as
+/// imperative `for` loops vs `.bytes().all(...)`).
+///
+/// Emits deterministic, sorted [`OctetSeamDiagnostic`] pairs anchored on both sides with
+/// [`RULE_ALGO_EQUIV`] and `jaccard = 1.0`. Sources that fail to parse are skipped.
+pub fn check_sources_for_algo_equiv(
+    sources: &[(String, String, String)],
+    min_nodes: usize,
+    severity: SeamSeverity,
+) -> Vec<OctetSeamDiagnostic> {
+    let matches = crate::algo_equiv::find_algorithmic_equivalences(sources, min_nodes);
+    let mut out = Vec::with_capacity(matches.len() * 2);
+    for m in &matches {
+        let has_lean_proof = m.lean_proof.is_some();
+        let left = AlgoDiagSide {
+            repo: &m.left_repo,
+            path: &m.left_path,
+            symbol: &m.left_symbol,
+            line: m.left_line,
+        };
+        let right = AlgoDiagSide {
+            repo: &m.right_repo,
+            path: &m.right_path,
+            symbol: &m.right_symbol,
+            line: m.right_line,
+        };
+        out.push(algo_equiv_diagnostic(
+            left,
+            right,
+            m.syntactic_match,
+            has_lean_proof,
+            severity,
+        ));
+        out.push(algo_equiv_diagnostic(
+            right,
+            left,
+            m.syntactic_match,
+            has_lean_proof,
+            severity,
+        ));
+    }
+    out.sort_by(algo_diag_order);
+    out.dedup_by(|later, first| algo_diag_key(later) == algo_diag_key(first));
+    out
+}
+
+/// Pure, zero-I/O semantic-drift lint entry point for `cargo-octet`.
+///
+/// Discovers same-signature, non-equivalent pure Rust function families via
+/// [`crate::semantic_drift::find_semantic_drift_candidates`], filters out intentional
+/// integer-length-only differences ([`crate::semantic_drift::is_length_constant_only_diff`]),
+/// and requires domain-name affinity ([`crate::semantic_drift::has_domain_name_affinity`])
+/// so `cargo-octet` stays zero-false-positive without spawning Lean 4.
+///
+/// Emits deterministic, sorted [`OctetSeamDiagnostic`] entries anchored on each drifting
+/// site with [`RULE_SEMANTIC_DRIFT`].
+pub fn check_sources_for_semantic_drift(
+    sources: &[(String, String, String)],
+    min_nodes: usize,
+    min_similarity: f64,
+    severity: SeamSeverity,
+) -> Vec<OctetSeamDiagnostic> {
+    let config = crate::semantic_drift::SemanticDriftConfig {
+        min_nodes,
+        min_similarity,
+    };
+    let candidates = crate::semantic_drift::find_semantic_drift_candidates(sources, &config);
+    let mut out = Vec::new();
+    for cand in &candidates {
+        if crate::semantic_drift::is_length_constant_only_diff(&cand.canonical_ir, &cand.drift_ir) {
+            continue;
+        }
+        if !crate::semantic_drift::has_domain_name_affinity(
+            &cand.canonical_sites,
+            &cand.drift_sites,
+            &cand.shared_names,
+        ) {
+            continue;
+        }
+        let Some(canonical) = cand.canonical_sites.first() else {
+            continue;
+        };
+        let shared_note = if cand.shared_names.is_empty() {
+            String::new()
+        } else {
+            format!(" (shared name: {})", cand.shared_names.join(", "))
+        };
+        for drift in &cand.drift_sites {
+            out.push(OctetSeamDiagnostic {
+                rule_id: RULE_SEMANTIC_DRIFT.to_owned(),
+                severity,
+                repo: drift.repo.clone(),
+                path: drift.path.clone(),
+                start_line: drift.line,
+                end_line: drift.line,
+                symbol: drift.symbol.clone(),
+                counterpart_repo: canonical.repo.clone(),
+                counterpart_path: canonical.path.clone(),
+                counterpart_symbol: canonical.symbol.clone(),
+                counterpart_start_line: canonical.line,
+                jaccard: cand.token_similarity,
+                message: format!(
+                    "function `{}` semantically diverges from {} canonical site(s) led by `{}` \
+                     at {}:{}:{} (ir_similarity={:.2}){shared_note}; align or delegate to the \
+                     canonical implementation (run `vein --find-semantic-drift` for a Lean 4 \
+                     counterexample witness)",
+                    drift.symbol,
+                    cand.canonical_sites.len(),
+                    canonical.symbol,
+                    canonical.repo,
+                    canonical.path,
+                    canonical.line,
+                    cand.token_similarity,
+                ),
+            });
+        }
+    }
+    out.sort_by(algo_diag_order);
+    out.dedup_by(|later, first| algo_diag_key(later) == algo_diag_key(first));
+    out
 }
 
 /// Convert an existing [`AnalysisReport`] into diagnostics, as
@@ -212,7 +382,9 @@ pub fn check_candidate_against_corpus(
 ) -> Vec<OctetSeamDiagnostic> {
     let cfg = &config.analysis;
     let extractor = Analyzer::new(cfg.clone());
-    let Some(candidate) = extractor.extract_source(candidate_source) else {
+    let candidate_lang = SourceLanguage::from_path(candidate_path).unwrap_or(SourceLanguage::Rust);
+    let Some(candidate) = extractor.extract_source_for_language(candidate_lang, candidate_source)
+    else {
         return Vec::new();
     };
 
@@ -236,7 +408,8 @@ pub fn check_candidate_against_corpus(
     );
     let candidate_shapes = corpus_shapes.len();
     for (repo, path, source) in files {
-        let Some(extracted) = extractor.extract_source(source) else {
+        let lang = SourceLanguage::from_path(path).unwrap_or(SourceLanguage::Rust);
+        let Some(extracted) = extractor.extract_source_for_language(lang, source) else {
             continue;
         };
         push_units(cfg, repo, path, &extracted, &mut pool);
@@ -328,7 +501,10 @@ fn collect_fleet_index_diagnostics(
     code_diags: &mut Vec<(ExactMatchKind, OctetSeamDiagnostic)>,
     type_diags: &mut Vec<OctetSeamDiagnostic>,
 ) {
-    let Some(extracted) = extract_source_for_fleet_query(candidate_source, &config.analysis) else {
+    let lang = SourceLanguage::from_path(candidate_path).unwrap_or(SourceLanguage::Rust);
+    let Some(extracted) =
+        extract_source_for_fleet_query_for_language(lang, candidate_source, &config.analysis)
+    else {
         return;
     };
 
@@ -342,7 +518,7 @@ fn collect_fleet_index_diagnostics(
 
     if config.include_type_shapes {
         for shape in &extracted.type_shapes {
-            if !admits(config.analysis.test_policy, shape.is_test) {
+            if !admits_test_policy(config.analysis.test_policy, shape.is_test) {
                 continue;
             }
             if let Some(best) = index
@@ -429,7 +605,7 @@ fn fleet_code_diagnostic(
             "duplicates owned leaf crate helper `{}` ({}; jaccard={jaccard:.2}) — \
              delegate to `{}(...)` (add `{}` dependency if needed) instead of reimplementing",
             entry.qualified_path,
-            crate::vein_shared::exact_kind_str(kind),
+            exact_kind_str(kind),
             entry.qualified_path,
             entry.package_name,
         ),
@@ -473,14 +649,6 @@ struct IndexedUnit {
     shingles: Vec<u64>,
 }
 
-fn admits(policy: TestPolicy, is_test: bool) -> bool {
-    match policy {
-        TestPolicy::ExcludeTests => !is_test,
-        TestPolicy::IncludeTests => true,
-        TestPolicy::TestsOnly => is_test,
-    }
-}
-
 /// Mirror of [`Analyzer::ingest_extraction`] filtering, with the test policy applied
 /// up front.
 fn push_units(
@@ -491,7 +659,7 @@ fn push_units(
     pool: &mut Vec<IndexedUnit>,
 ) {
     for unit in &extracted.units {
-        if !admits(cfg.test_policy, unit.is_test) {
+        if !admits_test_policy(cfg.test_policy, unit.is_test) {
             continue;
         }
         let shingles = compute_shingles_tokens(&unit.normalized_tokens, cfg.shingle_width);
@@ -519,10 +687,6 @@ fn push_units(
             shingles,
         });
     }
-}
-
-fn kind_strength(kind: ExactMatchKind) -> u8 {
-    crate::vein_shared::kind_strength(kind)
 }
 
 fn candidate_match_order(a: &CloneMatch, b: &CloneMatch) -> Ordering {
@@ -642,7 +806,7 @@ fn push_shapes(
         extracted
             .type_shapes
             .iter()
-            .filter(|s| admits(cfg.test_policy, s.is_test))
+            .filter(|s| admits_test_policy(cfg.test_policy, s.is_test))
             .filter(|s| {
                 !s.shape_blake3.is_empty() && (s.member_count >= 2 || !s.serde_attrs.is_empty())
             })
@@ -704,14 +868,6 @@ fn candidate_type_diagnostics(
             )
         })
         .collect()
-}
-
-fn unit_kind_label(kind: UnitKind) -> &'static str {
-    crate::vein_shared::unit_kind_label(kind)
-}
-
-fn type_kind_label(kind: TypeDeclKind) -> &'static str {
-    crate::vein_shared::type_kind_label(kind)
 }
 
 fn code_diagnostic(
@@ -785,6 +941,88 @@ fn type_diagnostic(
             counterpart.line,
         ),
     }
+}
+
+#[derive(Clone, Copy)]
+struct AlgoDiagSide<'a> {
+    repo: &'a str,
+    path: &'a str,
+    symbol: &'a str,
+    line: usize,
+}
+
+fn algo_equiv_diagnostic(
+    primary: AlgoDiagSide<'_>,
+    counterpart: AlgoDiagSide<'_>,
+    syntactic_match: bool,
+    has_lean_proof: bool,
+    severity: SeamSeverity,
+) -> OctetSeamDiagnostic {
+    let match_kind = if syntactic_match {
+        "syntactic"
+    } else {
+        "non-syntactic"
+    };
+    let proof_note = if has_lean_proof {
+        " (Lean 4 equivalence proof synthesized)"
+    } else {
+        ""
+    };
+    OctetSeamDiagnostic {
+        rule_id: RULE_ALGO_EQUIV.to_owned(),
+        severity,
+        repo: primary.repo.to_owned(),
+        path: primary.path.to_owned(),
+        start_line: primary.line,
+        end_line: primary.line,
+        symbol: primary.symbol.to_owned(),
+        counterpart_repo: counterpart.repo.to_owned(),
+        counterpart_path: counterpart.path.to_owned(),
+        counterpart_symbol: counterpart.symbol.to_owned(),
+        counterpart_start_line: counterpart.line,
+        jaccard: 1.0,
+        message: format!(
+            "function `{}` is algorithmically equivalent ({match_kind}) to `{}` at {}:{}:{}{proof_note}; \
+             consolidate behind a single shared implementation",
+            primary.symbol,
+            counterpart.symbol,
+            counterpart.repo,
+            counterpart.path,
+            counterpart.line,
+        ),
+    }
+}
+
+fn algo_diag_key(d: &OctetSeamDiagnostic) -> (&str, &str, usize, &str, &str, &str, usize, &str) {
+    (
+        d.repo.as_str(),
+        d.path.as_str(),
+        d.start_line,
+        d.symbol.as_str(),
+        d.counterpart_repo.as_str(),
+        d.counterpart_path.as_str(),
+        d.counterpart_start_line,
+        d.counterpart_symbol.as_str(),
+    )
+}
+
+fn algo_diag_order(a: &OctetSeamDiagnostic, b: &OctetSeamDiagnostic) -> Ordering {
+    algo_diag_key(a).cmp(&algo_diag_key(b))
+}
+
+fn short_symbol(symbol: &str) -> &str {
+    symbol.rsplit("::").next().unwrap_or(symbol)
+}
+
+fn prior_covers_algo_diag(prior: &OctetSeamDiagnostic, algo: &OctetSeamDiagnostic) -> bool {
+    prior.rule_id != RULE_TYPE_SHAPE_CLONE
+        && prior.repo == algo.repo
+        && prior.path == algo.path
+        && prior.counterpart_repo == algo.counterpart_repo
+        && prior.counterpart_path == algo.counterpart_path
+        && short_symbol(&prior.symbol) == algo.symbol
+        && short_symbol(&prior.counterpart_symbol) == algo.counterpart_symbol
+        && (prior.start_line..=prior.end_line).contains(&algo.start_line)
 }
 
 #[cfg(test)]
@@ -1346,6 +1584,280 @@ fn check_api_secret(raw: &str) -> bool {
             diags[0].message.contains("near-clone"),
             "{}",
             diags[0].message
+        );
+    }
+
+    #[test]
+    fn algo_equiv_detects_non_syntactic_loop_vs_iter_all_across_files() {
+        let loop_src = r#"
+pub fn check_hex_loop(s: &str) -> bool {
+    for b in s.bytes() {
+        if !(b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+            return false;
+        }
+    }
+    true
+}
+"#;
+        let iter_src = r#"
+pub fn check_hex_all(input: &str) -> bool {
+    input.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+"#;
+        let sources = [
+            triple("repo-a", "src/loop_impl.rs", loop_src),
+            triple("repo-b", "src/iter_impl.rs", iter_src),
+        ];
+        let diags = check_sources_for_algo_equiv(&sources, 3, SeamSeverity::Error);
+        assert_eq!(diags.len(), 2, "{diags:#?}");
+        assert!(diags.iter().all(|d| d.rule_id == RULE_ALGO_EQUIV));
+        assert!(diags.iter().all(|d| d.severity == SeamSeverity::Error));
+        assert!(diags.iter().all(|d| (d.jaccard - 1.0).abs() < 1e-9));
+        assert_eq!(diags[0].repo, "repo-a");
+        assert_eq!(diags[0].symbol, "check_hex_loop");
+        assert_eq!(diags[0].counterpart_repo, "repo-b");
+        assert_eq!(diags[0].counterpart_symbol, "check_hex_all");
+        assert_eq!(diags[1].repo, "repo-b");
+        assert_eq!(diags[1].symbol, "check_hex_all");
+        assert_eq!(diags[1].counterpart_repo, "repo-a");
+        assert_eq!(diags[1].counterpart_symbol, "check_hex_loop");
+        for d in &diags {
+            assert!(d.message.contains("non-syntactic"), "{}", d.message);
+            assert!(
+                d.message.contains("Lean 4 equivalence proof synthesized"),
+                "{}",
+                d.message
+            );
+        }
+
+        // Order-independence check.
+        let reversed = [sources[1].clone(), sources[0].clone()];
+        assert_eq!(
+            diags,
+            check_sources_for_algo_equiv(&reversed, 3, SeamSeverity::Error)
+        );
+
+        // Default `check_sources_for_seams` keeps `include_algo_equiv: false` (opt-in).
+        let mut cfg = OctetSeamCheckConfig::default();
+        assert!(
+            check_sources_for_seams(&sources, &cfg)
+                .iter()
+                .all(|d| d.rule_id != RULE_ALGO_EQUIV)
+        );
+
+        // Opting in surfaces `RULE_ALGO_EQUIV` through `check_sources_for_seams`.
+        cfg.include_algo_equiv = true;
+        cfg.algo_equiv_severity = SeamSeverity::Warning;
+        let opted_in = check_sources_for_seams(&sources, &cfg);
+        let algo_only: Vec<_> = opted_in
+            .iter()
+            .filter(|d| d.rule_id == RULE_ALGO_EQUIV)
+            .collect();
+        assert_eq!(algo_only.len(), 2, "{opted_in:#?}");
+        assert!(
+            algo_only
+                .iter()
+                .all(|d| d.severity == SeamSeverity::Warning)
+        );
+    }
+
+    #[test]
+    fn check_sources_for_seams_deduplicates_algo_equiv_against_syntactic_clones() {
+        let same_fn_a = r#"
+pub fn verify_hex_a(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#;
+        let same_fn_b = r#"
+pub fn verify_hex_b(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+"#;
+        let sources = [
+            triple("repo-a", "src/a.rs", same_fn_a),
+            triple("repo-b", "src/b.rs", same_fn_b),
+        ];
+        let mut cfg = OctetSeamCheckConfig {
+            analysis: AnalysisConfig {
+                min_fn_tokens: 10,
+                min_shared_shingles: 3,
+                ..Default::default()
+            },
+            include_algo_equiv: true,
+            ..Default::default()
+        };
+        let diags = check_sources_for_seams(&sources, &cfg);
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|d| d.rule_id == RULE_EXACT_CLONE)
+                .count(),
+            2,
+            "{diags:#?}"
+        );
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|d| d.rule_id == RULE_ALGO_EQUIV)
+                .count(),
+            0,
+            "syntactic clones already reported must not emit duplicate RULE_ALGO_EQUIV: {diags:#?}"
+        );
+
+        // Same-repo pairs are excluded when `CrossRepoOnly`.
+        let same_repo = [
+            triple("repo-a", "src/a.rs", same_fn_a),
+            triple(
+                "repo-a",
+                "src/b.rs",
+                "pub fn verify_hex_loop(s: &str) -> bool { if s.len() != 64 { return false; } for b in s.bytes() { if !(b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) { return false; } } true }\n",
+            ),
+        ];
+        assert!(
+            check_sources_for_seams(&same_repo, &cfg)
+                .iter()
+                .all(|d| d.rule_id != RULE_ALGO_EQUIV)
+        );
+        cfg.analysis.cross_repo = CrossRepoPolicy::IncludeSameRepo;
+        assert_eq!(
+            check_sources_for_seams(&same_repo, &cfg)
+                .iter()
+                .filter(|d| d.rule_id == RULE_ALGO_EQUIV)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn octet_seam_check_config_deserializes_legacy_json_without_algo_equiv_fields() {
+        let legacy_json = serde_json::json!({
+            "analysis": AnalysisConfig::default(),
+            "exact_severity": "warning",
+            "literal_severity": "warning",
+            "near_severity": "note",
+            "type_shape_severity": "note",
+            "include_type_shapes": true
+        });
+        let parsed: OctetSeamCheckConfig =
+            serde_json::from_value(legacy_json).expect("legacy JSON must deserialize");
+        assert_eq!(parsed.algo_equiv_severity, SeamSeverity::Warning);
+        assert!(!parsed.include_algo_equiv);
+        assert!(parsed.include_type_shapes);
+    }
+
+    #[test]
+    fn semantic_drift_rule_flags_uppercase_hex_drift_and_is_order_independent() {
+        assert_eq!(RULE_SEMANTIC_DRIFT, "vein/semantic-drift");
+        assert_eq!(RULE_RUST_NICKEL_DRIFT, "vein/rust-nickel-drift");
+
+        let canonical_a = r#"
+pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#;
+        let canonical_b = r#"
+pub fn valid_digest(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+"#;
+        let drift_uppercase = r#"
+pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())
+}
+"#;
+        let sources = [
+            triple("repo-a", "src/a.rs", canonical_a),
+            triple("repo-b", "src/b.rs", canonical_b),
+            triple("repo-c", "src/drift.rs", drift_uppercase),
+        ];
+        let diags = check_sources_for_semantic_drift(&sources, 3, 0.55, SeamSeverity::Error);
+        assert_eq!(diags.len(), 1, "{diags:#?}");
+        let d = &diags[0];
+        assert_eq!(d.rule_id, RULE_SEMANTIC_DRIFT);
+        assert_eq!(d.severity, SeamSeverity::Error);
+        assert_eq!(d.repo, "repo-c");
+        assert_eq!(d.path, "src/drift.rs");
+        assert_eq!(d.symbol, "is_blake3_hex");
+        assert_eq!(d.counterpart_repo, "repo-a");
+        assert_eq!(d.counterpart_symbol, "is_blake3_hex");
+        assert!(d.message.contains("2 canonical site(s)"), "{}", d.message);
+        assert!(d.message.contains("is_blake3_hex"), "{}", d.message);
+
+        let mut reversed = sources.to_vec();
+        reversed.reverse();
+        assert_eq!(
+            diags,
+            check_sources_for_semantic_drift(&reversed, 3, 0.55, SeamSeverity::Error)
+        );
+    }
+
+    #[test]
+    fn semantic_drift_rule_suppresses_length_constant_only_and_cross_domain_pairs() {
+        // 1. 40-char SHA-1 vs 64-char BLAKE3 length-constant-only diff must be suppressed.
+        let len_64 = r#"
+pub fn is_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#;
+        let len_40 = r#"
+pub fn is_hex(v: &str) -> bool {
+    v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#;
+        let len_sources = [
+            triple("repo-a", "src/blake3.rs", len_64),
+            triple("repo-b", "src/sha1.rs", len_40),
+        ];
+        let raw_len_cands = crate::semantic_drift::find_semantic_drift_candidates(
+            &len_sources,
+            &crate::semantic_drift::SemanticDriftConfig {
+                min_nodes: 3,
+                min_similarity: 0.55,
+            },
+        );
+        assert!(
+            !raw_len_cands.is_empty(),
+            "precondition: raw candidate discovery should see the 40-vs-64 pair"
+        );
+        assert!(
+            check_sources_for_semantic_drift(&len_sources, 3, 0.55, SeamSeverity::Warning)
+                .is_empty()
+        );
+
+        // 2. Cross-domain pair (`is_valid_derivation_name` vs `identifier`) must be suppressed.
+        let ident_fn = r#"
+pub fn identifier(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+"#;
+        let drv_fn = r#"
+pub fn is_valid_derivation_name(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+"#;
+        let cross_domain_sources = [
+            triple("repo-a", "src/ident.rs", ident_fn),
+            triple("repo-b", "src/drv.rs", drv_fn),
+        ];
+        let raw_cross_cands = crate::semantic_drift::find_semantic_drift_candidates(
+            &cross_domain_sources,
+            &crate::semantic_drift::SemanticDriftConfig {
+                min_nodes: 3,
+                min_similarity: 0.55,
+            },
+        );
+        assert!(
+            !raw_cross_cands.is_empty(),
+            "precondition: raw candidate discovery should see the cross-domain pair"
+        );
+        assert!(
+            check_sources_for_semantic_drift(
+                &cross_domain_sources,
+                3,
+                0.55,
+                SeamSeverity::Warning,
+            )
+            .is_empty()
         );
     }
 }

@@ -78,6 +78,12 @@ pub struct SeamsArgs {
     /// Optional pre-built vein fleet leaf-crate index JSON (`vein --build-fleet-index`) for
     /// sub-50ms duplicate prevention against owned leaf crates.
     pub fleet_index: Option<PathBuf>,
+    /// Enable bounded e-graph algorithmic-equivalence detection (`vein/algo-equiv`) for
+    /// non-syntactic pure Rust clones (e.g. `for`-loop vs `.bytes().all(...)`).
+    pub algo_equiv: bool,
+    /// Enable zero-I/O, domain-affinity-filtered semantic-drift detection (`vein/semantic-drift`)
+    /// for same-domain pure Rust validators/helpers diverging from their canonical family.
+    pub semantic_drift: bool,
 }
 
 #[derive(Debug)]
@@ -635,7 +641,7 @@ Usage:
   cargo octet requirements verify --contract PATH --evidence PATH --decision PATH [--source-root PATH] [--artifact-base PATH] [--output-format human|json]
   cargo octet requirements freshness --contract PATH --index PATH [--output-format human|json]
   cargo octet roadmap <artifact|capsule|ability|pointer|session|pure-cache> ...
-  cargo octet seams [PATHS...] [--output-format human|json|sarif] [--min-tokens N] [--include-tests] [--include-same-repo|--cross-repo-only] [--fleet-index PATH] [--fail-on-seams]
+  cargo octet seams [PATHS...] [--output-format human|json|sarif] [--min-tokens N] [--include-tests] [--include-same-repo|--cross-repo-only] [--fleet-index PATH] [--algo-equiv] [--semantic-drift] [--fail-on-seams]
   cargo octet transcript <PATH>
   cargo octet --version
 
@@ -821,9 +827,9 @@ Actions:
 
 const SEAMS_HELP: &str = "cargo octet seams [PATHS...]
 
-Options: --output-format human|json|sarif, --min-tokens N, --include-tests, --include-same-repo, --cross-repo-only, --fleet-index PATH, --fail-on-seams.
+Options: --output-format human|json|sarif, --min-tokens N, --include-tests, --include-same-repo, --cross-repo-only, --fleet-index PATH, --algo-equiv, --semantic-drift, --fail-on-seams.
 
-Finds duplicated Rust code seams with vein-core: exact normalized-AST clones (vein/exact-clone), clones differing only in literal values (vein/literal-clone), near clones (vein/near-clone), struct/enum/trait declarations with identical structural shapes (vein/type-shape-clone), and, when --fleet-index PATH is given, duplicates of owned fleet leaf-crate helpers (vein/fleet-leaf-duplicate) with 1-line delegation suggestions. Each PATH is one repository or crate directory (default `.`). One path compares units within it (--include-same-repo); two or more compare only across paths (--cross-repo-only). Either flag overrides that default.
+Finds duplicated Rust code seams with vein-core: exact normalized-AST clones (vein/exact-clone), clones differing only in literal values (vein/literal-clone), near clones (vein/near-clone), struct/enum/trait declarations with identical structural shapes (vein/type-shape-clone), when --fleet-index PATH is given, duplicates of owned fleet leaf-crate helpers (vein/fleet-leaf-duplicate) with 1-line delegation suggestions, when --algo-equiv is given, non-syntactic algorithmically equivalent pure Rust functions via bounded e-graph saturation (vein/algo-equiv), and when --semantic-drift is given, same-domain pure Rust functions that semantically diverge from their canonical family (vein/semantic-drift). Each PATH is one repository or crate directory (default `.`). One path compares units within it (--include-same-repo); two or more compare only across paths (--cross-repo-only). Either flag overrides that default.
 
 The walk reads `.rs` files in sorted order and skips hidden entries (including `.git`), symlinks, `target`, `vendor`, `node_modules`, `result`, and `result-*` directories, and, without --include-tests, `tests`, `benches`, `examples`, and `fixtures` directories plus `#[cfg(test)]` code. Files larger than 2 MiB or not UTF-8 are skipped and listed; more than 20000 source files in total or 64 directory levels below a path fail closed. --min-tokens sets the minimum normalized tokens per code unit (vein default 45). Human and JSON output list one diagnostic per clone side; SARIF output is the vein SARIF 2.1.0 log. --fail-on-seams exits 1 when any seam is found.
 
@@ -3396,6 +3402,8 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
     let mut cross_repo: Option<(&str, vein_core::CrossRepoPolicy)> = None;
     let mut fail_on_seams = false;
     let mut fleet_index: Option<PathBuf> = None;
+    let mut algo_equiv = false;
+    let mut semantic_drift = false;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -3420,6 +3428,8 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
             }
             "--include-tests" if inline_value.is_none() && !include_tests => include_tests = true,
             "--fail-on-seams" if inline_value.is_none() && !fail_on_seams => fail_on_seams = true,
+            "--algo-equiv" if inline_value.is_none() && !algo_equiv => algo_equiv = true,
+            "--semantic-drift" if inline_value.is_none() && !semantic_drift => semantic_drift = true,
             "--fleet-index" if fleet_index.is_none() => {
                 let value = take_value()?;
                 if value.is_empty() {
@@ -3445,7 +3455,7 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
             "--output-format" | "--min-tokens" | "--fleet-index" => {
                 return Err(format!("`{flag}` may be provided only once"));
             }
-            "--include-tests" | "--fail-on-seams" if inline_value.is_none() => {
+            "--include-tests" | "--fail-on-seams" | "--algo-equiv" | "--semantic-drift" if inline_value.is_none() => {
                 return Err(format!("`{flag}` may be provided only once"));
             }
             _ if arg.starts_with('-') => return Err(format!("unsupported seams argument `{arg}`")),
@@ -3464,6 +3474,8 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
         cross_repo: cross_repo.map(|(_, policy)| policy),
         fail_on_seams,
         fleet_index,
+        algo_equiv,
+        semantic_drift,
     })
 }
 
@@ -4685,6 +4697,8 @@ mod tests {
         assert_eq!(args.cross_repo, None);
         assert!(!args.fail_on_seams);
         assert_eq!(args.fleet_index, None);
+        assert!(!args.algo_equiv);
+        assert!(!args.semantic_drift);
     }
 
     #[test]
@@ -4699,6 +4713,8 @@ mod tests {
             "--include-same-repo",
             "--fleet-index",
             "fleet-index.json",
+            "--algo-equiv",
+            "--semantic-drift",
             "--fail-on-seams",
             "repo-b",
         ])
@@ -4709,6 +4725,8 @@ mod tests {
         assert!(args.include_tests);
         assert_eq!(args.cross_repo, Some(vein_core::CrossRepoPolicy::IncludeSameRepo));
         assert_eq!(args.fleet_index, Some(Path::new("fleet-index.json").to_path_buf()));
+        assert!(args.algo_equiv);
+        assert!(args.semantic_drift);
         assert!(args.fail_on_seams);
 
         let args = parse_seams_argv(&[
@@ -4723,6 +4741,8 @@ mod tests {
         assert_eq!(args.min_tokens, Some(12));
         assert_eq!(args.cross_repo, Some(vein_core::CrossRepoPolicy::CrossRepoOnly));
         assert_eq!(args.fleet_index, Some(Path::new("custom/index.json").to_path_buf()));
+        assert!(!args.algo_equiv);
+        assert!(!args.semantic_drift);
         assert_eq!(args.paths, vec![Path::new("x").to_path_buf()]);
     }
 
@@ -4739,6 +4759,10 @@ mod tests {
             (&["--include-same-repo", "--cross-repo-only"][..], "conflicting seam pair policies"),
             (&["--cross-repo-only", "--cross-repo-only"][..], "`--cross-repo-only` may be provided only once"),
             (&["--fail-on-seams", "--fail-on-seams"][..], "`--fail-on-seams` may be provided only once"),
+            (&["--algo-equiv", "--algo-equiv"][..], "`--algo-equiv` may be provided only once"),
+            (&["--semantic-drift", "--semantic-drift"][..], "`--semantic-drift` may be provided only once"),
+            (&["--algo-equiv=yes"][..], "unsupported seams argument `--algo-equiv=yes`"),
+            (&["--semantic-drift=yes"][..], "unsupported seams argument `--semantic-drift=yes`"),
             (&["--output-format=json", "--output-format=json"][..], "`--output-format` may be provided only once"),
             (&["--include-tests=yes"][..], "unsupported seams argument `--include-tests=yes`"),
             (&["--exclude", "x"][..], "unsupported seams argument `--exclude`"),
@@ -4762,6 +4786,8 @@ mod tests {
             "--include-same-repo",
             "--cross-repo-only",
             "--fleet-index PATH",
+            "--algo-equiv",
+            "--semantic-drift",
             "--fail-on-seams",
         ] {
             assert!(help.contains(flag), "seams help lacks `{flag}`");

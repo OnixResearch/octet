@@ -57,6 +57,8 @@
 //! - [`diff`]: unified diff previews.
 //! - [`nickel`]: pure Nickel lexer, `let`-chain analysis, and shared-module extraction.
 
+mod acyclicity;
+pub mod algo_consolidate;
 mod anti_unify;
 mod block_extract;
 mod cluster_plan;
@@ -67,15 +69,33 @@ mod diff;
 mod diff_proof;
 mod edits;
 mod equivalence;
+mod kani_proof;
+mod lean;
+mod lean_anti_unify;
+pub(crate) mod lean_proof;
 mod methods;
+mod mir_bridge;
 mod nickel;
 mod planner;
 mod resolve;
+mod vermilion_proof;
 
 use std::collections::BTreeSet;
 
 use crate::index::{CodeUnitRef, ExactMatchKind};
 
+pub use acyclicity::{
+    adj_can_reach, adj_delegation_is_acyclic, adj_import_dag_addition_is_acyclic,
+    adj_would_create_cycle, can_reach, delegation_is_acyclic, import_dag_addition_is_acyclic,
+    would_create_cycle,
+};
+pub use algo_consolidate::{
+    AlgoConsolidateConfig, AlgoConsolidationEdits, AlgoConsolidationPlan, ConsolidationClass,
+    ConsolidationMember, DEFAULT_SHARED_CRATE_NAME, FleetLeafSource, SkippedConsolidationMember,
+    SynthesizedBaseHelper, build_algo_consolidation_edits,
+    build_algo_consolidation_edits_with_witnesses, plan_algo_consolidation,
+    plan_algo_consolidation_against_fleet,
+};
 pub use anti_unify::{ClosureUnification, LiftedOp, anti_unify_with_closures};
 pub use block_extract::{
     BlockDataflow, BlockExtraction, CaptureMode, CapturedVar, analyze_block_dataflow,
@@ -88,7 +108,33 @@ pub use cross_struct::{
 pub use diff::render_unified_diff;
 pub use diff_proof::synthesize_differential_test;
 pub use edits::{apply_file_edits, prune_unused_after_delegation};
-pub(crate) use edits::strip_unused_mut_param_edits;
+pub(crate) use edits::{
+    block_byte_span, first_nonempty_segment, first_sig_token_span, line_col_to_byte_offset,
+    line_indent_at_offset, span_start_byte, strip_unused_mut_param_edits,
+};
+pub use kani_proof::{
+    COMPILER_LAB_EQUIV_SCHEMA_VERSION, KaniEquivHarness, synthesize_compiler_lab_equiv_manifest,
+    synthesize_kani_equiv_harness, synthesize_kani_equiv_harness_from_sources,
+};
+pub use lean::{
+    DEFAULT_LEAN_MIN_TOKENS, LEAN_MODULE_HEADER, LeanExtractConfig, lean_module_name_from_path,
+    plan_lean_extractions, validate_lean_target,
+};
+pub use lean_anti_unify::{
+    DEFAULT_LEAN_MAX_PARAMS, LeanAntiUnifyResult, LeanHoleParam, LeanLiteralType,
+    anti_unify_lean_decls, anti_unify_lean_pair,
+};
+pub use lean_proof::{
+    LEAN_EQUIV_BUNDLE_HEADER, LEAN_EQUIV_HEADER, LeanSynthesisContext, check_lean_proof_soundness,
+    check_lean_proof_soundness_tokens, sanitize_lean_ident, synthesize_lean_equiv_bundle,
+    synthesize_lean_equiv_theorem, synthesize_lean_equiv_theorem_from_str,
+    synthesize_lean_equiv_theorem_named, synthesize_lean_equiv_theorem_with_context,
+};
+pub(crate) use methods::{qualify, walk_modules};
+pub use mir_bridge::{
+    MIR_BRIDGE_SCHEMA_VERSION, MirEquivMatch, MirFunctionSummary, find_mir_equivalences,
+    parse_mir_json,
+};
 pub use nickel::{
     CrossRepoNickelPlan, DEFAULT_NICKEL_MIN_TOKENS, NICKEL_MODULE_HEADER, NickelExtractConfig,
     plan_cross_repo_nickel_extraction, plan_nickel_extractions, validate_nickel_target,
@@ -96,6 +142,7 @@ pub use nickel::{
 pub use planner::{
     plan_extractions, plan_extractions_with_unit_graph, plan_extractions_with_workspace,
 };
+pub use vermilion_proof::synthesize_vermilion_equiv_harness;
 
 /// Whether literal-only divergent same-file clones are anti-unified into a parameterized
 /// helper.
@@ -294,6 +341,12 @@ pub enum ExtractionActionKind {
     CrossStructTraitExtract,
     /// Duplicated top-level Nickel `let` bindings lifted into one shared `.ncl` module.
     NickelContractExtract,
+    /// Duplicated top-level Lean declarations lifted into one shared `.lean` module.
+    LeanSharedExtract,
+    /// Near-clone Lean declarations anti-unified into a parameterized shared helper.
+    LeanParameterizedExtract,
+    /// Exact repeated Lean `by <tactics>` proof bodies lifted into a shared tactic macro.
+    LeanTacticMacroExtract,
     /// First-party function rewritten to delegate to a `pub fn` in a direct dependency.
     DelegateToDependency,
 }

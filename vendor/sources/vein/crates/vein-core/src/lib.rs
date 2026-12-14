@@ -7,6 +7,8 @@
 //! hasher): a report is a pure function of the configuration and the *set* of ingested
 //! `(repo, path, source)` files, independent of ingestion order.
 
+pub mod algo_equiv;
+pub mod arch_seams;
 pub mod blocks;
 pub mod cairn;
 pub mod cluster;
@@ -20,12 +22,15 @@ pub mod intern;
 pub mod lang;
 pub(crate) mod macro_ast;
 pub mod mneme;
+pub mod nickel_rust_equiv;
 pub mod normalize;
 pub mod octet_api;
 pub mod ratchet;
 pub mod sarif;
+pub mod schema_drift;
 pub(crate) mod scope;
 pub mod semantic;
+pub mod semantic_drift;
 pub mod types;
 pub mod unit_graph;
 pub mod workspace;
@@ -109,12 +114,28 @@ impl Analyzer {
         }
     }
 
-    /// [`Analyzer::extract_source`] for any [`SourceLanguage`]: Rust honors
+    /// [`Analyzer::extract_source`] for any [`SourceLanguage`]: Rust and Lean honor
     /// `block_detection`; other languages use their pure frontends with this analyzer's
     /// `min_fn_tokens`/`min_file_tokens`, and never return `None`.
     pub fn extract_source_for_language(&self, lang: SourceLanguage, source: &str) -> Option<FileExtraction> {
         match lang {
             SourceLanguage::Rust => self.extract_source(source),
+            SourceLanguage::Lean => {
+                let mut extracted = lang::extract_source_for_language(
+                    lang,
+                    source,
+                    self.config.min_fn_tokens,
+                    self.config.min_file_tokens,
+                )?;
+                if let BlockDetectionPolicy::Enabled { min_block_tokens } =
+                    self.config.block_detection
+                {
+                    extracted
+                        .units
+                        .extend(lang::lean::extract_lean_sub_blocks(source, min_block_tokens));
+                }
+                Some(extracted)
+            }
             _ => lang::extract_source_for_language(
                 lang,
                 source,
@@ -122,6 +143,22 @@ impl Analyzer {
                 self.config.min_file_tokens,
             ),
         }
+    }
+
+    /// Ingest an elaborated Lean 4 `Lean.Expr` JSON export produced by
+    /// [`crate::lang::lean_elab::LEAN_ELAB_DUMPER_SCRIPT`]. Returns the number of
+    /// distinct Lean module paths ingested.
+    pub fn ingest_elaborated_lean_json(&mut self, repo: &str, json: &str) -> Result<usize, String> {
+        let by_path =
+            lang::lean_elab::extract_elaborated_lean_json(json, self.config.min_fn_tokens)?;
+        let count = by_path.len();
+        for (path, mut extracted) in by_path {
+            if SourceLanguage::Lean.is_test_path(&path) {
+                lang::mark_all_test(&mut extracted);
+            }
+            self.ingest_extraction_in(Some(SourceLanguage::Lean), repo, &path, &extracted);
+        }
+        Ok(count)
     }
 
     /// Ingest an already-parsed `syn::File` (zero double-parsing when imported by `octet`).
