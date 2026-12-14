@@ -54,9 +54,9 @@ let Source = {
     {
       name = "vein",
       repository = "https://github.com/OnixResearch/vein.git",
-      revision = "89a51be672df7a59bf94abf86d8c28d479a3f9f3",
+      revision = "03d53e34e4bc3fd96d9c877175d186e6f0e8144f",
       license = "MIT OR Apache-2.0 (declared by the exact original workspace manifest; no standalone license text exists at this revision)",
-      archive_sha256 = "aed03bdde37a8e3ec950917585cbaed805e034dbab0e1ec606669e998518315a",
+      archive_sha256 = "aff29b4411dce879fc1dfa1d7af2c2941ff687a5f2c8fcc7b2af1ddf7aa7e5d4",
       destination = "vendor/sources/vein",
       paths = ["Cargo.toml", "Cargo.lock", "README.md", "crates/vein-core"],
       cargo_packages = ["vein-core-0.1.0"],

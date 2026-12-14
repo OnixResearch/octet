@@ -320,3 +320,124 @@ fn cli_seams_rust_nickel_drift_flags_weaker_hex_contract_and_ignores_blake3_algo
     let tag_json: serde_json::Value = serde_json::from_slice(&tag_out.stdout).expect("parse tag-only JSON");
     assert!(tag_json["rule_counts"].get("vein/rust-nickel-drift").is_none(), "{tag_json:#}");
 }
+
+#[test]
+fn cli_seams_rust_nickel_drift_catches_wave26_digest_alias_and_wave27_idioms() {
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    // Wave 27 idioms: const arithmetic (`blake3::OUT_LEN * 2`), ASCII `chars().all(...)`
+    // lowering, and bare `u8::is_ascii_hexdigit` function-path predicates.
+    let wave27_repo = temp.path().join("wave27-idioms");
+    write_source(
+        &wave27_repo,
+        "src/lib.rs",
+        r#"const BLAKE3_HEX_LENGTH: usize = blake3::OUT_LEN * 2;
+
+pub fn is_blake3_hex_chars(s: &str) -> bool {
+    s.len() == BLAKE3_HEX_LENGTH && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+pub fn is_blake3_hex_bytes_fn_path(s: &str) -> bool {
+    s.len() == BLAKE3_HEX_LENGTH && s.as_bytes().iter().all(u8::is_ascii_hexdigit)
+}
+"#,
+    );
+    write_source(
+        &wave27_repo,
+        "schemas/contracts.ncl",
+        r#"{
+  Blake3HexWeaker = std.contract.from_predicate (fun s => std.string.is_match "^[0-9a-fA-F]{64}$" s),
+  Blake3HexStrict = std.contract.from_predicate (fun s => std.string.is_match "^[0-9a-f]{64}$" s),
+}
+"#,
+    );
+
+    let wave27_out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--rust-nickel-drift",
+            "--output-format",
+            "json",
+            "--fail-on-seams",
+        ])
+        .arg(&wave27_repo)
+        .output()
+        .expect("run wave27 rust-nickel-drift seams");
+    assert_eq!(
+        wave27_out.status.code(),
+        Some(1),
+        "wave27 rust-nickel-drift should exit 1; stdout={} stderr={}",
+        String::from_utf8_lossy(&wave27_out.stdout),
+        String::from_utf8_lossy(&wave27_out.stderr),
+    );
+    let wave27_json: serde_json::Value =
+        serde_json::from_slice(&wave27_out.stdout).expect("parse wave27 rust-nickel-drift JSON");
+    let wave27_diags = wave27_json["diagnostics"].as_array().expect("diagnostics");
+    assert!(
+        wave27_diags.iter().any(|diag| diag["rule_id"] == "vein/rust-nickel-drift"
+            && diag["symbol"] == "Blake3HexWeaker"
+            && diag["counterpart_symbol"] == "is_blake3_hex_chars"),
+        "expected Blake3HexWeaker <-> is_blake3_hex_chars drift: {wave27_json:#}"
+    );
+    assert!(
+        wave27_diags.iter().any(|diag| diag["rule_id"] == "vein/rust-nickel-drift"
+            && diag["symbol"] == "Blake3HexStrict"
+            && diag["counterpart_symbol"] == "is_blake3_hex_bytes_fn_path"),
+        "expected Blake3HexStrict <-> is_blake3_hex_bytes_fn_path drift: {wave27_json:#}"
+    );
+
+    // Wave 26 digest-domain stem alias: consolidated `valid_digest` pairs with `Blake3Hex`
+    // while `Blake3Algorithm` literal-enum tag remains suppressed.
+    let digest_repo = temp.path().join("wave26-digest-alias");
+    write_source(
+        &digest_repo,
+        "src/lib.rs",
+        r#"const BLAKE3_HEX_LENGTH: usize = blake3::OUT_LEN * 2;
+
+pub fn valid_digest(v: &str) -> bool {
+    v.len() == BLAKE3_HEX_LENGTH && v.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+"#,
+    );
+    write_source(
+        &digest_repo,
+        "cairn-policy/contracts.ncl",
+        r#"{
+  Blake3Algorithm = std.contract.from_predicate (fun s => std.is_string s && s == "BLAKE3"),
+  Blake3Hex = std.contract.from_predicate (fun s => std.string.is_match "^[0-9a-fA-F]{64}$" s),
+}
+"#,
+    );
+
+    let digest_out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--rust-nickel-drift",
+            "--output-format",
+            "json",
+            "--fail-on-seams",
+        ])
+        .arg(&digest_repo)
+        .output()
+        .expect("run digest-alias rust-nickel-drift seams");
+    assert_eq!(
+        digest_out.status.code(),
+        Some(1),
+        "digest-alias rust-nickel-drift should exit 1; stdout={} stderr={}",
+        String::from_utf8_lossy(&digest_out.stdout),
+        String::from_utf8_lossy(&digest_out.stderr),
+    );
+    let digest_json: serde_json::Value = serde_json::from_slice(&digest_out.stdout).expect("parse digest-alias JSON");
+    assert_eq!(digest_json["rule_counts"]["vein/rust-nickel-drift"], 1, "{digest_json:#}");
+    let digest_diags = digest_json["diagnostics"].as_array().expect("diagnostics");
+    assert_eq!(digest_diags.len(), 1, "{digest_json:#}");
+    assert_eq!(digest_diags[0]["rule_id"], "vein/rust-nickel-drift");
+    assert_eq!(digest_diags[0]["symbol"], "Blake3Hex");
+    assert_eq!(digest_diags[0]["counterpart_symbol"], "valid_digest");
+    assert!(
+        digest_diags[0]["message"].as_str().expect("message").contains("shared stems: digest"),
+        "expected digest stem alias note: {digest_json:#}"
+    );
+}
