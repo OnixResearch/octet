@@ -136,7 +136,7 @@ The integrated Cairn output preserves the separately attributed notice under
 `share/licenses/cairn/`. Maintainer distribution approval and release
 qualification remain separate requirements.
 
-Vein `vein-core` at `03d53e34e4bc3fd96d9c877175d186e6f0e8144f` inherits the
+Vein `vein-core` at `3de92d71899154e8170ed968b20f177f0aeb2f65` inherits the
 original workspace's `MIT OR Apache-2.0` declaration. That exact tree has no
 standalone license text; its source selection and Cargo directory source remain
 unmodified. `cargo octet seams` links it; maintainer distribution approval and

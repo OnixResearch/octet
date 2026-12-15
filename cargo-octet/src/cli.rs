@@ -87,6 +87,9 @@ pub struct SeamsArgs {
     /// Enable zero-I/O cross-language Rust <-> Nickel contract drift detection
     /// (`vein/rust-nickel-drift`) by walking `.ncl` files alongside `.rs` files.
     pub rust_nickel_drift: bool,
+    /// Optional git revision (e.g. `origin/main` or `HEAD~1`) to restrict seam and drift
+    /// diagnostics to files and line ranges touched since that base revision.
+    pub diff_base: Option<String>,
 }
 
 #[derive(Debug)]
@@ -830,7 +833,7 @@ Actions:
 
 const SEAMS_HELP: &str = "cargo octet seams [PATHS...]
 
-Options: --output-format human|json|sarif, --min-tokens N, --include-tests, --include-same-repo, --cross-repo-only, --fleet-index PATH, --algo-equiv, --semantic-drift, --rust-nickel-drift, --fail-on-seams.
+Options: --output-format human|json|sarif, --min-tokens N, --include-tests, --include-same-repo, --cross-repo-only, --fleet-index PATH, --algo-equiv, --semantic-drift, --rust-nickel-drift, --diff-base REV, --fail-on-seams.
 
 Finds duplicated Rust code seams with vein-core: exact normalized-AST clones (vein/exact-clone), clones differing only in literal values (vein/literal-clone), near clones (vein/near-clone), struct/enum/trait declarations with identical structural shapes (vein/type-shape-clone), when --fleet-index PATH is given, duplicates of owned fleet leaf-crate helpers (vein/fleet-leaf-duplicate) with 1-line delegation suggestions, when --algo-equiv is given, non-syntactic algorithmically equivalent pure Rust functions via bounded e-graph saturation (vein/algo-equiv), when --semantic-drift is given, same-domain pure Rust functions that semantically diverge from their canonical family (vein/semantic-drift), and when --rust-nickel-drift is given, domain-aligned Nickel contract predicates (.ncl) that may semantically diverge from paired pure Rust validators (vein/rust-nickel-drift). Each PATH is one repository or crate directory (default `.`). One path compares units within it (--include-same-repo); two or more compare only across paths (--cross-repo-only). Either flag overrides that default.
 
@@ -3408,6 +3411,7 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
     let mut algo_equiv = false;
     let mut semantic_drift = false;
     let mut rust_nickel_drift = false;
+    let mut diff_base: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -3442,6 +3446,13 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
                 }
                 fleet_index = Some(PathBuf::from(value));
             }
+            "--diff-base" if diff_base.is_none() => {
+                let value = take_value()?.trim();
+                if value.is_empty() || value.starts_with('-') {
+                    return Err(format!("`--diff-base` expects a git revision, got `{value}`"));
+                }
+                diff_base = Some(value.to_owned());
+            }
             "--include-same-repo" | "--cross-repo-only" if inline_value.is_none() => {
                 if let Some((previous, _)) = cross_repo {
                     return Err(if previous == flag {
@@ -3457,7 +3468,7 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
                 };
                 cross_repo = Some((flag, policy));
             }
-            "--output-format" | "--min-tokens" | "--fleet-index" => {
+            "--output-format" | "--min-tokens" | "--fleet-index" | "--diff-base" => {
                 return Err(format!("`{flag}` may be provided only once"));
             }
             "--include-tests" | "--fail-on-seams" | "--algo-equiv" | "--semantic-drift" | "--rust-nickel-drift"
@@ -3484,6 +3495,7 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
         algo_equiv,
         semantic_drift,
         rust_nickel_drift,
+        diff_base,
     })
 }
 
@@ -4708,6 +4720,7 @@ mod tests {
         assert!(!args.algo_equiv);
         assert!(!args.semantic_drift);
         assert!(!args.rust_nickel_drift);
+        assert_eq!(args.diff_base, None);
     }
 
     #[test]
@@ -4725,6 +4738,8 @@ mod tests {
             "--algo-equiv",
             "--semantic-drift",
             "--rust-nickel-drift",
+            "--diff-base",
+            "origin/main",
             "--fail-on-seams",
             "repo-b",
         ])
@@ -4738,6 +4753,7 @@ mod tests {
         assert!(args.algo_equiv);
         assert!(args.semantic_drift);
         assert!(args.rust_nickel_drift);
+        assert_eq!(args.diff_base.as_deref(), Some("origin/main"));
         assert!(args.fail_on_seams);
 
         let args = parse_seams_argv(&[
@@ -4745,6 +4761,7 @@ mod tests {
             "--min-tokens=12",
             "--cross-repo-only",
             "--fleet-index=custom/index.json",
+            "--diff-base=HEAD~1",
             "x",
         ])
         .expect("parse inline seams flags");
@@ -4755,6 +4772,7 @@ mod tests {
         assert!(!args.algo_equiv);
         assert!(!args.semantic_drift);
         assert!(!args.rust_nickel_drift);
+        assert_eq!(args.diff_base.as_deref(), Some("HEAD~1"));
         assert_eq!(args.paths, vec![Path::new("x").to_path_buf()]);
     }
 
@@ -4767,6 +4785,10 @@ mod tests {
             (&["--fleet-index"][..], "missing value after `--fleet-index`"),
             (&["--fleet-index="][..], "`--fleet-index` expects a non-empty file path"),
             (&["--fleet-index=a.json", "--fleet-index=b.json"][..], "`--fleet-index` may be provided only once"),
+            (&["--diff-base"][..], "missing value after `--diff-base`"),
+            (&["--diff-base="][..], "`--diff-base` expects a git revision"),
+            (&["--diff-base=-bad"][..], "`--diff-base` expects a git revision"),
+            (&["--diff-base=main", "--diff-base=HEAD"][..], "`--diff-base` may be provided only once"),
             (&["--output-format", "xml"][..], "unsupported output format `xml`"),
             (&["--include-same-repo", "--cross-repo-only"][..], "conflicting seam pair policies"),
             (&["--cross-repo-only", "--cross-repo-only"][..], "`--cross-repo-only` may be provided only once"),
@@ -4806,6 +4828,7 @@ mod tests {
             "--algo-equiv",
             "--semantic-drift",
             "--rust-nickel-drift",
+            "--diff-base REV",
             "--fail-on-seams",
         ] {
             assert!(help.contains(flag), "seams help lacks `{flag}`");

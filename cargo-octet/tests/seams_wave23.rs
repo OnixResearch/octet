@@ -441,3 +441,276 @@ pub fn valid_digest(v: &str) -> bool {
         "expected digest stem alias note: {digest_json:#}"
     );
 }
+
+fn run_git(repo: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .status()
+        .expect("run git");
+    assert!(status.success(), "git {args:?} failed with {status}");
+}
+
+#[test]
+fn cli_seams_wave36_non_empty_guard_drift_caught_and_cross_domain_suppressed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let canon_a = temp.path().join("canon-a");
+    let canon_b = temp.path().join("canon-b");
+    let drift_repo = temp.path().join("drift-empty");
+    let other_domain = temp.path().join("other-domain");
+
+    write_source(
+        &canon_a,
+        "src/lib.rs",
+        r#"pub fn is_stable_id(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+"#,
+    );
+    write_source(
+        &canon_b,
+        "src/lib.rs",
+        r#"pub fn valid_stable_id(s: &str) -> bool {
+    s.len() >= 1 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+"#,
+    );
+    write_source(
+        &drift_repo,
+        "src/lib.rs",
+        r#"pub fn is_stable_id(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+"#,
+    );
+    write_source(
+        &other_domain,
+        "src/lib.rs",
+        r#"pub fn is_driver_mode(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+"#,
+    );
+
+    let out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--semantic-drift",
+            "--output-format",
+            "json",
+            "--fail-on-seams",
+        ])
+        .arg(&canon_a)
+        .arg(&canon_b)
+        .arg(&drift_repo)
+        .output()
+        .expect("run wave36 non-empty-guard semantic-drift");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "wave36 non-empty-guard drift should exit 1; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse wave36 JSON");
+    let drift_diags: Vec<&serde_json::Value> = json["diagnostics"]
+        .as_array()
+        .expect("diagnostics")
+        .iter()
+        .filter(|diag| diag["rule_id"] == "vein/semantic-drift")
+        .collect();
+    assert_eq!(drift_diags.len(), 1, "expected same-domain non-empty-guard drift: {json:#}");
+    assert_eq!(drift_diags[0]["repo"], "drift-empty");
+    assert_eq!(drift_diags[0]["symbol"], "is_stable_id");
+
+    // Cross-domain function with no shared name/stem must stay suppressed.
+    let cross_out = Command::new(CARGO_OCTET_BIN)
+        .args(["octet", "seams", "--semantic-drift", "--output-format", "json"])
+        .arg(&canon_a)
+        .arg(&canon_b)
+        .arg(&other_domain)
+        .output()
+        .expect("run cross-domain semantic-drift");
+    assert!(cross_out.status.success(), "{}", String::from_utf8_lossy(&cross_out.stderr));
+    let cross_json: serde_json::Value = serde_json::from_slice(&cross_out.stdout).expect("parse cross-domain JSON");
+    assert!(
+        cross_json["rule_counts"].get("vein/semantic-drift").is_none(),
+        "cross-domain function should not trigger semantic-drift: {cross_json:#}"
+    );
+
+    // Verify Wave 36 witness synthesis in vein-core produces the empty-string witness `""`.
+    let ir_non_empty =
+        "(and (ge (len $P0) int(1)) (iter_all (bytes $P0) $B0 (or (byte_set_contains $B0 [45]) (is_ascii_alphanumeric $B0))))";
+    let ir_allow_empty =
+        "(iter_all (bytes $P0) $B0 (or (byte_set_contains $B0 [45]) (is_ascii_alphanumeric $B0)))";
+    assert_eq!(
+        vein_core::semantic_drift::synthesize_full_input_witness(ir_non_empty, ir_allow_empty, None).as_deref(),
+        Some("")
+    );
+}
+
+#[test]
+fn cli_seams_diff_base_filters_to_touched_hunks_and_fails_closed_on_non_git() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("diff-scoped-repo");
+    fs::create_dir_all(&repo).expect("create repo dir");
+
+    run_git(&repo, &["init"]);
+    run_git(&repo, &["config", "user.name", "Octet Test"]);
+    run_git(&repo, &["config", "user.email", "octet-test@example.com"]);
+
+    // Base commit: two canonical non-empty validators plus an untouched exact-clone pair.
+    write_source(
+        &repo,
+        "src/old.rs",
+        r#"pub fn compute_old_a(xs: &[u64]) -> u64 {
+    let mut acc = 0u64;
+    for &x in xs {
+        if x % 2 == 0 {
+            acc = acc.wrapping_add(x.wrapping_mul(3).wrapping_add(1));
+        } else {
+            acc = acc.wrapping_add(x.wrapping_mul(5).wrapping_add(2));
+        }
+    }
+    acc
+}
+
+pub fn compute_old_b(ys: &[u64]) -> u64 {
+    let mut total = 0u64;
+    for &y in ys {
+        if y % 2 == 0 {
+            total = total.wrapping_add(y.wrapping_mul(3).wrapping_add(1));
+        } else {
+            total = total.wrapping_add(y.wrapping_mul(5).wrapping_add(2));
+        }
+    }
+    total
+}
+"#,
+    );
+    write_source(
+        &repo,
+        "src/canon.rs",
+        r#"pub fn is_stable_id(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+pub fn valid_stable_id(s: &str) -> bool {
+    s.len() >= 1 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+"#,
+    );
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+
+    // Second commit: introduce a new drifting validator without touching src/old.rs.
+    write_source(
+        &repo,
+        "src/new_drift.rs",
+        r#"pub fn check_stable_id(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+"#,
+    );
+    run_git(&repo, &["add", "src/new_drift.rs"]);
+    run_git(&repo, &["commit", "-m", "add drifting validator"]);
+
+    // Without --diff-base, both untouched clones in src/old.rs and the drift in src/new_drift.rs appear.
+    let full_out = Command::new(CARGO_OCTET_BIN)
+        .args(["octet", "seams", "--semantic-drift", "--min-tokens", "10", "--output-format", "json"])
+        .arg(&repo)
+        .output()
+        .expect("run unscoped seams");
+    assert!(full_out.status.success(), "{}", String::from_utf8_lossy(&full_out.stderr));
+    let full_json: serde_json::Value = serde_json::from_slice(&full_out.stdout).expect("parse full JSON");
+    assert!(
+        full_json["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|diag| diag["path"] == "src/old.rs"),
+        "unscoped scan should include src/old.rs clones: {full_json:#}"
+    );
+
+    // With --diff-base HEAD~1, only src/new_drift.rs survives; untouched src/old.rs is filtered out.
+    let diff_out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--semantic-drift",
+            "--min-tokens",
+            "10",
+            "--diff-base",
+            "HEAD~1",
+            "--output-format",
+            "json",
+            "--fail-on-seams",
+        ])
+        .arg(&repo)
+        .output()
+        .expect("run diff-base seams");
+    assert_eq!(
+        diff_out.status.code(),
+        Some(1),
+        "diff-base seams should exit 1 on touched drift; stdout={} stderr={}",
+        String::from_utf8_lossy(&diff_out.stdout),
+        String::from_utf8_lossy(&diff_out.stderr),
+    );
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff_out.stdout).expect("parse diff-base JSON");
+    let diff_diags = diff_json["diagnostics"].as_array().expect("diagnostics");
+    assert!(!diff_diags.is_empty(), "expected diff-touched diagnostics: {diff_json:#}");
+    assert!(
+        diff_diags.iter().all(|diag| diag["path"] == "src/new_drift.rs"),
+        "expected every diagnostic to be scoped to src/new_drift.rs (no src/old.rs or src/canon.rs): {diff_json:#}"
+    );
+    let drift_diags: Vec<&serde_json::Value> = diff_diags
+        .iter()
+        .filter(|diag| diag["rule_id"] == "vein/semantic-drift")
+        .collect();
+    assert_eq!(drift_diags.len(), 1, "expected 1 semantic-drift diagnostic: {diff_json:#}");
+    assert_eq!(drift_diags[0]["path"], "src/new_drift.rs");
+    assert_eq!(drift_diags[0]["symbol"], "check_stable_id");
+
+    // With --diff-base HEAD (no working-tree changes), zero diagnostics survive and exit code is 0.
+    let clean_out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--semantic-drift",
+            "--min-tokens",
+            "10",
+            "--diff-base",
+            "HEAD",
+            "--output-format",
+            "json",
+            "--fail-on-seams",
+        ])
+        .arg(&repo)
+        .output()
+        .expect("run clean diff-base seams");
+    assert!(
+        clean_out.status.success(),
+        "clean diff-base should exit 0; stdout={} stderr={}",
+        String::from_utf8_lossy(&clean_out.stdout),
+        String::from_utf8_lossy(&clean_out.stderr),
+    );
+    let clean_json: serde_json::Value = serde_json::from_slice(&clean_out.stdout).expect("parse clean JSON");
+    assert!(clean_json["diagnostics"].as_array().expect("diagnostics").is_empty());
+
+    // On a non-git directory, --diff-base must fail closed with an error.
+    let non_git = temp.path().join("not-a-git-repo");
+    write_source(&non_git, "src/lib.rs", "pub fn id(x: u32) -> u32 { x }\n");
+    let err_out = Command::new(CARGO_OCTET_BIN)
+        .args(["octet", "seams", "--diff-base", "HEAD"])
+        .arg(&non_git)
+        .output()
+        .expect("run diff-base on non-git dir");
+    assert!(
+        !err_out.status.success(),
+        "diff-base on non-git dir must fail closed; stdout={} stderr={}",
+        String::from_utf8_lossy(&err_out.stdout),
+        String::from_utf8_lossy(&err_out.stderr),
+    );
+}

@@ -157,17 +157,27 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
         Some(path) => Some(load_fleet_index(path)?),
         None => None,
     };
+    let diff_ranges = match &args.diff_base {
+        Some(diff_base) => Some(resolve_diff_ranges_by_repo(&targets, &args.paths, diff_base)?),
+        None => None,
+    };
     let config = seam_config(args);
     match args.output_format {
         OutputFormat::Human => {
-            let diagnostics = collect_diagnostics(&corpus, fleet_index.as_ref(), &config, args);
+            let mut diagnostics = collect_diagnostics(&corpus, fleet_index.as_ref(), &config, args);
+            if let Some(ranges) = &diff_ranges {
+                filter_diagnostics_by_diff(&mut diagnostics, ranges);
+            }
             Ok(SeamsOutcome {
                 rendered: render_human(&targets, &corpus, &config, &diagnostics),
                 seams_found: !diagnostics.is_empty(),
             })
         }
         OutputFormat::Json => {
-            let diagnostics = collect_diagnostics(&corpus, fleet_index.as_ref(), &config, args);
+            let mut diagnostics = collect_diagnostics(&corpus, fleet_index.as_ref(), &config, args);
+            if let Some(ranges) = &diff_ranges {
+                filter_diagnostics_by_diff(&mut diagnostics, ranges);
+            }
             Ok(SeamsOutcome {
                 rendered: render_json(&targets, &corpus, &config, &diagnostics)?,
                 seams_found: !diagnostics.is_empty(),
@@ -178,8 +188,12 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
             for (repo, path, source) in &corpus.sources {
                 analyzer.ingest_source(repo, path, source);
             }
-            let report = analyzer.finish();
-            let extra_diagnostics = collect_sarif_extra_diagnostics(&corpus, &config, args);
+            let mut report = analyzer.finish();
+            let mut extra_diagnostics = collect_sarif_extra_diagnostics(&corpus, &config, args);
+            if let Some(ranges) = &diff_ranges {
+                filter_report_by_diff(&mut report, ranges);
+                filter_diagnostics_by_diff(&mut extra_diagnostics, ranges);
+            }
             let mut rendered = render_sarif_with_extras(&report, &extra_diagnostics)?;
             rendered.push('\n');
             Ok(SeamsOutcome {
@@ -712,6 +726,278 @@ fn sarif_fingerprint(parts: &[&str]) -> String {
     }
     let hex = hasher.finalize().to_hex();
     format!("{}:1", &hex.as_str()[..16])
+}
+
+type DiffRangesByFile = BTreeMap<String, Vec<(usize, usize)>>;
+type DiffRangesByRepo = BTreeMap<String, DiffRangesByFile>;
+
+const GIT_DIFF_TIMEOUT_MS: u64 = 15_000;
+const GIT_DIFF_STDIN_BYTE_LIMIT: usize = 1024;
+const GIT_DIFF_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const GIT_DIFF_POLL_INTERVAL_MS: u64 = 10;
+const GIT_DIFF_TEARDOWN_TIMEOUT_MS: u64 = 2_000;
+const DIFF_SINGLE_LINE_WINDOW: usize = 25;
+
+fn resolve_diff_ranges_by_repo(
+    targets: &[SeamTarget],
+    paths: &[PathBuf],
+    diff_base: &str,
+) -> Result<DiffRangesByRepo, String> {
+    let diff_base = diff_base.trim();
+    if diff_base.is_empty() || diff_base.starts_with('-') {
+        return Err(format!("invalid `--diff-base` revision `{diff_base}`"));
+    }
+    let git = git_program()?;
+    let mut by_repo = DiffRangesByRepo::new();
+    for (target, path) in targets.iter().zip(paths) {
+        let canonical =
+            std::fs::canonicalize(path).map_err(|error| format!("resolve seams target `{}`: {error}", path.display()))?;
+        let prefix = run_git_command(&git, &canonical, &["rev-parse", "--show-prefix"])?;
+        let prefix = prefix.trim().trim_start_matches("./");
+        let range_spec = format!("{diff_base}...HEAD");
+        let branch_diff = run_git_command(&git, &canonical, &["diff", "--unified=0", "--no-color", &range_spec])?;
+        let worktree_diff = run_git_command(&git, &canonical, &["diff", "--unified=0", "--no-color", "HEAD"])?;
+        let mut merged = parse_unified_zero_diff(&branch_diff, prefix);
+        merge_diff_ranges(&mut merged, parse_unified_zero_diff(&worktree_diff, prefix));
+        by_repo.insert(target.repo.clone(), merged);
+    }
+    Ok(by_repo)
+}
+
+fn git_program() -> Result<PathBuf, String> {
+    let path = std::env::var_os("PATH").ok_or_else(|| "`--diff-base` requires `git` on PATH".to_owned())?;
+    for directory in std::env::split_paths(&path) {
+        let candidate = directory.join("git");
+        if candidate.is_absolute() && candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err("`--diff-base` could not locate `git` on PATH".to_owned())
+}
+
+fn run_git_command(git: &Path, repo_dir: &Path, args: &[&str]) -> Result<String, String> {
+    let output = bounded_exec::run(bounded_exec::RunRequest {
+        command: bounded_exec::CommandSpec {
+            program: git.to_path_buf(),
+            args: args.iter().map(std::ffi::OsString::from).collect(),
+            current_dir: repo_dir.to_path_buf(),
+            environment_mode: bounded_exec::EnvironmentMode::Inherit,
+            environment: Vec::new(),
+            input: bounded_exec::Input::Null,
+        },
+        limits: bounded_exec::ExecutionLimits {
+            timeout_ms: GIT_DIFF_TIMEOUT_MS,
+            stdin_max_bytes: GIT_DIFF_STDIN_BYTE_LIMIT,
+            stdout_max_bytes: GIT_DIFF_MAX_OUTPUT_BYTES,
+            stderr_max_bytes: GIT_DIFF_MAX_OUTPUT_BYTES,
+            poll_interval_ms: GIT_DIFF_POLL_INTERVAL_MS,
+            teardown_timeout_ms: GIT_DIFF_TEARDOWN_TIMEOUT_MS,
+        },
+        termination_scope: bounded_exec::TerminationScope::ProcessGroup,
+        outcome_policy: bounded_exec::OutcomePolicy::new(vec![0], true, true)
+            .map_err(|error| format!("construct git diff outcome policy: {error:?}"))?,
+    })
+    .map_err(|error| format!("run git in `{}`: {error}", repo_dir.display()))?;
+    if output.disposition != bounded_exec::Disposition::Succeeded {
+        let stderr = String::from_utf8_lossy(&output.stderr.bytes);
+        return Err(format!(
+            "`git {}` in `{}` failed ({:?}): {}",
+            args.join(" "),
+            repo_dir.display(),
+            output.disposition,
+            stderr.trim(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout.bytes).into_owned())
+}
+
+fn parse_unified_zero_diff(diff_text: &str, repo_prefix: &str) -> DiffRangesByFile {
+    let mut ranges_by_file: DiffRangesByFile = BTreeMap::new();
+    let mut current_file: Option<String> = None;
+    let mut old_rem: usize = 0;
+    let mut new_rem: usize = 0;
+
+    for raw_line in diff_text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.starts_with("diff --git ") {
+            current_file = None;
+            old_rem = 0;
+            new_rem = 0;
+            continue;
+        }
+        if let Some((old_count, new_count, range)) = parse_hunk_header(line) {
+            if let Some(path) = &current_file {
+                ranges_by_file.entry(path.clone()).or_default().push(range);
+            }
+            old_rem = old_count;
+            new_rem = new_count;
+            continue;
+        }
+        if old_rem > 0 || new_rem > 0 {
+            if line.starts_with('+') && new_rem > 0 {
+                new_rem -= 1;
+                continue;
+            }
+            if line.starts_with('-') && old_rem > 0 {
+                old_rem -= 1;
+                continue;
+            }
+            if line.starts_with(' ') && old_rem > 0 && new_rem > 0 {
+                old_rem -= 1;
+                new_rem -= 1;
+                continue;
+            }
+            if line.starts_with('\\') {
+                continue;
+            }
+            old_rem = 0;
+            new_rem = 0;
+        }
+        if let Some(parsed) = parse_plus_header(line, repo_prefix) {
+            current_file = parsed;
+        }
+    }
+    for ranges in ranges_by_file.values_mut() {
+        coalesce_ranges(ranges);
+    }
+    ranges_by_file
+}
+
+fn parse_plus_header(line: &str, repo_prefix: &str) -> Option<Option<String>> {
+    let rest = line.strip_prefix("+++ ")?;
+    let trimmed = rest.split('\t').next().unwrap_or(rest).trim();
+    if trimmed == "/dev/null" {
+        return Some(None);
+    }
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    let normalized = unquoted.strip_prefix("b/").unwrap_or(unquoted).trim_start_matches("./");
+    if normalized.is_empty() {
+        return Some(None);
+    }
+    if repo_prefix.is_empty() {
+        Some(Some(normalized.to_owned()))
+    } else {
+        Some(normalized.strip_prefix(repo_prefix).map(str::to_owned))
+    }
+}
+
+fn parse_hunk_header(line: &str) -> Option<(usize, usize, (usize, usize))> {
+    let rest = line.strip_prefix("@@ ")?;
+    let header_end = rest.find(" @@")?;
+    let mut parts = rest[..header_end].split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let (_, old_count) = parse_hunk_span(old_part)?;
+    let (new_start, new_count) = parse_hunk_span(new_part)?;
+    let range = if new_count == 0 {
+        let anchor = new_start.max(1);
+        (anchor, anchor)
+    } else {
+        let start = new_start.max(1);
+        let end = start.saturating_add(new_count.saturating_sub(1));
+        (start, end)
+    };
+    Some((old_count, new_count, range))
+}
+
+fn parse_hunk_span(spec: &str) -> Option<(usize, usize)> {
+    match spec.split_once(',') {
+        Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+        None => Some((spec.parse().ok()?, 1)),
+    }
+}
+
+fn coalesce_ranges(ranges: &mut Vec<(usize, usize)>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges.iter() {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+    *ranges = merged;
+}
+
+fn merge_diff_ranges(target: &mut DiffRangesByFile, other: DiffRangesByFile) {
+    for (path, ranges) in other {
+        let entry = target.entry(path).or_default();
+        entry.extend(ranges);
+        coalesce_ranges(entry);
+    }
+}
+
+fn range_in_repo_diff(
+    diff_ranges: &DiffRangesByRepo,
+    repo: &str,
+    path: &str,
+    start_line: usize,
+    end_line: usize,
+) -> bool {
+    let Some(by_file) = diff_ranges.get(repo) else {
+        return false;
+    };
+    let normalized = path.trim_start_matches("./");
+    let Some(ranges) = by_file.get(normalized) else {
+        return false;
+    };
+    let start = start_line.max(1);
+    let end = if end_line <= start {
+        start.saturating_add(DIFF_SINGLE_LINE_WINDOW)
+    } else {
+        end_line
+    };
+    ranges.iter().any(|&(h_start, h_end)| start <= h_end && h_start <= end)
+}
+
+fn filter_diagnostics_by_diff(diagnostics: &mut Vec<OctetSeamDiagnostic>, diff_ranges: &DiffRangesByRepo) {
+    diagnostics.retain(|diagnostic| {
+        if range_in_repo_diff(
+            diff_ranges,
+            &diagnostic.repo,
+            &diagnostic.path,
+            diagnostic.start_line,
+            diagnostic.end_line,
+        ) {
+            return true;
+        }
+        diagnostic.rule_id == RULE_RUST_NICKEL_DRIFT
+            && range_in_repo_diff(
+                diff_ranges,
+                &diagnostic.counterpart_repo,
+                &diagnostic.counterpart_path,
+                diagnostic.counterpart_start_line,
+                diagnostic.counterpart_start_line,
+            )
+    });
+}
+
+fn filter_report_by_diff(report: &mut AnalysisReport, diff_ranges: &DiffRangesByRepo) {
+    report.matches.retain(|seam| {
+        range_in_repo_diff(diff_ranges, &seam.left.repo, &seam.left.path, seam.left.start_line, seam.left.end_line)
+            || range_in_repo_diff(
+                diff_ranges,
+                &seam.right.repo,
+                &seam.right.path,
+                seam.right.start_line,
+                seam.right.end_line,
+            )
+    });
+    report.structural_type_clusters.retain(|cluster| {
+        cluster
+            .members
+            .iter()
+            .any(|member| range_in_repo_diff(diff_ranges, &member.repo, &member.path, member.line, member.line))
+    });
 }
 
 #[cfg(test)]
