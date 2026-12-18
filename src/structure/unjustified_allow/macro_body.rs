@@ -436,7 +436,7 @@ mod tests {
             let runs = attribute_runs(&body, false);
 
             assert_eq!(names(&runs), [vec!["allow"]]);
-            assert!(runs[0][0].paths.is_empty());
+            assert_eq!(runs[0][0].paths, [] as [std::vec::Vec<rustc_span::Symbol>; 0]);
             assert_eq!(runs[0][0].reason, Reason::Fragment);
         });
     }

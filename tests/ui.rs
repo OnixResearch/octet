@@ -371,8 +371,7 @@ fn direct_support_dependencies(
         }
         let resolved_features = nodes_by_id
             .get(dep.pkg.as_str())
-            .map(|node| node.features.iter().cloned().collect::<BTreeSet<_>>())
-            .unwrap_or_default();
+            .map_or_default(|node| node.features.iter().cloned().collect::<BTreeSet<_>>());
         direct.push(DirectSupportDependency {
             extern_name: dep.name.clone(),
             package_id: dep.pkg.clone(),
@@ -2420,7 +2419,7 @@ fn compiler_architecture_target_fixtures() {
     input.shards.pop();
     let missing = octet_architecture_ir::normalize_architecture_shards(input).expect("normalize missing test unit");
     assert_eq!(missing.receipt.status, CollectionStatus::Incomplete);
-    assert!(!missing.coverage.missing_unit_ids.is_empty());
+    assert_ne!(missing.coverage.missing_unit_ids, [] as [std::string::String; 0]);
 }
 
 #[test]

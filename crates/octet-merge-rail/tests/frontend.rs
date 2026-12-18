@@ -87,7 +87,7 @@ fn rejects_unsupported_constructs_fail_closed() {
         let error: FrontendError = parse_source(source).expect_err("source must be rejected");
         assert_eq!(error.code, code, "source: {source}");
         assert_eq!(error.construct, construct, "source: {source}");
-        assert!(!error.detail.is_empty());
+        assert_ne!(error.detail, "");
     }
 }
 

@@ -540,7 +540,7 @@ fn artifact_backed_proof_bundle_accepts_complete_bundle() {
         .expect("standards checker should run");
     assert_success(&output);
     let report = parse_report(&output);
-    assert!(report.diagnostics.is_empty());
+    assert_eq!(report.diagnostics, [] as [octet_standards::diagnostic::Diagnostic; 0]);
     assert!(report.evaluated_policy_ids.iter().any(|policy_id| policy_id == PROOF_POLICY_ID));
 }
 
@@ -1052,7 +1052,7 @@ fn check_skips_non_utf8_files_in_source_directories_but_rejects_named_ones() {
     let walked = run_architecture_check(&registry, &[&source_dir, &metadata]);
 
     assert_success(&walked);
-    assert!(parse_report(&walked).diagnostics.is_empty());
+    assert_eq!(parse_report(&walked).diagnostics, [] as [octet_standards::diagnostic::Diagnostic; 0]);
 
     let named = run_architecture_check(&registry, &[&binary_asset, &metadata]);
 

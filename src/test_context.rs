@@ -234,9 +234,9 @@ fn module_harness_markers(cx: &LateContext<'_>, module: rustc_span::def_id::Loca
         .hir_module_free_items(module)
         .filter_map(|id| {
             let candidate = cx.tcx.hir_item(id);
-            let marker_ident = match candidate.kind {
-                hir::ItemKind::Const(marker_ident, ..) | hir::ItemKind::Static(_, marker_ident, ..) => marker_ident,
-                _ => return None,
+            let (hir::ItemKind::Const(marker_ident, ..) | hir::ItemKind::Static(_, marker_ident, ..)) = candidate.kind
+            else {
+                return None;
             };
             find_attr!(cx.tcx.hir_attrs(candidate.hir_id()), AttributeKind::RustcTestMarker(..))
                 .then(|| (cx.tcx.local_parent(candidate.owner_id.def_id), marker_ident.name))

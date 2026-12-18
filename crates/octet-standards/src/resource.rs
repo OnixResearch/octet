@@ -134,13 +134,8 @@ fn append_source_bounded_queue_diagnostics(
 }
 
 fn bounded_api_missing_capacity<'a>(line: &str, obligations: &'a BoundedQueueObligations) -> Option<&'a str> {
-    matching_pattern(line, &obligations.approved_bounded_apis).and_then(|api| {
-        if has_capacity_argument_after_pattern(line, api) {
-            None
-        } else {
-            Some(api)
-        }
-    })
+    matching_pattern(line, &obligations.approved_bounded_apis)
+        .filter(|&api| !has_capacity_argument_after_pattern(line, api))
 }
 
 fn wrapper_missing_witness<'a>(line: &str, obligations: &'a BoundedQueueObligations) -> Option<&'a str> {

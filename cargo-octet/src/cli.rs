@@ -63,6 +63,10 @@ pub enum HelpTopic {
 }
 
 /// Arguments for `cargo octet seams`.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "CLI flag struct maps directly to independent seams options"
+)]
 #[derive(Debug)]
 pub struct SeamsArgs {
     /// Repository or crate directories; one repository per path, `.` when none are given.
@@ -4702,7 +4706,7 @@ mod tests {
     fn parse_seams_argv(flags: &[&str]) -> Result<super::SeamsArgs, String> {
         let argv = ["cargo", "octet", "seams"].iter().chain(flags).map(OsString::from);
         match parse(argv)? {
-            CommandArgs::Seams(args) => Ok(args),
+            CommandArgs::Seams(seams) => Ok(seams),
             other => panic!("expected seams args, got {other:?}"),
         }
     }

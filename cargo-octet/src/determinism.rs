@@ -788,8 +788,8 @@ version = "0.1.0"
         let scope = ["--workspace".to_owned()];
         let check = ["--lib".to_owned()];
 
-        // 1. `exclude` does NOT expand globs (`wip/*`, `*`, `**`, `deep/**`), and explicit members ignore
-        //    non-`.` excludes.
+        // 1. `exclude` does NOT expand globs (`wip/*`, `*`, `**`, `deep/**`), and explicit members
+        //    ignore non-`.` excludes.
         std::fs::write(
             root.path().join("Cargo.toml"),
             "[workspace]\nmembers = [\"./crates/included/\", \"./crates/*/\", \"./wip/*\", \"deep/*/*\"]\nexclude = [\"./crates/ex/\", \"wip/*\", \"*\", \"**\", \"deep/**\"]\nresolver = \"2\"\n",
@@ -805,7 +805,8 @@ version = "0.1.0"
         let hash_some_1 = config_hash(root.path(), Some(&expected_case_1), &scope, &check, None);
         assert_eq!(hash_none_1, hash_some_1);
 
-        // Mutating `wip/demo` MUST change `config_hash` because `exclude = ["wip/*"]` does not exclude it.
+        // Mutating `wip/demo` MUST change `config_hash` because `exclude = ["wip/*"]` does not
+        // exclude it.
         std::fs::write(
             root.path().join("wip/demo/Cargo.toml"),
             "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lints.cargo]\nunused_dependencies = \"deny\"\n",
@@ -813,8 +814,8 @@ version = "0.1.0"
         .expect("mutate wip/demo");
         assert_ne!(config_hash(root.path(), None, &scope, &check, None), hash_none_1);
 
-        // Mutating `crates/ex` MUST NOT change `config_hash`, while `crates/excluded` remains included
-        // (component boundary).
+        // Mutating `crates/ex` MUST NOT change `config_hash`, while `crates/excluded` remains
+        // included (component boundary).
         let base_after_wip = config_hash(root.path(), None, &scope, &check, None);
         std::fs::write(
             root.path().join("crates/ex/Cargo.toml"),
@@ -823,7 +824,8 @@ version = "0.1.0"
         .expect("mutate crates/ex");
         assert_eq!(config_hash(root.path(), None, &scope, &check, None), base_after_wip);
 
-        // 2. Explicit non-glob member is kept even if listed under `exclude` (except `exclude = ["."]`).
+        // 2. Explicit non-glob member is kept even if listed under `exclude` (except `exclude =
+        //    ["."]`).
         std::fs::write(
             root.path().join("Cargo.toml"),
             "[workspace]\nmembers = [\"./crates/included/\", \"wip/demo/\"]\nexclude = [\"wip\"]\nresolver = \"2\"\n",

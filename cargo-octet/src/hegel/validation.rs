@@ -238,8 +238,7 @@ fn validate_summary(
 
 fn expected_law_ids(profile_id: &str) -> Vec<String> {
     let mut ids = super::laws_for_profile(profile_id)
-        .map(|laws| laws.into_iter().map(|law| law.law_id).collect::<Vec<_>>())
-        .unwrap_or_default();
+        .map_or_default(|laws| laws.into_iter().map(|law| law.law_id).collect::<Vec<_>>());
     ids.sort();
     ids
 }

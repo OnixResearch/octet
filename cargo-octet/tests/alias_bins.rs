@@ -57,7 +57,7 @@ fn duplicate_target_warning_detector_rejects_cargo_warning_text() {
 fn duplicate_target_warning_detector_accepts_clean_cargo_output() {
     let output = "Finished `dev` profile [unoptimized + debuginfo] target(s)";
 
-    assert!(warning_clean_diagnostics(output).is_empty());
+    assert_eq!(warning_clean_diagnostics(output), [] as [&str; 0]);
 }
 
 fn cargo_octet_alias_bins() -> [(&'static str, &'static str); ALIAS_BINARY_COUNT] {

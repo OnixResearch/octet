@@ -1070,7 +1070,7 @@ mod tests {
     fn omitted_disabled_lints_and_lint_levels_default_to_empty() {
         let cfg = parse_config("[octet]\n");
         assert_eq!(cfg.max_parameters, 5);
-        assert!(cfg.disabled_lints.is_empty());
+        assert_eq!(cfg.disabled_lints, [] as [std::string::String; 0]);
         assert!(cfg.lint_levels.is_empty());
         assert_eq!(cfg.lint_level("no_unwrap"), None);
     }
@@ -1116,7 +1116,7 @@ no_unwrap = "deny"
 "#,
         );
 
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, [] as [std::string::String; 0]);
         assert_eq!(cfg.max_parameters, 7);
         assert_eq!(cfg.disabled_lints, vec!["no_panic".to_owned()]);
         assert_eq!(cfg.lint_levels.get("no_unwrap"), Some(&"deny".to_owned()));

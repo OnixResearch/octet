@@ -114,10 +114,11 @@ mod tests {
     }
 
     // r[verify octet.evidence_provenance.formal_proof_valence_export_fixture.negative]
-    // r[verify octet.evidence_provenance.formal_proof_valence_export_fixture.negative.skipped_verify]
-    // r[verify octet.evidence_provenance.formal_proof_valence_export_fixture.negative.manual_review]
-    // r[verify octet.evidence_provenance.formal_proof_valence_export_fixture.final_validation]
-    // r[verify octet.evidence_provenance.formal_proof_valence_export_fixture.final_validation.fixtures]
+    // r[verify octet.evidence_provenance.formal_proof_valence_export_fixture.negative.
+    // skipped_verify] r[verify octet.evidence_provenance.formal_proof_valence_export_fixture.
+    // negative.manual_review] r[verify octet.evidence_provenance.
+    // formal_proof_valence_export_fixture.final_validation] r[verify octet.evidence_provenance.
+    // formal_proof_valence_export_fixture.final_validation.fixtures]
     #[test]
     fn formal_proof_valence_export_fixture_rejects_missing_stale_unverified_promoted_and_overclaiming_rows() {
         let mut missing_receipt = valid_fixture();

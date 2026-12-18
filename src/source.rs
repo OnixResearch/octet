@@ -87,7 +87,7 @@ pub(crate) fn normalize_path(path: &std::path::Path) -> std::path::PathBuf {
 /// Cargo runs rustc from the workspace root. Files outside it, such as build
 /// script output under a custom `CARGO_TARGET_DIR`, are not workspace source.
 pub(crate) fn workspace_root() -> std::path::PathBuf {
-    std::env::current_dir().map(|path| normalize_path(&path)).unwrap_or_default()
+    std::env::current_dir().map_or_default(|path| normalize_path(&path))
 }
 
 pub(crate) fn is_workspace_source_path(path: &std::path::Path, workspace_root: &std::path::Path) -> bool {

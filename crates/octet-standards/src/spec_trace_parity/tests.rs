@@ -612,7 +612,8 @@ fn dive_report_admission_binds_complete_schema4_stops_unsupported_and_denies_dri
         other => panic!("expected complete schema-4 Dive report to admit, got {other:?}"),
     }
 
-    // Incomplete schema-4 report (e.g. raw handoff without seed/mapped trace set) stops as Unsupported.
+    // Incomplete schema-4 report (e.g. raw handoff without seed/mapped trace set) stops as
+    // Unsupported.
     let mut incomplete = complete.clone();
     incomplete.seed = None;
     incomplete.mapped_set = None;

@@ -957,7 +957,8 @@ fn validate_source_unit_roles(
             else {
                 continue;
             };
-            // A foreign declaration reference does not move its definition into the observing package.
+            // A foreign declaration reference does not move its definition into the observing
+            // package.
             let expected = if origin_crate == &unit.package_name {
                 Some(unit.role)
             } else {
@@ -1587,7 +1588,8 @@ fn evaluate_protected_calls(
             protocol.authorized_output_types.iter().any(|allowed| allowed == definition)
         });
         if protocol.witness_use == ArchitectureWitnessUse::Consume && output_references.contains(&true) {
-            // A borrowed authorized output survives the call, so one decision could mint many witnesses.
+            // A borrowed authorized output survives the call, so one decision could mint many
+            // witnesses.
             findings.push(finding_for_unit(
                 "consume-authorization-borrowed",
                 CLAIM_AUTHORIZATION_WITNESS,
@@ -2074,7 +2076,8 @@ fn evaluate_construction(
             continue;
         }
         for unit in indexes.units_for_fact(fact_id) {
-            // An adapter package building its own values, such as `Self { .. }`, selects no infrastructure.
+            // An adapter package building its own values, such as `Self { .. }`, selects no
+            // infrastructure.
             if unit.role != CompilerArchitectureRole::CompositionRoot && unit.package_name != *origin {
                 findings.push(finding_for_unit(
                     "adapter-construction-outside-root",
@@ -2806,7 +2809,8 @@ mod tests {
             let source = span(&format!("crates/{package}/src/lib.rs"));
             let caller = item(&source.span_id, constructing_item);
             let adapter = type_fact("outbound", "outbound::RepositoryAdapter");
-            // The collector records `Self { .. }` in an adapter impl as a constructor of its own type.
+            // The collector records `Self { .. }` in an adapter impl as a constructor of its own
+            // type.
             let mut constructor = CompilerArchitectureFact::Constructor {
                 fact_id: String::new(),
                 caller_item_id: item_id(&caller).to_owned(),

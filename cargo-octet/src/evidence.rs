@@ -364,8 +364,7 @@ fn parent_cycle_diagnostics(mut graph: BTreeMap<String, BTreeSet<String>>) -> Ve
     graph
         .keys()
         .next()
-        .map(|artifact| vec![format!("parent artifact cycle includes `{artifact}`")])
-        .unwrap_or_default()
+        .map_or_default(|artifact| vec![format!("parent artifact cycle includes `{artifact}`")])
 }
 
 #[must_use]

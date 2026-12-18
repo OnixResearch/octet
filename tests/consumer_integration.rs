@@ -2997,7 +2997,8 @@ fn baseline_write_and_gate_follow_denied_lint_classification() {
         )
     };
 
-    // Denied lints stop Cargo before every crate is checked, so no baseline is written from that run.
+    // Denied lints stop Cargo before every crate is checked, so no baseline is written from that
+    // run.
     let refused = run_with_check_args(
         &fixture,
         &[

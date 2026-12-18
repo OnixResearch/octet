@@ -1122,16 +1122,17 @@ fn validate_cargo_selection(
             target.triple
         ));
     }
-    let requested_features = option_value(cargo_check_args, "--features")
-        .map(|value| value.split(',').filter(|feature| !feature.is_empty()).map(str::to_owned).collect::<Vec<_>>())
-        .unwrap_or_default();
+    let requested_features = option_value(cargo_check_args, "--features").map_or_default(|value| {
+        value.split(',').filter(|feature| !feature.is_empty()).map(str::to_owned).collect::<Vec<_>>()
+    });
     let mut requested_features = requested_features;
     requested_features.sort();
     requested_features.dedup();
     let mut expected_features = target.features.clone();
     expected_features.sort();
     expected_features.dedup();
-    // All-feature equality is established by complete Cargo plans before collector context publication.
+    // All-feature equality is established by complete Cargo plans before collector context
+    // publication.
     if !all_features && requested_features != expected_features {
         return Err(format!(
             "Cargo invocation features {requested_features:?} do not match architecture policy features {expected_features:?}"
@@ -1719,7 +1720,8 @@ mod tests {
         assert_eq!(selection(&["--features=production", "--no-default-features"]), Ok(vec![target()]));
         assert_eq!(selection(&["--features=production"]), Ok(vec![defaults.clone()]));
         assert!(selection(&["--features=other", "--no-default-features"]).is_err());
-        // All-feature rows stay candidates until the Cargo plan comparison selects exactly one of them.
+        // All-feature rows stay candidates until the Cargo plan comparison selects exactly one of
+        // them.
         assert_eq!(selection(&["--all-features", "--no-default-features"]), Ok(vec![target(), staging]));
         assert_eq!(selection(&["--all-features"]), Ok(vec![defaults]));
     }

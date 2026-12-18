@@ -54,10 +54,7 @@ fn is_literal_or_const(expr: &hir::Expr<'_>) -> bool {
     match &peel_deref_and_borrow(expr).kind {
         ExprKind::Lit(_) => true,
         ExprKind::Path(hir::QPath::Resolved(_, path)) => {
-            matches!(
-                path.res,
-                hir::def::Res::Def(hir::def::DefKind::Const { .. } | hir::def::DefKind::AssocConst { .. }, _)
-            )
+            matches!(path.res, hir::def::Res::Def(hir::def::DefKind::Const | hir::def::DefKind::AssocConst, _))
         }
         _ => false,
     }

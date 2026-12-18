@@ -6,8 +6,8 @@ use octet_standards::project_architecture_policy as policy;
 use super::*;
 
 fn synthetic_policy() -> policy::ProjectArchitecturePolicy {
-    // Reuse the reviewed Nickel-derived DTO for bounded collector defaults. This is synthetic input,
-    // not evidence that Nickel or a compiler produced these observations.
+    // Reuse the reviewed Nickel-derived DTO for bounded collector defaults. This is synthetic
+    // input, not evidence that Nickel or a compiler produced these observations.
     let mut policy: policy::ProjectArchitecturePolicy = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../standards/project-architecture/octet-self-architecture.json"

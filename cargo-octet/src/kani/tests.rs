@@ -237,8 +237,8 @@ fn kani_producer_run_binds_assumption_review_cover_witness_and_negative_controls
     let no_rev_eval = evaluate_observation(&no_rev_json);
     assert_eq!(no_rev_eval.status, "manual_review_required");
 
-    // Negative controls: failed assertion, contradictory cover, empty props, unsupported, tool_error,
-    // truncated.
+    // Negative controls: failed assertion, contradictory cover, empty props, unsupported,
+    // tool_error, truncated.
     for (mode, expected_exec) in [
         ("fail_assert", "failed"),
         ("contradictory_cover", "failed"),

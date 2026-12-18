@@ -22,7 +22,7 @@ rustc_lint::impl_lint_pass!(NewtypeInvariantBypass => [NEWTYPE_INVARIANT_BYPASS]
 impl NewtypeInvariantBypass {
     #[must_use]
     pub fn new(catalog: octet_lint_metadata::nominal_domain::NominalDomainCatalog) -> Self {
-        assert!(!catalog.domains.is_empty());
+        assert_ne!(catalog.domains, [] as [octet_lint_metadata::identity::NominalDomainPolicy; 0]);
         Self { catalog }
     }
 }

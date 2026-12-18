@@ -39,7 +39,7 @@ fn is_constant_expr(cx: &LateContext<'_>, expr: &hir::Expr<'_>) -> bool {
     match &expr.kind {
         ExprKind::Lit(_) => true,
         ExprKind::Path(qpath) => {
-            matches!(cx.typeck_results().qpath_res(qpath, expr.hir_id), Res::Def(DefKind::Const { .. }, _))
+            matches!(cx.typeck_results().qpath_res(qpath, expr.hir_id), Res::Def(DefKind::Const, _))
         }
         ExprKind::Binary(op, lhs, rhs)
             if matches!(

@@ -26,8 +26,8 @@ impl PrimitiveDomainAlias {
         catalog: octet_lint_metadata::nominal_domain::NominalDomainCatalog,
         mode: octet_lint_metadata::nominal_domain::EnforcementMode,
     ) -> Self {
-        assert!(!catalog.domains.is_empty());
-        assert!(!catalog.heuristic_suffixes.is_empty());
+        assert_ne!(catalog.domains, [] as [octet_lint_metadata::identity::NominalDomainPolicy; 0]);
+        assert_ne!(catalog.heuristic_suffixes, [] as [std::string::String; 0]);
         Self { catalog, mode }
     }
 }

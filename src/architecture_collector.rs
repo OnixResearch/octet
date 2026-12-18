@@ -2460,7 +2460,7 @@ fn def_kind_to_item_kind(kind: DefKind) -> ItemKind {
         DefKind::Trait => ItemKind::Trait,
         DefKind::TyAlias | DefKind::AssocTy => ItemKind::TypeAlias,
         DefKind::Fn | DefKind::AssocFn => ItemKind::Function,
-        DefKind::Const { .. } | DefKind::AssocConst { .. } | DefKind::AnonConst => ItemKind::Constant,
+        DefKind::Const | DefKind::AssocConst | DefKind::AnonConst => ItemKind::Constant,
         DefKind::Static { .. } => ItemKind::Static,
         DefKind::ForeignMod | DefKind::ForeignTy => ItemKind::Foreign,
         _ => ItemKind::Other,
@@ -2544,12 +2544,12 @@ fn dispatch_kind<'tcx>(
     let trait_and_self = cx
         .tcx
         .trait_of_assoc(def_id)
-        .zip(args.and_then(|args| args.first()).and_then(|self_arg| self_arg.as_type()));
+        .zip(args.and_then(|args| args.as_slice().first().copied()).and_then(ty::GenericArg::as_type));
     if trait_and_self.is_some_and(|(trait_def_id, self_ty)| dispatches_through_trait_object(cx, trait_def_id, self_ty))
     {
         return DispatchKind::Dynamic;
     }
-    if matches!(cx.tcx.def_kind(def_id), DefKind::AssocFn | DefKind::AssocConst { .. } | DefKind::AssocTy) {
+    if matches!(cx.tcx.def_kind(def_id), DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy) {
         DispatchKind::Trait
     } else {
         DispatchKind::Static

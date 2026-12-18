@@ -1006,12 +1006,14 @@ fn input_identities(
     } else if args.rail == EvidenceRailKind::SarifImport && prepared.sarif_producer.is_some() {
         Some(crate::external::sarif::producer::admission::profile_identity().to_owned())
     } else if args.rail == EvidenceRailKind::SarifImport {
-        // `analyze_sarif_input` already verified the workspace-root config bytes against this identity.
+        // `analyze_sarif_input` already verified the workspace-root config bytes against this
+        // identity.
         Some(crate::external::sarif::PROFILE_IDENTITY.to_owned())
     } else if let Some(prepared) = prepared.clippy {
         Some(prepared.config_identity.clone())
     } else if let Some(analyzed) = prepared.wasm {
-        // `analyze_wasm_input` bound these registry bytes into the envelope; never re-read `--config`.
+        // `analyze_wasm_input` bound these registry bytes into the envelope; never re-read
+        // `--config`.
         Some(analyzed.registry_identity.clone())
     } else if let Some(registry_identity) = prepared.binary_debug_map {
         // `analyze_binary_debug_map_input` hashed the profile bytes it parsed.
@@ -1020,8 +1022,8 @@ fn input_identities(
         // `prepare_ast_grep` hashed the profile bytes it parsed; never re-read `--config`.
         Some(prepared.config_identity.clone())
     } else if args.rail == EvidenceRailKind::CharonSemantic {
-        // `analyze_charon_semantic_input` bound the once-read profile into the envelope; never re-read
-        // `--config`.
+        // `analyze_charon_semantic_input` bound the once-read profile into the envelope; never
+        // re-read `--config`.
         crate::charon_semantic::envelope_profile_identity(import_text)
     } else if args.rail == EvidenceRailKind::DynamicEvidence
         && crate::dynamic::is_qualified_profile(args.profile.as_deref())
@@ -2701,25 +2703,21 @@ fn parse_clippy(input: &EvaluationInput<'_>) -> RailParseOutput {
 fn parse_ast_grep(input: &EvaluationInput<'_>) -> RailParseOutput {
     let evaluation = crate::ast_grep_rail::evaluate_envelope(input.import_text);
     let profile = evaluation.details.as_ref().map(|details| details.profile_id.clone());
-    let findings = evaluation
-        .details
-        .as_ref()
-        .map(|details| {
-            details
-                .findings
-                .iter()
-                .map(|finding| EvidenceRailFinding {
-                    family: finding.rule_id.clone(),
-                    severity: finding.severity.clone(),
-                    message: finding.message.clone(),
-                    source_severity: Some(finding.severity.clone()),
-                    file: Some(finding.file.clone()),
-                    line: Some(finding.start.line),
-                    column: Some(finding.start.column),
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let findings = evaluation.details.as_ref().map_or_default(|details| {
+        details
+            .findings
+            .iter()
+            .map(|finding| EvidenceRailFinding {
+                family: finding.rule_id.clone(),
+                severity: finding.severity.clone(),
+                message: finding.message.clone(),
+                source_severity: Some(finding.severity.clone()),
+                file: Some(finding.file.clone()),
+                line: Some(finding.start.line),
+                column: Some(finding.start.column),
+            })
+            .collect::<Vec<_>>()
+    });
     let finding_counts = counts_by_family(&findings);
     let status = match evaluation.status {
         crate::ast_grep_rail::AstGrepEvaluationStatus::Passed => STATUS_PASSED,
@@ -2743,25 +2741,21 @@ fn parse_ast_grep(input: &EvaluationInput<'_>) -> RailParseOutput {
 fn parse_wasm_artifact(input: &EvaluationInput<'_>) -> RailParseOutput {
     let evaluation = crate::wasm_artifact::evaluate_envelope(input.import_text);
     let profile = evaluation.details.as_ref().map(|details| details.profile_id.clone());
-    let findings = evaluation
-        .details
-        .as_ref()
-        .map(|details| {
-            details
-                .findings
-                .iter()
-                .map(|finding| EvidenceRailFinding {
-                    family: finding.issue_code.clone(),
-                    severity: finding.severity.clone(),
-                    message: finding.message.clone(),
-                    source_severity: Some(finding.severity.clone()),
-                    file: Some(crate::wasm_artifact::INPUT_ARTIFACT_NAME.to_owned()),
-                    line: None,
-                    column: None,
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let findings = evaluation.details.as_ref().map_or_default(|details| {
+        details
+            .findings
+            .iter()
+            .map(|finding| EvidenceRailFinding {
+                family: finding.issue_code.clone(),
+                severity: finding.severity.clone(),
+                message: finding.message.clone(),
+                source_severity: Some(finding.severity.clone()),
+                file: Some(crate::wasm_artifact::INPUT_ARTIFACT_NAME.to_owned()),
+                line: None,
+                column: None,
+            })
+            .collect::<Vec<_>>()
+    });
     let finding_counts = counts_by_family(&findings);
     let status = wasm_status(evaluation.status).to_owned();
     RailParseOutput {
@@ -2779,25 +2773,21 @@ fn parse_wasm_artifact(input: &EvaluationInput<'_>) -> RailParseOutput {
 
 fn parse_binary_debug_map(input: &EvaluationInput<'_>) -> RailParseOutput {
     let evaluation = crate::binary_debug_map::evaluate_envelope(input.import_text);
-    let findings = evaluation
-        .details
-        .as_ref()
-        .map(|details| {
-            details
-                .findings
-                .iter()
-                .map(|finding| EvidenceRailFinding {
-                    family: finding.issue_code.clone(),
-                    severity: finding.severity.clone(),
-                    message: finding.message.clone(),
-                    source_severity: Some(finding.severity.clone()),
-                    file: None,
-                    line: None,
-                    column: None,
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let findings = evaluation.details.as_ref().map_or_default(|details| {
+        details
+            .findings
+            .iter()
+            .map(|finding| EvidenceRailFinding {
+                family: finding.issue_code.clone(),
+                severity: finding.severity.clone(),
+                message: finding.message.clone(),
+                source_severity: Some(finding.severity.clone()),
+                file: None,
+                line: None,
+                column: None,
+            })
+            .collect::<Vec<_>>()
+    });
     let finding_counts = counts_by_family(&findings);
     let status = binary_debug_map_status(evaluation.status).to_owned();
     let profile = evaluation.details.as_ref().map(|details| details.profile_id.clone());
@@ -3400,25 +3390,21 @@ fn parse_sarif_import(input: &EvaluationInput<'_>) -> RailParseOutput {
         },
         |intake| crate::external::sarif::evaluate(input.import_text, &intake),
     );
-    let findings = evaluation
-        .details
-        .as_ref()
-        .map(|details| {
-            details
-                .findings
-                .iter()
-                .map(|finding| EvidenceRailFinding {
-                    family: finding.source_rule_id.clone(),
-                    severity: finding.gate_severity.clone(),
-                    message: finding.message.clone(),
-                    source_severity: Some(finding.source_level.clone()),
-                    file: Some(finding.file.clone()),
-                    line: Some(finding.line),
-                    column: Some(finding.column),
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let findings = evaluation.details.as_ref().map_or_default(|details| {
+        details
+            .findings
+            .iter()
+            .map(|finding| EvidenceRailFinding {
+                family: finding.source_rule_id.clone(),
+                severity: finding.gate_severity.clone(),
+                message: finding.message.clone(),
+                source_severity: Some(finding.source_level.clone()),
+                file: Some(finding.file.clone()),
+                line: Some(finding.line),
+                column: Some(finding.column),
+            })
+            .collect::<Vec<_>>()
+    });
     let finding_counts = counts_by_family(&findings);
     let status = status_from_error_findings(&findings);
     RailParseOutput {
@@ -3561,7 +3547,7 @@ fn parse_mutation_testing(input: &EvaluationInput<'_>) -> RailParseOutput {
 
 fn parse_benchmark_evidence(input: &EvaluationInput<'_>) -> RailParseOutput {
     let evaluation = crate::benchmark::request::evaluate(input.import_text, crate::benchmark::PROFILE_ID);
-    let findings = evaluation.details.as_ref().map(benchmark_findings).unwrap_or_default();
+    let findings = evaluation.details.as_ref().map_or_default(benchmark_findings);
     let status = evaluation.details.as_ref().map_or_else(
         || STATUS_FAILED.to_owned(),
         |details| match details.projection.performance.result {
@@ -3624,7 +3610,7 @@ fn benchmark_findings(details: &crate::benchmark::ReceiptDetails) -> Vec<Evidenc
 
 fn parse_profiled_mutation(input: &EvaluationInput<'_>) -> RailParseOutput {
     let evaluation = crate::mutation::request::evaluate(input.import_text, crate::mutation::PROFILE_ID);
-    let findings = evaluation.details.as_ref().map(profiled_mutation_findings).unwrap_or_default();
+    let findings = evaluation.details.as_ref().map_or_default(profiled_mutation_findings);
     let status = evaluation
         .details
         .as_ref()
@@ -4422,8 +4408,7 @@ fn parse_hegel_property_details(
                 .unwrap_or_default(),
             phases: value
                 .get("settings")
-                .map(|settings| sorted_strings(string_array_field(settings, "phases")))
-                .unwrap_or_default(),
+                .map_or_default(|settings| sorted_strings(string_array_field(settings, "phases"))),
             seed: value.get("settings").and_then(|settings| u64_field(settings, "seed")),
             derandomized: value
                 .get("settings")
@@ -5876,7 +5861,8 @@ fn run_mode_command_argv(args: &EvidenceRailArgs) -> Result<Vec<String>, String>
             .map(|prepared| prepared.map_or_else(default_clippy_command_argv, |prepared| prepared.command_argv));
     }
     if args.rail == EvidenceRailKind::AstGrepStructural {
-        // The scan argv comes only from the profile `prepare_ast_grep` checked; never an unchecked default.
+        // The scan argv comes only from the profile `prepare_ast_grep` checked; never an unchecked
+        // default.
         return Err("ast-grep run argv comes only from the checked structural profile".to_owned());
     }
     if let Some(result) = profiled_run_command_argv(args) {
@@ -5966,9 +5952,9 @@ fn command_argv(
 ) -> Vec<String> {
     match rail {
         EvidenceRailKind::DependencyAudit => {
-            // cargo-deny takes `--format`, `--config`, `--locked`, and `--offline` before the `check`
-            // subcommand. `--format json` writes JSON lines to stderr, and `--offline` stops advisory
-            // database fetches.
+            // cargo-deny takes `--format`, `--config`, `--locked`, and `--offline` before the
+            // `check` subcommand. `--format json` writes JSON lines to stderr, and `--offline`
+            // stops advisory database fetches.
             let mut argv = string_vec(&["cargo", "deny", "--format", "json"]);
             if let Some(config_path) = config_path {
                 argv.push("--config".to_owned());
@@ -6003,7 +5989,7 @@ fn command_argv(
             }
             argv
         }
-        EvidenceRailKind::DynamicEvidence => requested_command.map(split_command).unwrap_or_default(),
+        EvidenceRailKind::DynamicEvidence => requested_command.map_or_default(split_command),
         EvidenceRailKind::SarifImport => Vec::new(),
         EvidenceRailKind::ReleaseSupplyChain => string_vec(&["cargo", "auditable", "build"]),
         EvidenceRailKind::MutationTesting => string_vec(&["cargo", "mutants", "--json"]),
@@ -6011,7 +5997,7 @@ fn command_argv(
         EvidenceRailKind::BenchmarkEvidence => string_vec(&["cargo", "metadata", "--no-deps", "--format-version", "1"]),
         EvidenceRailKind::KaniModelCheck => string_vec(&["cargo", "kani"]),
         EvidenceRailKind::HegelProperty | EvidenceRailKind::Z4Solver | EvidenceRailKind::VerifierFixture => {
-            requested_command.map(split_command).unwrap_or_default()
+            requested_command.map_or_default(split_command)
         }
     }
 }
@@ -6490,8 +6476,7 @@ fn string_array_field(value: &serde_json::Value, field: &str) -> Vec<String> {
     value
         .get(field)
         .and_then(serde_json::Value::as_array)
-        .map(|items| items.iter().filter_map(serde_json::Value::as_str).map(ToOwned::to_owned).collect())
-        .unwrap_or_default()
+        .map_or_default(|items| items.iter().filter_map(serde_json::Value::as_str).map(ToOwned::to_owned).collect())
 }
 
 fn string_field<'a>(value: &'a serde_json::Value, field: &str) -> Option<&'a str> {
@@ -6528,7 +6513,8 @@ fn push_mutant_findings(
 
 fn push_outcome_mutant_findings(value: &serde_json::Value, findings: &mut Vec<EvidenceRailFinding>) {
     for outcome in array_field(value, "outcomes") {
-        // Native cargo-mutants outcomes keep the outcome in `summary`, the mutant in `scenario.Mutant`.
+        // Native cargo-mutants outcomes keep the outcome in `summary`, the mutant in
+        // `scenario.Mutant`.
         let status = string_field(outcome, "status")
             .or_else(|| string_field(outcome, "outcome"))
             .or_else(|| string_field(outcome, "summary"));
@@ -8079,7 +8065,8 @@ mod tests {
 
     #[test]
     fn dependency_trust_reads_real_cargo_vet_json_conclusions() {
-        // Unmodified `cargo vet --locked --frozen --output-format=json` output from cargo-vet 0.10.2.
+        // Unmodified `cargo vet --locked --frozen --output-format=json` output from cargo-vet
+        // 0.10.2.
         let full =
             dependency_trust_receipt(include_str!("../tests/fixtures/evidence-rails/cargo-vet-success-full.json"));
         assert_eq!(full.status, STATUS_PASSED, "{:?}", full.diagnostics);
@@ -8697,7 +8684,8 @@ mod tests {
             fs::write(workspace.join("profiles.json"), include_bytes!("../../standards/sarif/profiles.json"))
                 .expect("write SARIF profile fixture");
             fs::write(workspace.join("src/lib.rs"), "pub fn kept() {}\n").expect("write workspace source");
-            // Evidence-bundle markers make the directory look like an earlier bundle, which is reused.
+            // Evidence-bundle markers make the directory look like an earlier bundle, which is
+            // reused.
             fs::write(directory.path().join(RECEIPT_ARTIFACT_NAME), "{}\n").expect("receipt marker");
             fs::write(directory.path().join(PROVENANCE_ARTIFACT_NAME), "{}\n").expect("provenance marker");
             let args = crate::cli::EvidenceRailArgs {

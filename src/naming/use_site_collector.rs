@@ -277,7 +277,7 @@ pub(crate) fn is_name_taken(cx: &LateContext<'_>, binding_hir_id: hir::HirId, na
     cx.tcx.hir_crate_items(()).definitions().any(|def_id| {
         let is_pattern_resolvable = matches!(
             cx.tcx.def_kind(def_id),
-            rustc_hir::def::DefKind::Const { .. }
+            rustc_hir::def::DefKind::Const
                 | rustc_hir::def::DefKind::Static { .. }
                 | rustc_hir::def::DefKind::ConstParam
                 | rustc_hir::def::DefKind::Use

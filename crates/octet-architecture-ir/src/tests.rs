@@ -145,8 +145,9 @@ fn projected_observations_retain_identity_and_reference_checks() {
     let check = |facts: &[CompilerArchitectureFact], unknowns: &[UnknownCompilerFact], spans: &[SourceSpan]| {
         verify_observation_set(facts, unknowns, spans, &limits())
     };
-    assert!(
-        check(std::slice::from_ref(&fact), std::slice::from_ref(&unresolved), std::slice::from_ref(&source)).is_empty()
+    assert_eq!(
+        check(std::slice::from_ref(&fact), std::slice::from_ref(&unresolved), std::slice::from_ref(&source)),
+        [] as [std::string::String; 0]
     );
     assert!(check(std::slice::from_ref(&fact), &[], &[]).iter().any(|error| error.contains("missing span")));
     let mut stale_source = source.clone();
@@ -176,7 +177,7 @@ fn complete_shard_normalizes_and_keeps_unknown_facts() {
 
     assert_eq!(outcome.coverage.status, CoverageStatus::Complete);
     assert_eq!(outcome.receipt.status, CollectionStatus::Complete);
-    assert!(outcome.issues.is_empty());
+    assert_eq!(outcome.issues, [] as [model::CompilerArchitectureIssue; 0]);
     let ir = outcome.architecture_ir.expect("complete architecture IR");
     assert_eq!(ir.unknowns.len(), 1);
     assert_eq!(ir.unknowns[0].kind, UnknownFactKind::DynamicDispatch);
@@ -220,7 +221,7 @@ fn malformed_roots_and_legacy_shards_reject_after_resealing() {
     assert!(rejected.issues.iter().any(|issue| issue.code == "shard-schema"));
 
     let mut ir = normalize_architecture_shards(input(vec![shard()])).expect("normalize").architecture_ir.expect("IR");
-    assert!(verify_ir_unit_bindings(&ir).is_empty());
+    assert_eq!(verify_ir_unit_bindings(&ir), [] as [std::string::String; 0]);
     ir.units[0].source_path = "tests/unobserved.rs".to_owned();
     ir.architecture_ir_id = ir_identity(&ir);
     assert!(verify_ir_unit_bindings(&ir).iter().any(|message| message.contains("identity is stale")));
@@ -229,8 +230,8 @@ fn malformed_roots_and_legacy_shards_reject_after_resealing() {
     ir.units[0].unit_id = compilation_unit_identity(&ir.units[0]);
     ir.unit_memberships[0].unit_id = ir.units[0].unit_id.clone();
     ir.architecture_ir_id = ir_identity(&ir);
-    assert!(verify_ir_unit_bindings(&ir).is_empty());
-    assert!(verify_ir_unit_memberships(&ir).is_empty());
+    assert_eq!(verify_ir_unit_bindings(&ir), [] as [std::string::String; 0]);
+    assert_eq!(verify_ir_unit_memberships(&ir), [] as [std::string::String; 0]);
 }
 
 fn shared_observation_input() -> NormalizationInput {
@@ -275,7 +276,7 @@ fn malformed_memberships_are_rejected_after_resealing() {
         .expect("normalize")
         .architecture_ir
         .expect("IR");
-    assert!(verify_ir_unit_memberships(&ir).is_empty());
+    assert_eq!(verify_ir_unit_memberships(&ir), [] as [std::string::String; 0]);
     for case in [
         "missing rows",
         "missing unit",
@@ -331,14 +332,14 @@ fn legacy_membership_is_not_invented_and_shared_edge_changes_identity() {
     let mut altered = ir.clone();
     altered.schema_version = "octet-compiler-architecture-ir/v1".to_owned();
     altered.architecture_ir_id = ir_identity(&altered);
-    assert!(!verify_ir_unit_memberships(&altered).is_empty());
+    assert_ne!(verify_ir_unit_memberships(&altered), [] as [std::string::String; 0]);
 
     let mut changed_relation = ir.clone();
     changed_relation.unit_memberships[0].fact_ids.clear();
     assert_ne!(ir.architecture_ir_id, ir_identity(&changed_relation));
     // The remaining relation is structurally possible. The producer must retain
     // its observations; a digest does not authenticate a compiler invocation.
-    assert!(verify_ir_unit_memberships(&changed_relation).is_empty());
+    assert_eq!(verify_ir_unit_memberships(&changed_relation), [] as [std::string::String; 0]);
 }
 
 // r[verify octet.architecture.unit_membership]
@@ -368,7 +369,7 @@ fn member_order_is_canonical_and_shard_order_is_not_semantic() {
         .expect("normalize two members")
         .architecture_ir
         .expect("IR");
-    assert!(verify_ir_unit_memberships(&ir).is_empty());
+    assert_eq!(verify_ir_unit_memberships(&ir), [] as [std::string::String; 0]);
     for case in [
         "facts",
         "unknowns",
@@ -438,7 +439,7 @@ fn external_generated_span_uses_provenance_without_workspace_path() {
     let outcome = normalize_architecture_shards(input(vec![current])).expect("normalize external generated span");
 
     assert_eq!(outcome.coverage.status, CoverageStatus::Complete);
-    assert!(outcome.issues.is_empty());
+    assert_eq!(outcome.issues, [] as [model::CompilerArchitectureIssue; 0]);
 }
 
 #[test]
@@ -543,7 +544,7 @@ fn stale_collector_unit_is_invalid_and_missing() {
 
     assert_eq!(outcome.coverage.status, CoverageStatus::Incomplete);
     assert_eq!(outcome.coverage.missing_unit_ids, [unit().unit_id]);
-    assert!(!outcome.coverage.invalid_shard_ids.is_empty());
+    assert_ne!(outcome.coverage.invalid_shard_ids, [] as [std::string::String; 0]);
     assert!(outcome.issues.iter().any(|issue| issue.code == "unit-identity"));
 }
 

@@ -1578,7 +1578,7 @@ fn label_lint_cache(
     findings: &mut [Finding],
     scan_complete: bool,
 ) -> Option<LintCacheFile> {
-    let mut entries = previous.map(|stored| stored.entries).unwrap_or_default();
+    let mut entries = previous.map_or_default(|stored| stored.entries);
     let previous_ids = key
         .as_ref()
         .and_then(|key| entries.iter().position(|entry| &entry.key == key))
@@ -2143,8 +2143,7 @@ fn build_finding(
 fn snippet_from_span(span: &serde_json::Value) -> String {
     span["text"]
         .as_array()
-        .map(|lines| lines.iter().filter_map(|line| line["text"].as_str()).collect::<Vec<_>>().join("\n"))
-        .unwrap_or_default()
+        .map_or_default(|lines| lines.iter().filter_map(|line| line["text"].as_str()).collect::<Vec<_>>().join("\n"))
 }
 
 fn extract_suggestion(message: &serde_json::Value) -> (Option<String>, Option<String>) {

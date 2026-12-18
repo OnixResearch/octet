@@ -18,15 +18,15 @@ fn cli_seams_algo_equiv_detects_for_loop_vs_iterator_and_gates_exit_code() {
     write_source(
         &repo_a,
         "src/lib.rs",
-        r#"pub fn is_blake3_hex(s: &str) -> bool {
+        r"pub fn is_blake3_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-"#,
+",
     );
     write_source(
         &repo_b,
         "src/lib.rs",
-        r#"pub fn check_digest_loop(input: &str) -> bool {
+        r"pub fn check_digest_loop(input: &str) -> bool {
     if input.len() != 64 {
         return false;
     }
@@ -37,7 +37,7 @@ fn cli_seams_algo_equiv_detects_for_loop_vs_iterator_and_gates_exit_code() {
     }
     true
 }
-"#,
+",
     );
 
     // Without `--algo-equiv`, default output stays backwards-compatible (clean exit 0).
@@ -91,26 +91,26 @@ fn cli_seams_semantic_drift_flags_uppercase_hex_and_ignores_length_only_diffs() 
     write_source(
         &repo_a,
         "src/lib.rs",
-        r#"pub fn is_blake3_hex(v: &str) -> bool {
+        r"pub fn is_blake3_hex(v: &str) -> bool {
     v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-"#,
+",
     );
     write_source(
         &repo_b,
         "src/lib.rs",
-        r#"pub fn valid_digest(v: &str) -> bool {
+        r"pub fn valid_digest(v: &str) -> bool {
     v.len() == 64 && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-"#,
+",
     );
     write_source(
         &repo_c,
         "src/lib.rs",
-        r#"pub fn is_blake3_hex(v: &str) -> bool {
+        r"pub fn is_blake3_hex(v: &str) -> bool {
     v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())
 }
-"#,
+",
     );
 
     let drift_out = Command::new(CARGO_OCTET_BIN)
@@ -149,18 +149,18 @@ fn cli_seams_semantic_drift_flags_uppercase_hex_and_ignores_length_only_diffs() 
     write_source(
         &len_64,
         "src/lib.rs",
-        r#"pub fn is_hex(v: &str) -> bool {
+        r"pub fn is_hex(v: &str) -> bool {
     v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-"#,
+",
     );
     write_source(
         &len_40,
         "src/lib.rs",
-        r#"pub fn is_hex(v: &str) -> bool {
+        r"pub fn is_hex(v: &str) -> bool {
     v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-"#,
+",
     );
     let len_out = Command::new(CARGO_OCTET_BIN)
         .args([
@@ -188,16 +188,16 @@ fn cli_seams_semantic_drift_flags_uppercase_hex_and_ignores_length_only_diffs() 
 }
 
 #[test]
-fn cli_seams_rust_nickel_drift_flags_weaker_hex_contract_and_ignores_blake3_algorithm_tag() {
+fn cli_seams_rust_nickel_drift_flags_weaker_hex_contract() {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = temp.path().join("rust-nickel-demo");
     write_source(
         &repo,
         "src/lib.rs",
-        r#"pub fn is_blake3_hex(v: &str) -> bool {
+        r"pub fn is_blake3_hex(v: &str) -> bool {
     v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-"#,
+",
     );
     write_source(
         &repo,
@@ -280,16 +280,21 @@ fn cli_seams_rust_nickel_drift_flags_weaker_hex_contract_and_ignores_blake3_algo
                 == "rust-nickel-demo/schemas/contracts.ncl"),
         "{sarif:#}"
     );
+}
+
+#[test]
+fn cli_seams_rust_nickel_drift_ignores_blake3_algorithm_tag_only_repo() {
+    let temp = tempfile::tempdir().expect("tempdir");
 
     // Repository with only `Blake3Algorithm` literal-enum tag stays silent and exits 0.
     let tag_only = temp.path().join("blake3-tag-only");
     write_source(
         &tag_only,
         "src/lib.rs",
-        r#"pub fn is_blake3_hex(v: &str) -> bool {
+        r"pub fn is_blake3_hex(v: &str) -> bool {
     v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-"#,
+",
     );
     write_source(
         &tag_only,
@@ -322,7 +327,7 @@ fn cli_seams_rust_nickel_drift_flags_weaker_hex_contract_and_ignores_blake3_algo
 }
 
 #[test]
-fn cli_seams_rust_nickel_drift_catches_wave26_digest_alias_and_wave27_idioms() {
+fn cli_seams_rust_nickel_drift_catches_wave27_idioms() {
     let temp = tempfile::tempdir().expect("tempdir");
 
     // Wave 27 idioms: const arithmetic (`blake3::OUT_LEN * 2`), ASCII `chars().all(...)`
@@ -331,7 +336,7 @@ fn cli_seams_rust_nickel_drift_catches_wave26_digest_alias_and_wave27_idioms() {
     write_source(
         &wave27_repo,
         "src/lib.rs",
-        r#"const BLAKE3_HEX_LENGTH: usize = blake3::OUT_LEN * 2;
+        r"const BLAKE3_HEX_LENGTH: usize = blake3::OUT_LEN * 2;
 
 pub fn is_blake3_hex_chars(s: &str) -> bool {
     s.len() == BLAKE3_HEX_LENGTH && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
@@ -340,7 +345,7 @@ pub fn is_blake3_hex_chars(s: &str) -> bool {
 pub fn is_blake3_hex_bytes_fn_path(s: &str) -> bool {
     s.len() == BLAKE3_HEX_LENGTH && s.as_bytes().iter().all(u8::is_ascii_hexdigit)
 }
-"#,
+",
     );
     write_source(
         &wave27_repo,
@@ -386,6 +391,11 @@ pub fn is_blake3_hex_bytes_fn_path(s: &str) -> bool {
             && diag["counterpart_symbol"] == "is_blake3_hex_bytes_fn_path"),
         "expected Blake3HexStrict <-> is_blake3_hex_bytes_fn_path drift: {wave27_json:#}"
     );
+}
+
+#[test]
+fn cli_seams_rust_nickel_drift_catches_wave26_digest_alias() {
+    let temp = tempfile::tempdir().expect("tempdir");
 
     // Wave 26 digest-domain stem alias: consolidated `valid_digest` pairs with `Blake3Hex`
     // while `Blake3Algorithm` literal-enum tag remains suppressed.
@@ -393,12 +403,12 @@ pub fn is_blake3_hex_bytes_fn_path(s: &str) -> bool {
     write_source(
         &digest_repo,
         "src/lib.rs",
-        r#"const BLAKE3_HEX_LENGTH: usize = blake3::OUT_LEN * 2;
+        r"const BLAKE3_HEX_LENGTH: usize = blake3::OUT_LEN * 2;
 
 pub fn valid_digest(v: &str) -> bool {
     v.len() == BLAKE3_HEX_LENGTH && v.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
-"#,
+",
     );
     write_source(
         &digest_repo,
@@ -443,12 +453,7 @@ pub fn valid_digest(v: &str) -> bool {
 }
 
 fn run_git(repo: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .status()
-        .expect("run git");
+    let status = Command::new("git").arg("-C").arg(repo).args(args).status().expect("run git");
     assert!(status.success(), "git {args:?} failed with {status}");
 }
 
@@ -463,34 +468,34 @@ fn cli_seams_wave36_non_empty_guard_drift_caught_and_cross_domain_suppressed() {
     write_source(
         &canon_a,
         "src/lib.rs",
-        r#"pub fn is_stable_id(s: &str) -> bool {
+        r"pub fn is_stable_id(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
-"#,
+",
     );
     write_source(
         &canon_b,
         "src/lib.rs",
-        r#"pub fn valid_stable_id(s: &str) -> bool {
+        r"pub fn valid_stable_id(s: &str) -> bool {
     s.len() >= 1 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
-"#,
+",
     );
     write_source(
         &drift_repo,
         "src/lib.rs",
-        r#"pub fn is_stable_id(s: &str) -> bool {
+        r"pub fn is_stable_id(s: &str) -> bool {
     s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
-"#,
+",
     );
     write_source(
         &other_domain,
         "src/lib.rs",
-        r#"pub fn is_driver_mode(s: &str) -> bool {
+        r"pub fn is_driver_mode(s: &str) -> bool {
     s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
-"#,
+",
     );
 
     let out = Command::new(CARGO_OCTET_BIN)
@@ -541,31 +546,26 @@ fn cli_seams_wave36_non_empty_guard_drift_caught_and_cross_domain_suppressed() {
     );
 
     // Verify Wave 36 witness synthesis in vein-core produces the empty-string witness `""`.
-    let ir_non_empty =
-        "(and (ge (len $P0) int(1)) (iter_all (bytes $P0) $B0 (or (byte_set_contains $B0 [45]) (is_ascii_alphanumeric $B0))))";
-    let ir_allow_empty =
-        "(iter_all (bytes $P0) $B0 (or (byte_set_contains $B0 [45]) (is_ascii_alphanumeric $B0)))";
+    let ir_non_empty = "(and (ge (len $P0) int(1)) (iter_all (bytes $P0) $B0 (or (byte_set_contains $B0 [45]) (is_ascii_alphanumeric $B0))))";
+    let ir_allow_empty = "(iter_all (bytes $P0) $B0 (or (byte_set_contains $B0 [45]) (is_ascii_alphanumeric $B0)))";
     assert_eq!(
         vein_core::semantic_drift::synthesize_full_input_witness(ir_non_empty, ir_allow_empty, None).as_deref(),
         Some("")
     );
 }
 
-#[test]
-fn cli_seams_diff_base_filters_to_touched_hunks_and_fails_closed_on_non_git() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let repo = temp.path().join("diff-scoped-repo");
-    fs::create_dir_all(&repo).expect("create repo dir");
+fn init_diff_scoped_repo(repo: &Path) {
+    fs::create_dir_all(repo).expect("create repo dir");
 
-    run_git(&repo, &["init"]);
-    run_git(&repo, &["config", "user.name", "Octet Test"]);
-    run_git(&repo, &["config", "user.email", "octet-test@example.com"]);
+    run_git(repo, &["init"]);
+    run_git(repo, &["config", "user.name", "Octet Test"]);
+    run_git(repo, &["config", "user.email", "octet-test@example.com"]);
 
     // Base commit: two canonical non-empty validators plus an untouched exact-clone pair.
     write_source(
-        &repo,
+        repo,
         "src/old.rs",
-        r#"pub fn compute_old_a(xs: &[u64]) -> u64 {
+        r"pub fn compute_old_a(xs: &[u64]) -> u64 {
     let mut acc = 0u64;
     for &x in xs {
         if x % 2 == 0 {
@@ -588,38 +588,54 @@ pub fn compute_old_b(ys: &[u64]) -> u64 {
     }
     total
 }
-"#,
+",
     );
     write_source(
-        &repo,
+        repo,
         "src/canon.rs",
-        r#"pub fn is_stable_id(s: &str) -> bool {
+        r"pub fn is_stable_id(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 pub fn valid_stable_id(s: &str) -> bool {
     s.len() >= 1 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
-"#,
+",
     );
-    run_git(&repo, &["add", "."]);
-    run_git(&repo, &["commit", "-m", "base"]);
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "base"]);
 
     // Second commit: introduce a new drifting validator without touching src/old.rs.
     write_source(
-        &repo,
+        repo,
         "src/new_drift.rs",
-        r#"pub fn check_stable_id(s: &str) -> bool {
+        r"pub fn check_stable_id(s: &str) -> bool {
     s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
-"#,
+",
     );
-    run_git(&repo, &["add", "src/new_drift.rs"]);
-    run_git(&repo, &["commit", "-m", "add drifting validator"]);
+    run_git(repo, &["add", "src/new_drift.rs"]);
+    run_git(repo, &["commit", "-m", "add drifting validator"]);
+}
 
-    // Without --diff-base, both untouched clones in src/old.rs and the drift in src/new_drift.rs appear.
+#[test]
+fn cli_seams_diff_base_filters_to_touched_hunks() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("diff-scoped-repo");
+    init_diff_scoped_repo(&repo);
+
+    // Without --diff-base, both untouched clones in src/old.rs and the drift in src/new_drift.rs
+    // appear.
     let full_out = Command::new(CARGO_OCTET_BIN)
-        .args(["octet", "seams", "--semantic-drift", "--min-tokens", "10", "--output-format", "json"])
+        .args([
+            "octet",
+            "seams",
+            "--semantic-drift",
+            "--min-tokens",
+            "10",
+            "--output-format",
+            "json",
+        ])
         .arg(&repo)
         .output()
         .expect("run unscoped seams");
@@ -634,7 +650,8 @@ pub fn valid_stable_id(s: &str) -> bool {
         "unscoped scan should include src/old.rs clones: {full_json:#}"
     );
 
-    // With --diff-base HEAD~1, only src/new_drift.rs survives; untouched src/old.rs is filtered out.
+    // With --diff-base HEAD~1, only src/new_drift.rs survives; untouched src/old.rs is filtered
+    // out.
     let diff_out = Command::new(CARGO_OCTET_BIN)
         .args([
             "octet",
@@ -665,13 +682,18 @@ pub fn valid_stable_id(s: &str) -> bool {
         diff_diags.iter().all(|diag| diag["path"] == "src/new_drift.rs"),
         "expected every diagnostic to be scoped to src/new_drift.rs (no src/old.rs or src/canon.rs): {diff_json:#}"
     );
-    let drift_diags: Vec<&serde_json::Value> = diff_diags
-        .iter()
-        .filter(|diag| diag["rule_id"] == "vein/semantic-drift")
-        .collect();
+    let drift_diags: Vec<&serde_json::Value> =
+        diff_diags.iter().filter(|diag| diag["rule_id"] == "vein/semantic-drift").collect();
     assert_eq!(drift_diags.len(), 1, "expected 1 semantic-drift diagnostic: {diff_json:#}");
     assert_eq!(drift_diags[0]["path"], "src/new_drift.rs");
     assert_eq!(drift_diags[0]["symbol"], "check_stable_id");
+}
+
+#[test]
+fn cli_seams_diff_base_head_is_clean_and_non_git_fails_closed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("diff-scoped-repo");
+    init_diff_scoped_repo(&repo);
 
     // With --diff-base HEAD (no working-tree changes), zero diagnostics survive and exit code is 0.
     let clean_out = Command::new(CARGO_OCTET_BIN)

@@ -2530,7 +2530,7 @@ fn run_bundle_export(
         "schema": "octet.function-object-bundle.v1",
         "schema_version": 1,
         "object_hashes": objects.iter().filter_map(|object| object.get("object_hash").and_then(serde_json::Value::as_str)).collect::<Vec<_>>(),
-        "pointer_names": pointers.as_ref().and_then(|value| value.get("pointers")).and_then(serde_json::Value::as_object).map(|map| map.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
+        "pointer_names": pointers.as_ref().and_then(|value| value.get("pointers")).and_then(serde_json::Value::as_object).map_or_default(|map| map.keys().cloned().collect::<Vec<_>>()),
         "replay_command": replay.command,
     });
     let manifest_hash = determinism::full_hash(

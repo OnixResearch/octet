@@ -2254,7 +2254,7 @@ mod tests {
         );
         assert_eq!(report.status, AnalysisStatus::IncompleteSnapshot);
         assert!(report.output_truncated);
-        assert!(report.reached.len() == 4);
+        assert_eq!(report.reached.len(), 4);
         assert!(report.gaps.iter().any(|gap| matches!(gap, SnapshotGap::DeclaredPartial { .. })));
     }
 }

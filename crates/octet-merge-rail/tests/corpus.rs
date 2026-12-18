@@ -34,8 +34,8 @@ fn corpus_matches_every_independent_expectation() {
     assert!(report.metrics.total_work_units > 0);
     for case in &report.cases {
         assert!(case.matched, "case {} mismatched: {} != {}", case.name, case.actual, case.expected);
-        assert!(!case.receipt_identity.is_empty());
-        assert!(!case.input_identity.is_empty());
+        assert_ne!(case.receipt_identity, "");
+        assert_ne!(case.input_identity, "");
     }
 }
 
@@ -75,7 +75,7 @@ fn verified_case_records_observable_coverage_and_work() {
     }
     assert_eq!(receipt.work.evaluations, 16);
     assert_eq!(receipt.work.relation_checks, 4);
-    assert!(receipt.dependencies.is_empty());
+    assert_eq!(receipt.dependencies, [] as [octet_merge_rail::receipt::DependencyIdentity; 0]);
     assert!(receipt.solver.is_none());
 }
 

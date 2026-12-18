@@ -763,7 +763,7 @@ mod tests {
 
         // The governance lints go to the guarded set, which this lint skips.
         assert_eq!(reached_paths(&floor.guarded_paths, &["tigerstyle::structure"]), ["unjustified_allow"]);
-        assert!(reached_paths(&floor.guarded_paths, &["tigerstyle::safety"]).is_empty());
+        assert_eq!(reached_paths(&floor.guarded_paths, &["tigerstyle::safety"]), [] as [&str; 0]);
 
         // Without a profile no `warn` is governed.
         assert!(UnjustifiedAllow::default().floor_paths.is_empty());

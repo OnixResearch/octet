@@ -3,6 +3,9 @@
 #![deny(clippy::pedantic)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 #![allow(clippy::module_name_repetitions)]
+// Allow `clippy::assert_is_empty` (new in Clippy 1.102 pedantic) in unit tests;
+// `unknown_lints` keeps `cargo clippy` clean on Rust 1.100.1 where this lint does not exist.
+#![cfg_attr(test, allow(unknown_lints, clippy::assert_is_empty))]
 //! Functional core for the Tiger Style policy checker.
 
 pub mod aeneas_consumer;

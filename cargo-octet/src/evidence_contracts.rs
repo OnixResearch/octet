@@ -741,7 +741,7 @@ impl ContractField {
 fn render_schema(rendered: &mut String, schema: &ContractSchema) {
     writeln!(rendered, "  {} = {{", schema.name).expect("render schema header");
     for field in schema.fields {
-        let default = field.default.map(render_default).unwrap_or_default();
+        let default = field.default.map_or_default(render_default);
         writeln!(rendered, "    {} | {}{},", field.name, render_field_kind(field.kind), default)
             .expect("render contract field");
     }
@@ -1012,7 +1012,8 @@ mod tests {
 
     #[test]
     fn chaoscontrol_proof_style_command_and_trellis_identity_are_checked() {
-        // r[verify octet.evidence_contracts.chaoscontrol_proof_style_inputs.final_validation.fixtures]
+        // r[verify octet.evidence_contracts.chaoscontrol_proof_style_inputs.final_validation.
+        // fixtures]
         let mut contract = chaoscontrol_contract_fixture();
         contract.expected_command = vec!["cargo".to_owned(), "octet".to_owned(), "check".to_owned()];
         contract.trellis_primitive_manifest_digest = None;
@@ -1171,7 +1172,8 @@ mod tests {
             records.push(serde_json::to_value(&details).expect("serialize hardened ReceiptDetails"));
         }
 
-        // Counterexample sample with retained counterexample_identity, achieved_size, and unexecuted_laws.
+        // Counterexample sample with retained counterexample_identity, achieved_size, and
+        // unexecuted_laws.
         let mut ce_details: crate::hegel::ReceiptDetails =
             serde_json::from_value(records.last().expect("freshness record").clone()).expect("clone details");
         ce_details.result = "counterexample".to_owned();

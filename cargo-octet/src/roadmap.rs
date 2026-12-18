@@ -2093,14 +2093,13 @@ fn observed_human_lines(report: &Value) -> Vec<String> {
         format!("  evidence mode: {SUPPLIED_OBSERVATION_EVIDENCE_MODE} ({SUPPLIED_OBSERVATION_EVIDENCE_LABEL})"),
         format!("  capsule: {}", report_string(report, "capsule_hash")),
         format!("  status: {}", report_string(report, "status")),
-        format!("  expected exit: {}", report.get("expected_exit_code").map(Value::to_string).unwrap_or_default()),
-        format!("  observed exit: {}", report.get("observed_exit_code").map(Value::to_string).unwrap_or_default()),
+        format!("  expected exit: {}", report.get("expected_exit_code").map_or_default(Value::to_string)),
+        format!("  observed exit: {}", report.get("observed_exit_code").map_or_default(Value::to_string)),
     ];
     let mismatches = report
         .get("mismatches")
         .and_then(Value::as_array)
-        .map(|fields| fields.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
-        .unwrap_or_default();
+        .map_or_default(|fields| fields.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
     lines.push(format!(
         "  mismatches: {}",
         if mismatches.is_empty() {
@@ -2126,14 +2125,8 @@ fn executed_human_lines(report: &Value) -> Vec<String> {
     if let Some(detail) = report.get("detail").and_then(Value::as_str) {
         lines.push(format!("  detail: {detail}"));
     }
-    lines.push(format!(
-        "  expected exit: {}",
-        report.get("expected_exit_code").map(Value::to_string).unwrap_or_default()
-    ));
-    lines.push(format!(
-        "  observed exit: {}",
-        report.get("observed_exit_code").map(Value::to_string).unwrap_or_default()
-    ));
+    lines.push(format!("  expected exit: {}", report.get("expected_exit_code").map_or_default(Value::to_string)));
+    lines.push(format!("  observed exit: {}", report.get("observed_exit_code").map_or_default(Value::to_string)));
     let drifts = report.get("drifts").and_then(Value::as_array).map_or(0, Vec::len);
     lines.push(format!("  drifts: {drifts}"));
     if let Some(contract) = report.get("failure_contract") {
@@ -4185,10 +4178,9 @@ mod tests {
     }
 
     fn drift_kinds(report: &Value) -> Vec<String> {
-        report["drifts"]
-            .as_array()
-            .map(|drifts| drifts.iter().filter_map(|drift| drift["kind"].as_str().map(str::to_owned)).collect())
-            .unwrap_or_default()
+        report["drifts"].as_array().map_or_default(|drifts| {
+            drifts.iter().filter_map(|drift| drift["kind"].as_str().map(str::to_owned)).collect()
+        })
     }
 
     #[test]

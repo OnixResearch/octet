@@ -138,7 +138,7 @@ fn profile_filters(profile: &super::Profile) -> Vec<String> {
         .position(|arg| arg == "--lib")
         .and_then(|idx| profile.command_argv.get(idx + 1))
         .filter(|arg| *arg != "--")
-        .map_or_else(|| Vec::with_capacity(0), |arg| vec![(*arg).clone()])
+        .map_or_else(Vec::new, |arg| vec![(*arg).clone()])
 }
 
 struct TranscriptCounts {

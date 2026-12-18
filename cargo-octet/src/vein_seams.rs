@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -47,22 +48,22 @@ const SKIP_NOT_UTF8: &str = "contents are not UTF-8";
 const SKIP_NAME_NOT_UTF8: &str = "entry name is not UTF-8";
 
 const DEFAULT_LIMITS: WalkLimits = WalkLimits {
-    max_files: 20_000,
-    max_file_bytes: 2 * 1024 * 1024,
-    max_depth: 64,
+    files: 20_000,
+    file_bytes: 2 * 1024 * 1024,
+    depth: 64,
 };
 /// Maximum allowed serialized `FleetLeafIndex` JSON file size (16 MiB).
 const MAX_FLEET_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Bounds on one `seams` walk; exceeding `max_files` or `max_depth` fails closed.
+/// Bounds on one `seams` walk; exceeding `files` or `depth` fails closed.
 #[derive(Clone, Copy, Debug)]
 struct WalkLimits {
     /// Source files read across all targets.
-    max_files: usize,
+    files: usize,
     /// Larger files are skipped and listed.
-    max_file_bytes: u64,
+    file_bytes: u64,
     /// Directory levels below each target.
-    max_depth: usize,
+    depth: usize,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -405,11 +406,11 @@ impl Walker<'_> {
                 }
                 match entry.kind {
                     RootEntryKind::Dir if is_skipped_dir(name, self.include_tests) => {}
-                    RootEntryKind::Dir if depth >= self.limits.max_depth => {
+                    RootEntryKind::Dir if depth >= self.limits.depth => {
                         return Err(format!(
                             "seams walk of `{}` exceeds {} directory levels at `{}`",
                             self.repo,
-                            self.limits.max_depth,
+                            self.limits.depth,
                             child.display()
                         ));
                     }
@@ -434,19 +435,19 @@ impl Walker<'_> {
         len: u64,
         kind: SourceKind,
     ) -> Result<(), String> {
-        if len > self.limits.max_file_bytes {
+        if len > self.limits.file_bytes {
             self.skip(corpus, relative, SKIP_OVERSIZE);
             return Ok(());
         }
-        if corpus.total_files() >= self.limits.max_files {
+        if corpus.total_files() >= self.limits.files {
             return Err(format!(
                 "seams walk exceeds {} source files at `{}/{}`; narrow the target paths",
-                self.limits.max_files,
+                self.limits.files,
                 self.repo,
                 relative.display()
             ));
         }
-        let bytes = self.root.read_bounded(relative, self.limits.max_file_bytes)?;
+        let bytes = self.root.read_bounded(relative, self.limits.file_bytes)?;
         match String::from_utf8(bytes) {
             Ok(source) => {
                 let triple = (self.repo.to_owned(), relative.display(), source);
@@ -500,8 +501,9 @@ fn render_human(
 ) -> String {
     let mut out = String::new();
     for diagnostic in diagnostics {
-        out.push_str(&format!(
-            "{}[{}] {}/{}:{}-{}: {}\n",
+        let _ = writeln!(
+            out,
+            "{}[{}] {}/{}:{}-{}: {}",
             severity_label(diagnostic.severity),
             diagnostic.rule_id,
             diagnostic.repo,
@@ -509,18 +511,19 @@ fn render_human(
             diagnostic.start_line,
             diagnostic.end_line,
             diagnostic.message
-        ));
+        );
     }
     for skipped in &corpus.skipped {
-        out.push_str(&format!("skipped {}/{}: {}\n", skipped.repo, skipped.path, skipped.reason));
+        let _ = writeln!(out, "skipped {}/{}: {}", skipped.repo, skipped.path, skipped.reason);
     }
     let counts = rule_counts(diagnostics)
         .iter()
         .map(|(rule, count)| format!("{rule}={count}"))
         .collect::<Vec<_>>()
         .join(", ");
-    out.push_str(&format!(
-        "octet seams: {} diagnostics in {} files across {} repositories ({}); pairs={} tests={} min_tokens={}\n",
+    let _ = writeln!(
+        out,
+        "octet seams: {} diagnostics in {} files across {} repositories ({}); pairs={} tests={} min_tokens={}",
         diagnostics.len(),
         corpus.total_files(),
         targets.len(),
@@ -532,7 +535,7 @@ fn render_human(
             "included"
         },
         config.analysis.min_fn_tokens
-    ));
+    );
     out
 }
 
@@ -712,7 +715,7 @@ fn sarif_artifact_uri(repo: &str, path: &str) -> String {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
             encoded.push(char::from(byte));
         } else {
-            encoded.push_str(&format!("%{byte:02X}"));
+            let _ = write!(encoded, "%{byte:02X}");
         }
     }
     encoded
@@ -750,8 +753,8 @@ fn resolve_diff_ranges_by_repo(
     let git = git_program()?;
     let mut by_repo = DiffRangesByRepo::new();
     for (target, path) in targets.iter().zip(paths) {
-        let canonical =
-            std::fs::canonicalize(path).map_err(|error| format!("resolve seams target `{}`: {error}", path.display()))?;
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|error| format!("resolve seams target `{}`: {error}", path.display()))?;
         let prefix = run_git_command(&git, &canonical, &["rev-parse", "--show-prefix"])?;
         let prefix = prefix.trim().trim_start_matches("./");
         let range_spec = format!("{diff_base}...HEAD");
@@ -853,8 +856,10 @@ fn parse_unified_zero_diff(diff_text: &str, repo_prefix: &str) -> DiffRangesByFi
             old_rem = 0;
             new_rem = 0;
         }
-        if let Some(parsed) = parse_plus_header(line, repo_prefix) {
-            current_file = parsed;
+        match parse_plus_header(line, repo_prefix) {
+            PlusHeader::NotHeader => {}
+            PlusHeader::Ignored => current_file = None,
+            PlusHeader::Path(path) => current_file = Some(path),
         }
     }
     for ranges in ranges_by_file.values_mut() {
@@ -863,24 +868,31 @@ fn parse_unified_zero_diff(diff_text: &str, repo_prefix: &str) -> DiffRangesByFi
     ranges_by_file
 }
 
-fn parse_plus_header(line: &str, repo_prefix: &str) -> Option<Option<String>> {
-    let rest = line.strip_prefix("+++ ")?;
+enum PlusHeader {
+    NotHeader,
+    Ignored,
+    Path(String),
+}
+
+fn parse_plus_header(line: &str, repo_prefix: &str) -> PlusHeader {
+    let Some(rest) = line.strip_prefix("+++ ") else {
+        return PlusHeader::NotHeader;
+    };
     let trimmed = rest.split('\t').next().unwrap_or(rest).trim();
     if trimmed == "/dev/null" {
-        return Some(None);
+        return PlusHeader::Ignored;
     }
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|inner| inner.strip_suffix('"'))
-        .unwrap_or(trimmed);
+    let unquoted = trimmed.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')).unwrap_or(trimmed);
     let normalized = unquoted.strip_prefix("b/").unwrap_or(unquoted).trim_start_matches("./");
     if normalized.is_empty() {
-        return Some(None);
+        return PlusHeader::Ignored;
     }
     if repo_prefix.is_empty() {
-        Some(Some(normalized.to_owned()))
+        PlusHeader::Path(normalized.to_owned())
     } else {
-        Some(normalized.strip_prefix(repo_prefix).map(str::to_owned))
+        normalized
+            .strip_prefix(repo_prefix)
+            .map_or(PlusHeader::Ignored, |path| PlusHeader::Path(path.to_owned()))
     }
 }
 
@@ -1097,7 +1109,7 @@ mod tests {
     fn parse_args(argv: &[&str]) -> SeamsArgs {
         let argv = ["cargo", "octet", "seams"].iter().chain(argv).map(OsString::from);
         match crate::cli::parse(argv).expect("parse seams args") {
-            crate::cli::CommandArgs::Seams(args) => args,
+            crate::cli::CommandArgs::Seams(parsed) => parsed,
             other => panic!("expected seams args, got {other:?}"),
         }
     }
@@ -1288,7 +1300,7 @@ mod tests {
         let args = parse_args(&["--output-format", "json", root.to_str().expect("utf8 path")]);
 
         let limits = WalkLimits {
-            max_file_bytes: 100,
+            file_bytes: 100,
             ..DEFAULT_LIMITS
         };
         let report: serde_json::Value =
@@ -1304,20 +1316,20 @@ mod tests {
         );
 
         let error = execute(&args, WalkLimits {
-            max_files: 2,
+            files: 2,
             ..DEFAULT_LIMITS
         })
         .expect_err("file bound");
         assert!(error.contains("exceeds 2 source files"), "{error}");
         let error = execute(&args, WalkLimits {
-            max_depth: 2,
+            depth: 2,
             ..DEFAULT_LIMITS
         })
         .expect_err("depth bound");
         assert!(error.contains("exceeds 2 directory levels at `src/c/d`"), "{error}");
         assert!(
             execute(&args, WalkLimits {
-                max_depth: 3,
+                depth: 3,
                 ..DEFAULT_LIMITS
             })
             .is_ok()
@@ -1361,10 +1373,10 @@ mod tests {
         use vein_core::index::AnalysisConfig;
 
         let temp = tempfile::tempdir().expect("tempdir");
-        let leaf_src = r#"pub fn is_blake3_hex(s: &str) -> bool {
+        let leaf_src = r"pub fn is_blake3_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-"#;
+";
         let fleet_index = FleetLeafIndex::build(
             &[LeafCrateInput {
                 crate_name: "content_identity_core".to_owned(),
@@ -1381,10 +1393,10 @@ mod tests {
         write(
             &consumer,
             "src/lib.rs",
-            r#"fn local_blake3_check(digest: &str) -> bool {
+            r"fn local_blake3_check(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
-"#,
+",
         );
 
         let args = parse_args(&[
@@ -1431,15 +1443,15 @@ mod tests {
         write(
             &repo_a,
             "src/lib.rs",
-            r#"pub fn is_hex_iter(s: &str) -> bool {
+            r"pub fn is_hex_iter(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-"#,
+",
         );
         write(
             &repo_b,
             "src/lib.rs",
-            r#"pub fn is_hex_loop(input: &str) -> bool {
+            r"pub fn is_hex_loop(input: &str) -> bool {
     if input.len() != 64 {
         return false;
     }
@@ -1450,7 +1462,7 @@ mod tests {
     }
     true
 }
-"#,
+",
         );
         let a = repo_a.to_str().expect("utf8");
         let b = repo_b.to_str().expect("utf8");
@@ -1486,7 +1498,7 @@ mod tests {
     }
 
     #[test]
-    fn vein_seams_semantic_drift_flags_uppercase_hex_and_suppresses_length_and_cross_domain() {
+    fn vein_seams_semantic_drift_flags_uppercase_hex() {
         let temp = tempfile::tempdir().expect("tempdir");
         let repo_a = temp.path().join("canon-a");
         let repo_b = temp.path().join("canon-b");
@@ -1494,26 +1506,26 @@ mod tests {
         write(
             &repo_a,
             "src/a.rs",
-            r#"pub fn is_blake3_hex(v: &str) -> bool {
+            r"pub fn is_blake3_hex(v: &str) -> bool {
     v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-"#,
+",
         );
         write(
             &repo_b,
             "src/b.rs",
-            r#"pub fn valid_digest(v: &str) -> bool {
+            r"pub fn valid_digest(v: &str) -> bool {
     v.len() == 64 && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-"#,
+",
         );
         write(
             &repo_c,
             "src/drift.rs",
-            r#"pub fn is_blake3_hex(v: &str) -> bool {
+            r"pub fn is_blake3_hex(v: &str) -> bool {
     v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())
 }
-"#,
+",
         );
         let a = repo_a.to_str().expect("utf8");
         let b = repo_b.to_str().expect("utf8");
@@ -1580,6 +1592,11 @@ mod tests {
             drift_results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
             "drifting/src/drift.rs"
         );
+    }
+
+    #[test]
+    fn vein_seams_semantic_drift_suppresses_length_and_cross_domain() {
+        let temp = tempfile::tempdir().expect("tempdir");
 
         // 40-vs-64 length-only diff must stay silent under `--semantic-drift`.
         let len_64 = temp.path().join("blake3-repo");
@@ -1587,18 +1604,18 @@ mod tests {
         write(
             &len_64,
             "src/blake3.rs",
-            r#"pub fn is_hex(v: &str) -> bool {
+            r"pub fn is_hex(v: &str) -> bool {
     v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-"#,
+",
         );
         write(
             &len_40,
             "src/sha1.rs",
-            r#"pub fn is_hex(v: &str) -> bool {
+            r"pub fn is_hex(v: &str) -> bool {
     v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-"#,
+",
         );
         let len_args = parse_args(&[
             "--output-format",
@@ -1622,18 +1639,18 @@ mod tests {
         write(
             &ident_repo,
             "src/ident.rs",
-            r#"pub fn identifier(s: &str) -> bool {
+            r"pub fn identifier(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
-"#,
+",
         );
         write(
             &drv_repo,
             "src/drv.rs",
-            r#"pub fn is_valid_derivation_name(s: &str) -> bool {
+            r"pub fn is_valid_derivation_name(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
-"#,
+",
         );
         let cross_args = parse_args(&[
             "--output-format",
@@ -1653,16 +1670,16 @@ mod tests {
     }
 
     #[test]
-    fn vein_seams_rust_nickel_drift_flags_weaker_hex_contract_and_suppresses_literal_enum() {
+    fn vein_seams_rust_nickel_drift_flags_weaker_hex_contract() {
         let temp = tempfile::tempdir().expect("tempdir");
         let repo = temp.path().join("mantle-demo");
         write(
             &repo,
             "src/hash.rs",
-            r#"pub fn is_blake3_hex(v: &str) -> bool {
+            r"pub fn is_blake3_hex(v: &str) -> bool {
     v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-"#,
+",
         );
         write(
             &repo,
@@ -1685,7 +1702,8 @@ mod tests {
         let default_json = json_report(&["--output-format", "json", path]);
         assert_eq!(default_json["files_scanned"], 1, "{default_json:#}");
 
-        // Opt-in `--rust-nickel-drift` flags `Blake3HexContract` while suppressing `Blake3Algorithm`.
+        // Opt-in `--rust-nickel-drift` flags `Blake3HexContract` while suppressing
+        // `Blake3Algorithm`.
         let human_args = parse_args(&["--rust-nickel-drift", "--fail-on-seams", path]);
         let human_outcome = execute(&human_args, DEFAULT_LIMITS).expect("rust-nickel-drift human");
         assert!(human_outcome.seams_found);
@@ -1745,16 +1763,21 @@ mod tests {
             drift_results[0]["relatedLocations"][0]["physicalLocation"]["artifactLocation"]["uri"],
             "mantle-demo/src/hash.rs"
         );
+    }
+
+    #[test]
+    fn vein_seams_rust_nickel_drift_suppresses_literal_enum_only_repo() {
+        let temp = tempfile::tempdir().expect("tempdir");
 
         // Literal-enum tag contract alone stays completely silent.
         let tag_only = temp.path().join("tag-only");
         write(
             &tag_only,
             "src/hash.rs",
-            r#"pub fn is_blake3_hex(v: &str) -> bool {
+            r"pub fn is_blake3_hex(v: &str) -> bool {
     v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-"#,
+",
         );
         write(
             &tag_only,

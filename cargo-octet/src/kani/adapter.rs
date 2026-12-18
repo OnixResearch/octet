@@ -174,18 +174,18 @@ fn reconcile_export(
     let mut totals = super::harness::empty_totals();
     if obs.timed_out.unwrap_or(false) {
         diagnostics.push("Kani execution timed out before completion".to_owned());
-        return ("timeout".to_owned(), Vec::with_capacity(0), totals);
+        return ("timeout".to_owned(), Vec::new(), totals);
     }
     if obs.truncated.unwrap_or(false) {
         diagnostics.push("Kani bounded log output was truncated".to_owned());
-        return ("incomplete_analysis".to_owned(), Vec::with_capacity(0), totals);
+        return ("incomplete_analysis".to_owned(), Vec::new(), totals);
     }
     let Some(export) = export else {
-        return ("tool_error".to_owned(), Vec::with_capacity(0), totals);
+        return ("tool_error".to_owned(), Vec::new(), totals);
     };
     if export.schema_version != super::EXPORT_SCHEMA {
         diagnostics.push(format!("unsupported Kani export schema `{}`", export.schema_version));
-        return ("unsupported".to_owned(), Vec::with_capacity(0), totals);
+        return ("unsupported".to_owned(), Vec::new(), totals);
     }
     if !export.kani_version.contains(&profile.kani_pin.kani_version) {
         diagnostics
@@ -259,6 +259,6 @@ fn failed_evaluation(message: String) -> super::Evaluation {
         raw_export_json: None,
         diagnostics: vec![message],
         status: "failed".to_owned(),
-        finding_messages: Vec::with_capacity(0),
+        finding_messages: Vec::new(),
     }
 }

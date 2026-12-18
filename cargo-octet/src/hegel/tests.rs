@@ -994,8 +994,8 @@ fn validate_details_rejects_zero_cases_truncated_outcomes_and_legacy_inventory_d
         }
     }
 
-    // Legacy `octet-pure-core-laws-v1` with empty expected_laws cannot smuggle unexecuted or executed
-    // laws.
+    // Legacy `octet-pure-core-laws-v1` with empty expected_laws cannot smuggle unexecuted or
+    // executed laws.
     let mut legacy_unexecuted = legacy_empty.clone();
     legacy_unexecuted.unexecuted_laws.push(PROPERTY_ID.to_owned());
     recompute(&mut legacy_unexecuted);

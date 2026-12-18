@@ -454,20 +454,18 @@ fn llbc_function_declarations(
 }
 
 fn rendered_name(name: Option<&Value>) -> String {
-    name.and_then(Value::as_array)
-        .map(|elements| {
-            elements
-                .iter()
-                .map(|element| {
-                    element
-                        .pointer("/Ident/0")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| element.to_string(), str::to_owned)
-                })
-                .collect::<Vec<_>>()
-                .join("::")
-        })
-        .unwrap_or_default()
+    name.and_then(Value::as_array).map_or_default(|elements| {
+        elements
+            .iter()
+            .map(|element| {
+                element
+                    .pointer("/Ident/0")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| element.to_string(), str::to_owned)
+            })
+            .collect::<Vec<_>>()
+            .join("::")
+    })
 }
 
 fn line_envelope(files: &[LlbcSourceFile<'_>], path: &str, begin_line: u64, end_line: u64) -> Option<AeneasSourceSpan> {
@@ -633,7 +631,7 @@ fn lean_trust_forms(source: &str) -> Vec<LeanTrustForm> {
     let tokens = lean_identifier_tokens(source);
     let mut forms = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
-        let next = || tokens.get(index + 1).map(|next| next.text.clone()).unwrap_or_default();
+        let next = || tokens.get(index + 1).map_or_default(|next| next.text.clone());
         // `«…»` makes a name out of keyword text, so only unquoted tokens can be Lean keywords;
         // constant references keep their meaning however they are spelled.
         let keyword = if token.quoted { "" } else { token.text.as_str() };

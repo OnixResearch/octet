@@ -717,7 +717,8 @@ mod tests {
     }
 
     #[test]
-    // r[verify octet.nickel_export_helpers.repository_extraction.imperative_shell.undeclared_import]
+    // r[verify octet.nickel_export_helpers.repository_extraction.imperative_shell.
+    // undeclared_import]
     fn undeclared_or_unused_imports_block_acceptance_and_manifest() {
         let spec = json_spec();
         let direct = "let contracts = import \"../standards/policies/contracts.ncl\" in\nlet hidden = import \"../standards/policies/hidden.ncl\" in\n{ schema_version = \"v1\" }\n";

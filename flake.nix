@@ -5370,7 +5370,10 @@
                 buildInputs
                 cargoVendorDir
                 ;
-              cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings -W clippy::pedantic ${productionSafetyClippyArgs}";
+              # Allow clippy::assert_is_empty (new in Clippy 1.102 pedantic): its suggestion
+              # (`assert_eq!(x, [] as [T; 0])`) fails on private/JSON test slices and cannot
+              # be configured in Cargo.toml without breaking stable 1.100.1 (`unknown_lints`).
+              cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings -W clippy::pedantic -A clippy::assert_is_empty ${productionSafetyClippyArgs}";
             };
 
             fmt = craneLib.cargoFmt {

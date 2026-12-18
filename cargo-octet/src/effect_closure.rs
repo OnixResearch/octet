@@ -763,8 +763,7 @@ impl<'ast> Visit<'ast> for FunctionCollector {
             let (enclosing_generics, header) = self
                 .trait_context
                 .as_ref()
-                .map(|(generics, header)| (generics.clone(), Some(Rc::clone(header))))
-                .unwrap_or_default();
+                .map_or_default(|(generics, header)| (generics.clone(), Some(Rc::clone(header))));
             self.functions.push(CollectedFunction {
                 name: node.sig.ident.to_string(),
                 module: self.module.clone(),
@@ -2152,7 +2151,7 @@ impl<'a> BodyScanner<'a> {
         let referenced_paths = referenced_paths
             .into_iter()
             .map(|segments| ReferencedPath {
-                body: segments.first().map(|head| self.body_lookup(head)).unwrap_or_default(),
+                body: segments.first().map_or_default(|head| self.body_lookup(head)),
                 segments,
             })
             .collect();
@@ -2322,7 +2321,8 @@ impl<'ast> Visit<'ast> for BodyScanner<'_> {
         self.in_scope(scope, |scanner| syn::visit::visit_arm(scanner, node));
     }
 
-    // `if let` bindings are visible in later conditions of a chain and the `then` block, not `else`.
+    // `if let` bindings are visible in later conditions of a chain and the `then` block, not
+    // `else`.
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
         for attribute in &node.attrs {
             self.visit_attribute(attribute);
@@ -2450,7 +2450,8 @@ impl<'ast> Visit<'ast> for BodyScanner<'_> {
         self.at_compile_time(|scanner| syn::visit::visit_variant(scanner, node));
     }
 
-    // `const` and `static` initializers, including associated consts, are evaluated at compile time.
+    // `const` and `static` initializers, including associated consts, are evaluated at compile
+    // time.
     fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
         self.at_compile_time(|scanner| syn::visit::visit_item_const(scanner, node));
     }
@@ -3815,8 +3816,7 @@ fn apply_profile_effect_gate(
         .profiles
         .iter()
         .find(|profile| profile.profile_id == profile_id)
-        .map(|profile| profile.allowed_effects.iter().copied().collect::<BTreeSet<_>>())
-        .unwrap_or_default();
+        .map_or_default(|profile| profile.allowed_effects.iter().copied().collect::<BTreeSet<_>>());
     for node in nodes {
         for effect in node.closure_effects.iter().copied().filter(|effect| !allowed.contains(effect)) {
             diagnostics.push(diagnostic(
@@ -5608,7 +5608,8 @@ unsafe fn risky(values: &[u8]) -> u8 {
             let root = receipt.nodes.iter().find(|node| node.name == "root").expect("root node");
             assert!(root.closure_effects.contains(&Effect::Fs), "{caller}");
 
-            // Without the crate root, the module the path names cannot be proven: no summary applies.
+            // Without the crate root, the module the path names cannot be proven: no summary
+            // applies.
             let hidden = [(TEST_PATH, caller), (UTIL_PATH, "pub use dep_a::tidy;\n")];
             let denied = compute_closure(workspace_input(&hidden, caller_address(), Vec::new()));
             let summaries = reviewed_summaries(&denied, &dependency_provider());

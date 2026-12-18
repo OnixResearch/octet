@@ -1451,17 +1451,18 @@ mod tests {
             }
 
             // Non-floor lints, unknown names, `-A`, and caps at or above deny keep the floor.
-            assert!(weakenings(None, &force_warn("function_length")).is_empty());
-            assert!(weakenings(None, &force_warn("not_a_lint")).is_empty());
-            assert!(weakenings(None, &[("no_unwrap".to_owned(), rustc_lint::Level::Allow)]).is_empty());
-            assert!(weakenings(Some(rustc_lint::Level::Deny), &[]).is_empty());
-            assert!(weakenings(Some(rustc_lint::Level::Forbid), &[]).is_empty());
+            assert_eq!(weakenings(None, &force_warn("function_length")), [] as [std::string::String; 0]);
+            assert_eq!(weakenings(None, &force_warn("not_a_lint")), [] as [std::string::String; 0]);
+            assert_eq!(weakenings(None, &[("no_unwrap".to_owned(), rustc_lint::Level::Allow)]), []
+                as [std::string::String; 0]);
+            assert_eq!(weakenings(Some(rustc_lint::Level::Deny), &[]), [] as [std::string::String; 0]);
+            assert_eq!(weakenings(Some(rustc_lint::Level::Forbid), &[]), [] as [std::string::String; 0]);
 
             // Without a selected profile there is no floor to weaken.
             let unprofiled = Config::default();
-            assert!(
-                profile_floor_weakenings(&unprofiled, Some(rustc_lint::Level::Allow), &force_warn("no_unwrap"), &store)
-                    .is_empty()
+            assert_eq!(
+                profile_floor_weakenings(&unprofiled, Some(rustc_lint::Level::Allow), &force_warn("no_unwrap"), &store),
+                [] as [std::string::String; 0]
             );
         });
     }

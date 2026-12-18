@@ -1168,16 +1168,14 @@ fn validate_project_architecture_bundle(file_map: &BTreeMap<String, Vec<u8>>, di
     if receipt.policy_source_blake3
         != file_map
             .get(PROJECT_ARCHITECTURE_POLICY_SOURCE_ARTIFACT_NAME)
-            .map(|bytes| crate::evidence::artifact_blake3_hex(bytes))
-            .unwrap_or_default()
+            .map_or_default(|bytes| crate::evidence::artifact_blake3_hex(bytes))
     {
         diagnostics.push("project architecture policy source identity does not match stored Nickel bytes".to_owned());
     }
     if receipt.policy_blake3
         != file_map
             .get(PROJECT_ARCHITECTURE_POLICY_ARTIFACT_NAME)
-            .map(|bytes| crate::evidence::artifact_blake3_hex(bytes))
-            .unwrap_or_default()
+            .map_or_default(|bytes| crate::evidence::artifact_blake3_hex(bytes))
     {
         diagnostics.push("project architecture policy identity does not match stored policy bytes".to_owned());
     }
@@ -1197,12 +1195,10 @@ fn validate_project_architecture_bundle(file_map: &BTreeMap<String, Vec<u8>>, di
     }
     let observed_policy_source = file_map
         .get(PROJECT_ARCHITECTURE_POLICY_SOURCE_ARTIFACT_NAME)
-        .map(|bytes| crate::evidence::artifact_blake3_hex(bytes))
-        .unwrap_or_default();
+        .map_or_default(|bytes| crate::evidence::artifact_blake3_hex(bytes));
     let observed_policy = file_map
         .get(PROJECT_ARCHITECTURE_POLICY_ARTIFACT_NAME)
-        .map(|bytes| crate::evidence::artifact_blake3_hex(bytes))
-        .unwrap_or_default();
+        .map_or_default(|bytes| crate::evidence::artifact_blake3_hex(bytes));
     let observed_command = crate::evidence::artifact_blake3_hex(command);
     let observed_waiver_policy =
         octet_standards::project_architecture_policy::architecture_waiver_policy_blake3(&policy);
@@ -1288,8 +1284,7 @@ fn validate_integrated_receipt_hashes(
     graph: &crate::admit::DependencyGraphArtifact,
     diagnostics: &mut Vec<String>,
 ) {
-    let hash_of =
-        |name: &str| file_map.get(name).map(|bytes| crate::evidence::artifact_blake3_hex(bytes)).unwrap_or_default();
+    let hash_of = |name: &str| file_map.get(name).map_or_default(|bytes| crate::evidence::artifact_blake3_hex(bytes));
     if receipt.inputs.workspace_policy_blake3 != hash_of(EFFECT_CLOSURE_POLICY_ARTIFACT_NAME) {
         diagnostics.push("effect-closure policy identity does not match stored policy bytes".to_owned());
     }
@@ -2524,7 +2519,8 @@ mod tests {
     // r[verify octet.evidence_provenance.valence_export.replayable_receipts.blocked]
     // r[verify octet.evidence_provenance.valence_export.tier_preservation.trellis_import]
     // r[verify octet.evidence_provenance.valence_export.tier_preservation_hardened.trellis_manual]
-    // r[verify octet.evidence_provenance.valence_export.tier_preservation_hardened.promotion_failure]
+    // r[verify octet.evidence_provenance.valence_export.tier_preservation_hardened.
+    // promotion_failure]
     #[test]
     fn valence_export_rejects_stale_hash_missing_parent_and_tier_promotion() {
         let mut records = valid_records(OutputFormat::Json);

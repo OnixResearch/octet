@@ -648,11 +648,7 @@ fn execute_proof(
             .clone()
             .unwrap_or_else(|| failed_receipt_text(&selected.policy.policy_id, selected.rail_index, &diagnostics))
     } else if selected.rail.backend == AENEAS_LEAN_BACKEND {
-        match outcome.aeneas_summary.as_ref().and_then(
-            |summary| {
-                if diagnostics.is_empty() { Some(summary) } else { None }
-            },
-        ) {
+        match outcome.aeneas_summary.as_ref().filter(|_| diagnostics.is_empty()) {
             Some(summary) => match build_aeneas_receipt(selected, sources, &proof_sources, &checked_scope, summary) {
                 Ok((receipt, artifacts)) => {
                     extra_artifacts = artifacts;
@@ -2150,18 +2146,14 @@ fn proof_goal_state_for_execution(args: &ProveArgs, execution: &ExecutedProof) -
     // The required identity comes from the receipt bytes this run writes; the evidence is the
     // digest and locator the formal_proof provenance record attests. A disagreement is stale.
     let expected_receipt_blake3 = crate::evidence::artifact_blake3_hex(execution.receipt_text.as_bytes());
-    let evidence = execution
-        .formal_provenance
-        .as_ref()
-        .map(|provenance| {
-            vec![GoalEvidence {
-                artifact: provenance.artifact_locator.clone(),
-                actual_blake3: provenance.blake3.clone(),
-                evidence_tier: provenance.evidence_tier,
-                status: row.status.to_owned(),
-            }]
-        })
-        .unwrap_or_default();
+    let evidence = execution.formal_provenance.as_ref().map_or_default(|provenance| {
+        vec![GoalEvidence {
+            artifact: provenance.artifact_locator.clone(),
+            actual_blake3: provenance.blake3.clone(),
+            evidence_tier: provenance.evidence_tier,
+            status: row.status.to_owned(),
+        }]
+    });
     let mut diagnostics = row.diagnostics.clone();
     diagnostics.extend(proof_card_for_execution(execution).diagnostics);
     let non_claims = proof_goal_non_claims();
@@ -2498,15 +2490,12 @@ fn initial_proof_card(
     provenance: Option<&ProvenanceRecord>,
 ) -> ProofCard {
     let row = &execution.row;
-    let source_paths = receipt
-        .map(|receipt| receipt.source_bindings.iter().map(|binding| binding.path.clone()).collect())
-        .unwrap_or_default();
-    let proof_target_paths = receipt
-        .map(|receipt| receipt.proof_bindings.iter().map(|binding| binding.path.clone()).collect())
-        .unwrap_or_default();
-    let trust_boundaries = receipt.map(|receipt| receipt.trust_boundaries.clone()).unwrap_or_default();
-    let artifact_blake3_identities =
-        receipt.map(|receipt| receipt_artifact_identities(receipt, provenance)).unwrap_or_default();
+    let source_paths =
+        receipt.map_or_default(|receipt| receipt.source_bindings.iter().map(|binding| binding.path.clone()).collect());
+    let proof_target_paths =
+        receipt.map_or_default(|receipt| receipt.proof_bindings.iter().map(|binding| binding.path.clone()).collect());
+    let trust_boundaries = receipt.map_or_default(|receipt| receipt.trust_boundaries.clone());
+    let artifact_blake3_identities = receipt.map_or_default(|receipt| receipt_artifact_identities(receipt, provenance));
     let non_claims = receipt.map_or_else(default_card_non_claims, |receipt| card_non_claims(&receipt.non_claims));
     ProofCard {
         proof_or_property_id: proof_or_property_id(&row.policy_id, row.rail_index),
@@ -2517,19 +2506,15 @@ fn initial_proof_card(
         source_paths,
         proof_target_paths,
         verifier_mode: row.verifier_mode.clone(),
-        verifier_identity_summary: receipt
-            .map(|receipt| {
-                identity_summary(&receipt.verifier_identity.verifier_id, &receipt.verifier_identity.verifier_digest)
-            })
-            .unwrap_or_default(),
-        solver_identity_summary: receipt
-            .map(|receipt| identity_summary(&receipt.solver_identity.solver_id, &receipt.solver_identity.solver_digest))
-            .unwrap_or_default(),
-        toolchain_identity_summary: receipt
-            .map(|receipt| {
-                identity_summary(&receipt.toolchain_identity.toolchain_id, &receipt.toolchain_identity.toolchain_digest)
-            })
-            .unwrap_or_default(),
+        verifier_identity_summary: receipt.map_or_default(|receipt| {
+            identity_summary(&receipt.verifier_identity.verifier_id, &receipt.verifier_identity.verifier_digest)
+        }),
+        solver_identity_summary: receipt.map_or_default(|receipt| {
+            identity_summary(&receipt.solver_identity.solver_id, &receipt.solver_identity.solver_digest)
+        }),
+        toolchain_identity_summary: receipt.map_or_default(|receipt| {
+            identity_summary(&receipt.toolchain_identity.toolchain_id, &receipt.toolchain_identity.toolchain_digest)
+        }),
         receipt_path: row.receipt.clone(),
         artifact_blake3_identities,
         evidence_tier: EvidenceTier::ManualReviewRequired.as_str().to_owned(),

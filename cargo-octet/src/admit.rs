@@ -1291,38 +1291,35 @@ fn resolve_packages_from_metadata(
     workspace_members: &BTreeSet<String>,
 ) -> (bool, Vec<crate::envelope::ResolvedPackageInput>) {
     let has_resolve_graph = metadata.resolve.is_some();
-    let resolve_map = metadata
-        .resolve
-        .map(|resolve| {
-            resolve
-                .nodes
-                .into_iter()
-                .map(|node| {
-                    let mut features = node.features;
-                    features.sort();
-                    features.dedup();
-                    let deps = node
-                        .deps
-                        .into_iter()
-                        .map(|dep| {
-                            let mut dep_kinds = dep
-                                .dep_kinds
-                                .into_iter()
-                                .map(|kind| kind.kind.unwrap_or_else(|| "normal".to_owned()))
-                                .collect::<Vec<_>>();
-                            dep_kinds.sort();
-                            dep_kinds.dedup();
-                            crate::envelope::ResolvedDepEdge {
-                                pkg_id: dep.pkg,
-                                dep_kinds,
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    (node.id, (features, deps))
-                })
-                .collect::<BTreeMap<_, _>>()
-        })
-        .unwrap_or_default();
+    let resolve_map = metadata.resolve.map_or_default(|resolve| {
+        resolve
+            .nodes
+            .into_iter()
+            .map(|node| {
+                let mut features = node.features;
+                features.sort();
+                features.dedup();
+                let deps = node
+                    .deps
+                    .into_iter()
+                    .map(|dep| {
+                        let mut dep_kinds = dep
+                            .dep_kinds
+                            .into_iter()
+                            .map(|kind| kind.kind.unwrap_or_else(|| "normal".to_owned()))
+                            .collect::<Vec<_>>();
+                        dep_kinds.sort();
+                        dep_kinds.dedup();
+                        crate::envelope::ResolvedDepEdge {
+                            pkg_id: dep.pkg,
+                            dep_kinds,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                (node.id, (features, deps))
+            })
+            .collect::<BTreeMap<_, _>>()
+    });
     let packages = metadata
         .packages
         .into_iter()
@@ -2035,7 +2032,7 @@ fn decode_lower_hex(value: &str, expected_bytes: usize) -> Option<Vec<u8>> {
     }
     let mut output = Vec::with_capacity(expected_bytes);
     let bytes = value.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let high = lower_hex_digit(pair[0])?;
         let low = lower_hex_digit(pair[1])?;
         output.push((high << 4) | low);
@@ -2092,7 +2089,7 @@ fn admission_bundle_identity(
 ) -> Result<artifact_auth_core::ArtifactRef, String> {
     let mut hash = blake3::Hasher::new();
     push_auth_text(&mut hash, ADMISSION_AUTH_BUNDLE_DOMAIN)?;
-    push_auth_text(&mut hash, receipt.map(|receipt| receipt.receipt_identity.as_str()).unwrap_or_default())?;
+    push_auth_text(&mut hash, receipt.map_or_default(|receipt| receipt.receipt_identity.as_str()))?;
     push_auth_count(&mut hash, files.len())?;
     for (locator, contents) in files {
         push_auth_text(&mut hash, locator)?;
@@ -2155,7 +2152,7 @@ fn build_admission_auth_scope(
     if subject != policy.expected_subject {
         issues.push(auth_issue("admission_auth.subject_mismatch", "policy.expected_subject"));
     }
-    let actual_receipt_identity = receipt.map(|receipt| receipt.receipt_identity.clone()).unwrap_or_default();
+    let actual_receipt_identity = receipt.map_or_default(|receipt| receipt.receipt_identity.clone());
     if receipt.is_none() {
         issues.push(auth_issue("admission_auth.receipt_missing", "bundle.effect-closure.json"));
     }
@@ -2475,7 +2472,7 @@ fn evaluate_admission_auth(
         policy_id: policy.policy_id.clone(),
         policy_profile_id: policy.profile_id.clone(),
         subject_blake3: scope_result.subject.digest_hex,
-        receipt_identity: receipt.map(|receipt| receipt.receipt_identity.clone()).unwrap_or_default(),
+        receipt_identity: receipt.map_or_default(|receipt| receipt.receipt_identity.clone()),
         policy_blake3: core_decision.policy_blake3,
         scope_blake3: core_decision.scope_blake3,
         checker_blake3: core_decision.decision_blake3,
@@ -2816,7 +2813,7 @@ pub(crate) fn verify_bound_closure_inputs(
     policy: Option<&WorkspacePolicy>,
     provider_envelopes: &[crate::envelope::ProviderRecord],
 ) -> Vec<String> {
-    let mut diagnostics = policy.map(effect_closure::validate_workspace_policy).unwrap_or_default();
+    let mut diagnostics = policy.map_or_default(effect_closure::validate_workspace_policy);
     if let Some(function_report) = function_report {
         if function_report.mode != FUNCTION_ADDRESS_MODE_DENY {
             diagnostics.push("function-address parent is not deny mode".to_owned());

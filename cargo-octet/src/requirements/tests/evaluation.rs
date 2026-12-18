@@ -798,7 +798,8 @@ fn structural_linkage_clause_passes_verifies_and_cannot_promote_to_formal_proof(
     assert_eq!(formal_decision.aggregate_result, STATUS_FAILED);
     assert_eq!(formal_decision.clauses[0].status, STATUS_MISSING);
 
-    // Claiming formal_proof tier on a structural_linkage clause is rejected by validation & runtime.
+    // Claiming formal_proof tier on a structural_linkage clause is rejected by validation &
+    // runtime.
     let mut mixed = contract.clone();
     mixed.clauses[0].expected_evidence_tier = DISPOSITION_FORMAL_PROOF.to_owned();
     mixed.clauses[0].required_evidence_classes = vec!["formal_proof".to_owned()];

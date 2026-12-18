@@ -12,7 +12,7 @@ pub fn run_input(text: &str, requested_profile: Option<&str>) -> super::Evaluati
                 details: None,
                 diagnostics: vec![format!("dynamic qualification input is not valid JSON: {error}")],
                 status: "failed".to_owned(),
-                findings: Vec::with_capacity(0),
+                findings: Vec::new(),
             };
         }
     };
@@ -287,8 +287,8 @@ fn build_details(
         tests_failed: first.map_or(0, |run| run.tests_failed),
         tests_ignored: first.map_or(0, |run| run.tests_ignored),
         tests_filtered_out: first.map_or(0, |run| run.tests_filtered_out),
-        executed_tests: first.map_or_else(|| Vec::with_capacity(0), |run| run.executed_tests.clone()),
-        filters: first.and_then(|run| run.filters.clone()).unwrap_or_else(|| Vec::with_capacity(0)),
+        executed_tests: first.map_or_else(Vec::new, |run| run.executed_tests.clone()),
+        filters: first.and_then(|run| run.filters.clone()).unwrap_or_default(),
         is_model_entered: first.and_then(|run| run.model_entered).unwrap_or(false),
         is_model_completed: first.and_then(|run| run.model_completed).unwrap_or(false),
         permutations_explored: first.and_then(|run| run.permutations_explored).unwrap_or(0),

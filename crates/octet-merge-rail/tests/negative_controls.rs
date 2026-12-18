@@ -67,7 +67,7 @@ fn changed_callee_is_unsupported_without_an_observable_mapping() {
         Outcome::Unsupported { reason, .. } => assert_eq!(*reason, UnsupportedReason::ChangedDependency),
         other => panic!("expected unsupported, got {other:?}"),
     }
-    assert!(receipt.dependencies.is_empty());
+    assert_eq!(receipt.dependencies, [] as [octet_merge_rail::receipt::DependencyIdentity; 0]);
 }
 
 #[test]

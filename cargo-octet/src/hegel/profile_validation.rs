@@ -48,9 +48,9 @@ pub(crate) fn validate_buoy_matrix() -> Vec<String> {
         Ok(value) => value,
         Err(error) => return vec![error],
     };
-    let catalog_laws = super::law_catalog()
-        .map(|catalog| catalog.laws.into_iter().map(|law| law.law_id).collect::<std::collections::BTreeSet<_>>())
-        .unwrap_or_default();
+    let catalog_laws = super::law_catalog().map_or_default(|catalog| {
+        catalog.laws.into_iter().map(|law| law.law_id).collect::<std::collections::BTreeSet<_>>()
+    });
     if matrix.dimensions.len() != BUOY_DIMENSION_COUNT {
         diagnostics.push(format!(
             "Buoy mutation matrix expected {BUOY_DIMENSION_COUNT} dimensions, got {}",
@@ -179,9 +179,9 @@ fn validate_catalog(profile: &super::Profile) -> Vec<String> {
         Ok(value) => value,
         Err(error) => return vec![error],
     };
-    let registered_ids = super::all_profiles()
-        .map(|profiles| profiles.into_iter().map(|item| item.profile_id).collect::<std::collections::BTreeSet<_>>())
-        .unwrap_or_default();
+    let registered_ids = super::all_profiles().map_or_default(|profiles| {
+        profiles.into_iter().map(|item| item.profile_id).collect::<std::collections::BTreeSet<_>>()
+    });
     if catalog.laws.is_empty() {
         diagnostics.push("Hegel law catalog is empty".to_owned());
     }

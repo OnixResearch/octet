@@ -155,8 +155,9 @@ impl<'a> GateIndexes<'a> {
         let mut definition_units = BTreeMap::new();
         for fact in &ir.facts {
             let observed = &fact_units[fact.fact_id()];
-            // Origin selects only among actual production observations; it never invents membership.
-            // Implementation ownership is not ownership of its (possibly foreign) self type.
+            // Origin selects only among actual production observations; it never invents
+            // membership. Implementation ownership is not ownership of its (possibly foreign) self
+            // type.
             let owner = if matches!(fact, CompilerArchitectureFact::Implementation { .. }) {
                 None
             } else {

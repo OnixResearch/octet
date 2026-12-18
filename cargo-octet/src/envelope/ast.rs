@@ -53,7 +53,7 @@ struct MacroInputVisitor<'a> {
 
 impl<'ast> Visit<'ast> for MacroInputVisitor<'_> {
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        let name = node.path.segments.last().map(|seg| seg.ident.to_string()).unwrap_or_default();
+        let name = node.path.segments.last().map_or_default(|seg| seg.ident.to_string());
         let tokens_str = node.tokens.to_string();
         self.dispatch_macro(&name, &tokens_str);
         self.scan_token_string(tokens_str);
