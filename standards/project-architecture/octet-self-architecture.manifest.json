@@ -8,8 +8,8 @@
       "output_format": "json",
       "source": {
         "path": "standards/project-architecture/octet-self-architecture.ncl",
-        "blake3": "80035af65e6e6286225b6b6b84f324cdd31db76841ee45982d03788b17f6c2cc",
-        "bytes": 9558
+        "blake3": "0e46781530ecf280b77832d043bd16f716ad14b9dbe9e387b71ac2c7ecf51c52",
+        "bytes": 9676
       },
       "dependencies": [
         {
@@ -20,8 +20,8 @@
       ],
       "output": {
         "path": "standards/project-architecture/octet-self-architecture.json",
-        "blake3": "70801455fbbff6f113682d6bf7c4bc82245de85a1344e3e33787b9aa59326d0c",
-        "bytes": 10217
+        "blake3": "3a73ab6988bb8f990637b3fc7c2b7a7138a65191df886da58d928c5ddb49eeb4",
+        "bytes": 10337
       },
       "selector": "",
       "contract": "ProjectArchitecturePolicy and ProjectArchitecturePolicyRules",

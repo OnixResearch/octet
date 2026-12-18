@@ -5,33 +5,22 @@
 //! and nightly toolchains while remaining wire-compatible with `dylint-driver`
 //! (`DYLINT_VERSION = "0.1.0"`).
 
-use std::ffi::CString;
 use std::fs;
-use std::os::raw::c_char;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::OnceLock;
 
-use rustc_span::RealFileName;
 use rustc_span::Symbol;
 
-pub const DYLINT_VERSION: &str = "0.1.0";
+pub const DYLINT_VERSION: &std::ffi::CStr = c"0.1.0";
 
 const DYLINT_TOML_ENV: &str = "DYLINT_TOML";
 
-static CONFIG_TABLE: OnceLock<toml::Table> = OnceLock::new();
+static CONFIG_TABLE: std::sync::OnceLock<toml::Table> = std::sync::OnceLock::new();
 
 /// Returns the Dylint ABI version string expected by `dylint-driver`.
-///
-/// # Panics
-///
-/// Panics only if `DYLINT_VERSION` contains an interior NUL byte.
 #[unsafe(no_mangle)]
-pub extern "C" fn dylint_version() -> *mut c_char {
-    CString::new(DYLINT_VERSION)
-        .unwrap_or_else(|error| panic!("invalid DYLINT_VERSION `{DYLINT_VERSION}`: {error}"))
-        .into_raw()
+pub extern "C" fn dylint_version() -> *mut std::os::raw::c_char {
+    DYLINT_VERSION.to_owned().into_raw()
 }
 
 pub fn init_config(sess: &rustc_session::Session) {
@@ -51,8 +40,8 @@ pub fn config_toml(name: &str) -> Result<Option<toml::Value>, String> {
 
 fn try_init_config(sess: &rustc_session::Session) -> Result<(), String> {
     let result = try_init_config_guarded(sess);
-    if result.is_ok() && CONFIG_TABLE.get().is_none() {
-        let _ = CONFIG_TABLE.set(toml::Table::new());
+    if result.is_ok() && CONFIG_TABLE.get().is_none() && CONFIG_TABLE.set(toml::Table::new()).is_err() {
+        // Another thread initialized the table concurrently; keep its value.
     }
     result
 }
@@ -70,7 +59,7 @@ fn try_init_config_guarded(sess: &rustc_session::Session) -> Result<(), String> 
 
     let Some(local_crate_source_file) = sess
         .local_crate_source_file()
-        .and_then(RealFileName::into_local_path)
+        .and_then(rustc_span::RealFileName::into_local_path)
         .filter(|path| *path != PathBuf::new())
     else {
         return Ok(());
@@ -86,10 +75,10 @@ fn try_init_config_guarded(sess: &rustc_session::Session) -> Result<(), String> 
     };
 
     let dylint_toml = workspace_root.join("dylint.toml");
-    let exists = dylint_toml
+    let has_dylint_toml = dylint_toml
         .try_exists()
         .map_err(|error| format!("io error: `try_exists` failed for `{}`: {error}", dylint_toml.display()))?;
-    if !exists {
+    if !has_dylint_toml {
         return Ok(());
     }
 
@@ -107,13 +96,15 @@ fn try_init_config_guarded(sess: &rustc_session::Session) -> Result<(), String> 
 fn init_from_string(contents: &str) -> Result<(), String> {
     let parsed: toml::Value = toml::from_str(contents).map_err(|error| format!("toml error: {error}"))?;
     let table = parsed.as_table().cloned().ok_or_else(|| "Value is not a table".to_owned())?;
-    let _ = CONFIG_TABLE.set(table);
+    if CONFIG_TABLE.set(table).is_err() {
+        // Keep the first initialized configuration table.
+    }
     Ok(())
 }
 
 fn discover_workspace_root(dir: &Path) -> Result<Option<PathBuf>, String> {
     let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = Command::new(cargo_bin)
+    let output = std::process::Command::new(cargo_bin)
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .current_dir(dir)
         .output()

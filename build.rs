@@ -10,7 +10,6 @@
 use std::env;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 struct Probe {
     cfg: &'static str,
@@ -120,22 +119,22 @@ pub fn probe<V, T>(elem: &rustc_middle::mir::ProjectionElem<V, T>) -> bool {
     },
 ];
 
-fn main() {
+fn main() -> Result<(), String> {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=RUSTC");
 
     let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let out_dir = env::var_os("OUT_DIR").expect("OUT_DIR");
+    let out_dir = env::var_os("OUT_DIR").ok_or_else(|| "missing OUT_DIR environment variable".to_owned())?;
     let probe_dir = Path::new(&out_dir).join("rustc_compat_probes");
-    fs::create_dir_all(&probe_dir).expect("create probe dir");
+    fs::create_dir_all(&probe_dir).map_err(|error| format!("create probe dir: {error}"))?;
 
     for probe in PROBES {
         println!("cargo::rustc-check-cfg=cfg({})", probe.cfg);
         let src_path = probe_dir.join(format!("{}.rs", probe.cfg));
         let out_path = probe_dir.join(format!("lib{}.rmeta", probe.cfg));
-        fs::write(&src_path, probe.code).expect("write probe source");
+        fs::write(&src_path, probe.code).map_err(|error| format!("write probe source {}: {error}", probe.cfg))?;
 
-        let status = Command::new(&rustc)
+        let status = std::process::Command::new(&rustc)
             .env("RUSTC_BOOTSTRAP", "1")
             .arg("--edition=2024")
             .arg("--crate-type=lib")
@@ -149,10 +148,12 @@ fn main() {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .unwrap_or_else(|error| panic!("run rustc probe {}: {error}", probe.cfg));
+            .map_err(|error| format!("run rustc probe {}: {error}", probe.cfg))?;
 
         if status.success() {
             println!("cargo::rustc-cfg={}", probe.cfg);
         }
     }
+
+    Ok(())
 }

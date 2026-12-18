@@ -16,6 +16,7 @@ let contracts = import "./octet-self-architecture.contracts.ncl" in
       "crates/octet-lint-metadata/src",
       "crates/octet-standards/src",
       "src",
+      "build.rs",
       "cargo-octet/src",
       "cargo-octet/build.rs",
     ],
@@ -69,6 +70,11 @@ let contracts = import "./octet-self-architecture.contracts.ncl" in
     {
       scope_kind = "source",
       scope = "src",
+      role = "inbound-adapter",
+    },
+    {
+      scope_kind = "source",
+      scope = "build.rs",
       role = "inbound-adapter",
     },
     {

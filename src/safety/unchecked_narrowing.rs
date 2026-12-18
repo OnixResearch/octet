@@ -1,6 +1,3 @@
-use std::sync::Arc;
-use std::sync::Mutex;
-
 use rustc_ast as ast;
 use rustc_ast::HasAttrs;
 use rustc_hir as hir;
@@ -10,16 +7,14 @@ use rustc_lint::EarlyLintPass;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
-use rustc_lint::declare_tool_lint;
-use rustc_lint::impl_lint_pass;
+use rustc_middle::ty;
 use rustc_middle::ty::Ty;
-use rustc_middle::ty::{self};
 use rustc_span::Span;
 
 use crate::diagnostics::emit_tiger_style_lint;
 use crate::diagnostics::emit_tiger_style_lint_with_suggestion;
 
-declare_tool_lint! {
+rustc_lint::declare_tool_lint! {
     /// Detects `as u32`, `as u16`, `as u8`, `as i32`, `as i16`, `as i8`
     /// casts from a wider integer type, including `usize` and `isize`,
     /// without a prior bounds check.
@@ -30,10 +25,10 @@ declare_tool_lint! {
     "narrowing integer cast without bounds check"
 }
 
-pub type SharedTruncationAllowSpans = Arc<Mutex<Vec<Span>>>;
+pub type SharedTruncationAllowSpans = std::sync::Arc<std::sync::Mutex<Vec<Span>>>;
 
 pub fn new_shared_truncation_allow_spans() -> SharedTruncationAllowSpans {
-    Arc::new(Mutex::new(Vec::new()))
+    std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))
 }
 
 /// Early pass that records AST node spans carrying
@@ -58,7 +53,7 @@ impl UncheckedNarrowingAllowCollector {
     }
 }
 
-impl_lint_pass!(UncheckedNarrowingAllowCollector => []);
+rustc_lint::impl_lint_pass!(UncheckedNarrowingAllowCollector => []);
 
 impl EarlyLintPass for UncheckedNarrowingAllowCollector {
     fn check_item(&mut self, _cx: &EarlyContext<'_>, item: &ast::Item) {
@@ -96,7 +91,7 @@ impl UncheckedNarrowing {
     }
 }
 
-impl_lint_pass!(UncheckedNarrowing => [UNCHECKED_NARROWING]);
+rustc_lint::impl_lint_pass!(UncheckedNarrowing => [UNCHECKED_NARROWING]);
 
 /// Width assumed for `usize`/`isize` sources. Findings must not depend on the
 /// compilation target, so pointer-sized sources use the widest pointer width

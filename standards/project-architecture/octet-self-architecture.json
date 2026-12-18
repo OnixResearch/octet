@@ -179,6 +179,7 @@
       "crates/octet-lint-metadata/src",
       "crates/octet-standards/src",
       "src",
+      "build.rs",
       "cargo-octet/src",
       "cargo-octet/build.rs"
     ],
@@ -379,6 +380,11 @@
     {
       "role": "inbound-adapter",
       "scope": "src",
+      "scope_kind": "source"
+    },
+    {
+      "role": "inbound-adapter",
+      "scope": "build.rs",
       "scope_kind": "source"
     },
     {

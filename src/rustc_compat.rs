@@ -4,8 +4,6 @@
 
 use rustc_hir as hir;
 use rustc_hir::def_id::DefId;
-use rustc_lint::LintId;
-use rustc_lint::LintStore;
 use rustc_middle::mir;
 use rustc_middle::ty;
 
@@ -56,9 +54,10 @@ pub(crate) fn block_terminator<'a, 'tcx>(block: &'a mir::BasicBlockData<'tcx>) -
 #[inline]
 #[cfg(octet_has_hir_ty_ref_3)]
 pub(crate) fn hir_ty_ref<'hir>(ty: &'hir hir::Ty<'hir>) -> Option<(&'hir hir::Ty<'hir>, hir::Mutability)> {
-    match &ty.kind {
-        hir::TyKind::Ref(_, inner, mutbl) => Some((inner, *mutbl)),
-        _ => None,
+    if let hir::TyKind::Ref(_, inner, mutbl) = &ty.kind {
+        Some((inner, *mutbl))
+    } else {
+        None
     }
 }
 
@@ -66,9 +65,10 @@ pub(crate) fn hir_ty_ref<'hir>(ty: &'hir hir::Ty<'hir>) -> Option<(&'hir hir::Ty
 #[inline]
 #[cfg(not(octet_has_hir_ty_ref_3))]
 pub(crate) fn hir_ty_ref<'hir>(ty: &'hir hir::Ty<'hir>) -> Option<(&'hir hir::Ty<'hir>, hir::Mutability)> {
-    match &ty.kind {
-        hir::TyKind::Ref(_, mut_ty) => Some((mut_ty.ty, mut_ty.mutbl)),
-        _ => None,
+    if let hir::TyKind::Ref(_, mut_ty) = &ty.kind {
+        Some((mut_ty.ty, mut_ty.mutbl))
+    } else {
+        None
     }
 }
 
@@ -89,12 +89,12 @@ pub(crate) fn typing_env_post_analysis(tcx: ty::TyCtxt<'_>, def_id: DefId) -> ty
 /// Looks up lint IDs by name across `LintStore::find_lints(&str)` and
 /// `LintStore::find_lints(LintName)`.
 #[cfg(octet_has_lint_check_attr)]
-pub(crate) fn find_lints<'a>(lint_store: &'a LintStore, name: &str) -> Option<&'a [LintId]> {
+pub(crate) fn find_lints<'a>(lint_store: &'a rustc_lint::LintStore, name: &str) -> Option<&'a [rustc_lint::LintId]> {
     lint_store.find_lints(rustc_lint_defs::LintName::from_str(name))
 }
 
 /// Looks up lint IDs by name on rustc versions taking `&str`.
 #[cfg(not(octet_has_lint_check_attr))]
-pub(crate) fn find_lints<'a>(lint_store: &'a LintStore, name: &str) -> Option<&'a [LintId]> {
+pub(crate) fn find_lints<'a>(lint_store: &'a rustc_lint::LintStore, name: &str) -> Option<&'a [rustc_lint::LintId]> {
     lint_store.find_lints(name)
 }
