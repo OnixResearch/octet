@@ -2873,14 +2873,16 @@ fn session_check(input: &Path) -> Result<i32, String> {
     let records = session["records"].as_array().ok_or_else(|| "session missing records array".to_owned())?;
     let mut kinds = Vec::new();
     for record in records {
-        if record.get("kind").and_then(Value::as_str).is_none()
-            || record.get("schema_version").and_then(Value::as_u64).is_none()
+        let Some(kind) = record.get("kind").and_then(Value::as_str) else {
+            return Err("session record missing kind, schema_version, identity, or redaction_status".to_owned());
+        };
+        if record.get("schema_version").and_then(Value::as_u64).is_none()
             || record.get("identity").and_then(Value::as_str).is_none()
             || record.get("redaction_status").and_then(Value::as_str).is_none()
         {
             return Err("session record missing kind, schema_version, identity, or redaction_status".to_owned());
         }
-        kinds.push(record["kind"].as_str().unwrap().to_owned());
+        kinds.push(kind.to_owned());
     }
     print_json(&serde_json::json!({
         "schema_version": SCHEMA_VERSION,
@@ -3352,8 +3354,8 @@ fn key_words(key: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut previous: Option<char> = None;
-    let mut characters = key.chars().peekable();
-    while let Some(character) = characters.next() {
+    let characters: Vec<char> = key.chars().collect();
+    for (index, &character) in characters.iter().enumerate() {
         if !character.is_alphanumeric() {
             if !current.is_empty() {
                 words.push(std::mem::take(&mut current));
@@ -3361,7 +3363,7 @@ fn key_words(key: &str) -> Vec<String> {
             previous = None;
             continue;
         }
-        let next = characters.peek().copied();
+        let next = characters.get(index + 1).copied();
         let starts_word = character.is_uppercase()
             && previous.is_some_and(|previous| {
                 previous.is_lowercase()

@@ -535,24 +535,36 @@ fn collect_rust_entries(
             }
             if let Some((canonical_root, escaping_directories)) = containment
                 && child.is_symlink()
+                && should_skip_symlink(&child, canonical_root, escaping_directories, skipped)?
             {
-                if child.is_dir() {
-                    if escaping_directories == EscapingDirectoryLinks::Skip && resolves_outside(&child, canonical_root)
-                    {
-                        let target =
-                            fs::read_link(&child).map_err(|error| format!("read link {}: {error}", child.display()))?;
-                        skipped.push(SkippedDirectoryLink { link: child, target });
-                        continue;
-                    }
-                    ensure_contained(&child, canonical_root)?;
-                } else if is_rust_file(&child) {
-                    ensure_contained(&child, canonical_root)?;
-                }
+                continue;
             }
             collect_rust_entries(&child, containment, files, skipped)?;
         }
     }
     Ok(())
+}
+
+fn should_skip_symlink(
+    child: &Path,
+    canonical_root: &Path,
+    escaping_directories: EscapingDirectoryLinks,
+    skipped: &mut Vec<SkippedDirectoryLink>,
+) -> Result<bool, String> {
+    if child.is_dir() {
+        if escaping_directories == EscapingDirectoryLinks::Skip && resolves_outside(child, canonical_root) {
+            let target = fs::read_link(child).map_err(|error| format!("read link {}: {error}", child.display()))?;
+            skipped.push(SkippedDirectoryLink {
+                link: child.to_path_buf(),
+                target,
+            });
+            return Ok(true);
+        }
+        ensure_contained(child, canonical_root)?;
+    } else if is_rust_file(child) {
+        ensure_contained(child, canonical_root)?;
+    }
+    Ok(false)
 }
 
 pub(crate) fn find_functions(source: &str) -> Vec<FunctionSpan> {

@@ -372,9 +372,8 @@ impl CapabilityRoot {
                 )
             })
         });
-        if published.is_err() {
+        if published.is_err() && self.dir.remove_file(stage.as_path()).is_err() {
             // Best effort: the publish error is the one to report.
-            let _ = self.dir.remove_file(stage.as_path());
         }
         published
     }

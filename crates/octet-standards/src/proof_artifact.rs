@@ -39,16 +39,13 @@ pub fn blake3_hex_text(text: &str) -> String {
 }
 
 /// Build a deterministic text identity for manifest or receipt binding.
-///
-/// # Panics
-///
-/// Panics only if the text length does not fit in `u64`.
 #[must_use]
 pub fn artifact_text_identity(path: &str, text: &str) -> ArtifactTextIdentity {
+    const _: () = assert!(usize::BITS <= u64::BITS);
     ArtifactTextIdentity {
         path: path.to_owned(),
         blake3: blake3_hex_text(text),
-        bytes: u64::try_from(text.len()).expect("artifact text length should fit u64"),
+        bytes: text.len() as u64,
     }
 }
 
@@ -197,7 +194,7 @@ pub fn build_closure_digest(
     let mut manifest = String::new();
     for source in matched_sources {
         writeln!(manifest, "{}:{}", source.path, blake3_hex_text(&source.text))
-            .expect("writing to string should not fail");
+            .map_err(|error| format!("format closure manifest entry: {error}"))?;
     }
     Ok(Some(blake3_hex_text(&manifest)))
 }
@@ -282,10 +279,11 @@ pub fn canonical_nix_closure_graph(text: &str) -> Result<String, String> {
     records.sort_by(|left, right| left.0.cmp(&right.0));
     let mut canonical = String::new();
     for (path, references) in records {
-        writeln!(canonical, "{path}").expect("writing to string should not fail");
-        writeln!(canonical, "{}", references.len()).expect("writing to string should not fail");
+        writeln!(canonical, "{path}").map_err(|error| format!("format closure graph path: {error}"))?;
+        writeln!(canonical, "{}", references.len())
+            .map_err(|error| format!("format closure graph reference count: {error}"))?;
         for reference in references {
-            writeln!(canonical, "{reference}").expect("writing to string should not fail");
+            writeln!(canonical, "{reference}").map_err(|error| format!("format closure graph reference: {error}"))?;
         }
     }
     Ok(canonical)

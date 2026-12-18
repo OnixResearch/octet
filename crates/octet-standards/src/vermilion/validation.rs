@@ -165,11 +165,12 @@ fn validate_environment(profile: &ProviderProfile, diagnostics: &mut Vec<Diagnos
 }
 
 pub(super) fn contract(contract: &SemanticContract) -> Vec<Diagnostic> {
+    const CONTRACT_WIDTH_BITS: u16 = 64;
     let mut diagnostics = Vec::new();
     if contract.schema_version != CONTRACT_SCHEMA
         || contract.contract_id != CONTRACT_ID
         || contract.revision.trim().is_empty()
-        || contract.width_bits != 64
+        || contract.width_bits != CONTRACT_WIDTH_BITS
         || contract.overflow_behavior != "checked"
         || contract.precondition != "value < u64::MAX"
         || contract.postcondition != "result == Some(value + 1)"

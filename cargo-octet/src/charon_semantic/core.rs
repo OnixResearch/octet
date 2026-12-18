@@ -408,7 +408,9 @@ fn analyze_inner(
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
-    let target = target_metadata(profile, translated).expect("validated target metadata must be present");
+    let Some(target) = target_metadata(profile, translated) else {
+        return Err(vec!["validated target metadata must be present".to_owned()]);
+    };
     let charon_version = snapshot.get("charon_version").and_then(Value::as_str).unwrap_or("unknown").to_owned();
     let analyzed = AnalyzedFacts {
         sources,

@@ -102,6 +102,23 @@ pub struct ArchitectureCargoEdge {
     pub target_predicate: Option<String>,
 }
 
+impl octet_architecture_ir::CanonicalJson for ArchitectureCargoEdge {
+    fn write_canonical_json(&self, writer: &mut octet_architecture_ir::CanonicalJsonWriter) {
+        let Self {
+            caller_package,
+            callee_package,
+            edge_kind,
+            target_predicate,
+        } = self;
+        writer.write_object(|object| {
+            object.field("caller_package", caller_package);
+            object.field("callee_package", callee_package);
+            object.field("edge_kind", edge_kind);
+            object.field("target_predicate", target_predicate);
+        });
+    }
+}
+
 /// Exact resolved Cargo graph supplied by the runner shell.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -433,13 +450,9 @@ let EffectClosureParent = {{
 }
 
 /// Compute the canonical identity for one Cargo graph.
-///
-/// # Panics
-///
-/// Panics only if the fixed, serializable Cargo graph projection cannot be serialized.
 #[must_use]
 pub fn architecture_cargo_graph_identity(graph: &ArchitectureCargoGraph) -> String {
-    octet_architecture_ir::canonical_identity(
+    octet_architecture_ir::canonical_json_identity(
         CARGO_GRAPH_ID_DOMAIN,
         &(
             &graph.schema_version,
@@ -452,7 +465,6 @@ pub fn architecture_cargo_graph_identity(graph: &ArchitectureCargoGraph) -> Stri
             &graph.edges,
         ),
     )
-    .expect("architecture Cargo graph identity fields must serialize")
 }
 
 /// Compute and apply project architecture policy over supplied facts.
@@ -572,7 +584,23 @@ pub fn evaluate_project_architecture(input: &ProjectArchitectureGateInput<'_>) -
         effect_closure: input.effect_closure.cloned(),
         non_claims,
     };
-    receipt.receipt_id = receipt_identity(&receipt);
+    match receipt_identity(&receipt) {
+        Ok(receipt_id) => receipt.receipt_id = receipt_id,
+        Err(error) => {
+            receipt.status = ArchitecturePhaseStatus::Blocked;
+            receipt.findings.push(new_finding(
+                "receipt-identity-serialization-error",
+                ArchitectureFindingSeverity::Policy,
+                "receipt-identity",
+                None,
+                None,
+                None,
+                None,
+                &receipt.waiver_policy_blake3,
+                &format!("project architecture receipt identity could not be serialized: {error}"),
+            ));
+        }
+    }
     receipt
 }
 
@@ -583,8 +611,12 @@ pub fn verify_project_architecture_receipt(receipt: &ProjectArchitectureReceipt)
     if receipt.schema_version != PROJECT_ARCHITECTURE_RECEIPT_SCHEMA_VERSION {
         diagnostics.push("unsupported project architecture receipt schema".to_owned());
     }
-    if receipt.receipt_id != receipt_identity(receipt) {
-        diagnostics.push("project architecture receipt identity is stale or malformed".to_owned());
+    match receipt_identity(receipt) {
+        Ok(expected) if receipt.receipt_id == expected => {}
+        Ok(_) => diagnostics.push("project architecture receipt identity is stale or malformed".to_owned()),
+        Err(error) => {
+            diagnostics.push(format!("project architecture receipt identity could not be serialized: {error}"));
+        }
     }
     verify_test_only_disposition(receipt, &mut diagnostics);
     for required in NON_CLAIMS {
@@ -2492,8 +2524,7 @@ fn finding_for_scopes(
     let source_blake3 = match sources.as_slice() {
         [] => input.waiver_policy_blake3.to_owned(),
         [source] => (*source).to_owned(),
-        _ => octet_architecture_ir::canonical_identity(SCOPE_SOURCE_ID_DOMAIN, &sources)
-            .expect("project architecture scope source identity fields must serialize"),
+        _ => octet_architecture_ir::canonical_json_identity(SCOPE_SOURCE_ID_DOMAIN, &sources),
     };
     new_finding(
         code,
@@ -2520,11 +2551,10 @@ fn new_finding(
     source_blake3: &str,
     message: &str,
 ) -> ProjectArchitectureFinding {
-    let finding_id = octet_architecture_ir::canonical_identity(
+    let finding_id = octet_architecture_ir::canonical_json_identity(
         FINDING_ID_DOMAIN,
         &(code, affected_claim, package_name, unit_id, fact_id, &source_path, source_blake3, message),
-    )
-    .expect("project architecture finding identity fields must serialize");
+    );
     ProjectArchitectureFinding {
         finding_id,
         code: code.to_owned(),
@@ -2540,11 +2570,10 @@ fn new_finding(
     }
 }
 
-fn receipt_identity(receipt: &ProjectArchitectureReceipt) -> String {
+fn receipt_identity(receipt: &ProjectArchitectureReceipt) -> Result<String, String> {
     let mut projection = receipt.clone();
     projection.receipt_id.clear();
     octet_architecture_ir::canonical_identity(RECEIPT_ID_DOMAIN, &projection)
-        .expect("project architecture receipt identity fields must serialize")
 }
 
 fn path_in_scope(path: &str, scope: &str) -> bool {
@@ -2891,7 +2920,7 @@ mod tests {
         assert_eq!(codes, BTreeSet::from(["forbidden-role-edge", "port-trait-resolution"]));
         let binding = waiver_free_policy_blake3(&fixture.policy);
         assert_eq!(open.waiver_policy_blake3, binding);
-        assert_eq!(architecture_waiver_policy_blake3(&fixture.policy), binding);
+        assert_eq!(architecture_waiver_policy_blake3(&fixture.policy).expect("waiver policy identity"), binding);
         fixture.policy.waivers = open
             .findings
             .iter()
@@ -3110,7 +3139,7 @@ mod tests {
         let mixed = fixture.evaluate(None);
         let mut reversed = mixed.clone();
         reversed.outbound_effects.reverse();
-        reversed.receipt_id = receipt_identity(&reversed);
+        reversed.receipt_id = receipt_identity(&reversed).expect("reversed receipt identity");
 
         for complete in [protected, mixed, reversed] {
             assert_eq!(complete.status, ArchitecturePhaseStatus::Clean);
@@ -3122,7 +3151,7 @@ mod tests {
                 } else {
                     missing.authorized_effect_type_ids.clear();
                 }
-                missing.receipt_id = receipt_identity(&missing);
+                missing.receipt_id = receipt_identity(&missing).expect("missing receipt identity");
                 assert_eq!(verify_project_architecture_receipt(&missing), [
                     "project architecture receipt lacks authorized-effect fact or type identities"
                 ]);
@@ -3139,7 +3168,7 @@ mod tests {
         let mut receipt = fixture.evaluate(None);
         receipt.outbound_effects[0].authority = ArchitectureEffectAuthority::Protected;
         assert!(receipt.outbound_effects[0].protected.is_none());
-        receipt.receipt_id = receipt_identity(&receipt);
+        receipt.receipt_id = receipt_identity(&receipt).expect("receipt identity");
 
         assert_eq!(verify_project_architecture_receipt(&receipt), [
             "project architecture receipt lacks authorized-effect fact or type identities"
@@ -3169,7 +3198,7 @@ mod tests {
         ] {
             let mut missing = complete.clone();
             missing.non_claims.retain(|claim| claim != required);
-            missing.receipt_id = receipt_identity(&missing);
+            missing.receipt_id = receipt_identity(&missing).expect("missing non-claim receipt identity");
             let diagnostics = verify_project_architecture_receipt(&missing);
             assert!(diagnostics.iter().any(|diagnostic| diagnostic.contains(required)));
             assert!(!diagnostics.iter().any(|diagnostic| diagnostic.contains("identity is stale")));
@@ -3750,7 +3779,8 @@ mod tests {
         fn evaluate_exported(&mut self) -> ProjectArchitectureReceipt {
             let export = serde_json::to_vec_pretty(&self.policy).expect("fixture policy exports");
             let policy_blake3 = blake3::hash(&export).to_hex().to_string();
-            let waiver_policy_blake3 = architecture_waiver_policy_blake3(&self.policy);
+            let waiver_policy_blake3 =
+                architecture_waiver_policy_blake3(&self.policy).expect("fixture waiver policy identity");
             self.ir.policy_blake3.clone_from(&waiver_policy_blake3);
             self.compiler_receipt.policy_blake3.clone_from(&waiver_policy_blake3);
             for unit in &mut self.ir.units {

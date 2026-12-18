@@ -105,7 +105,7 @@ pub(super) fn synthetic_files() -> BTreeMap<String, Vec<u8>> {
         b"# Synthetic replay input, not independently evaluated Nickel evidence.\n{}\n".to_vec(),
     );
     let policy_id = crate::evidence::artifact_blake3_hex(&files[PROJECT_ARCHITECTURE_POLICY_ARTIFACT_NAME]);
-    let waiver_policy_id = policy::architecture_waiver_policy_blake3(&policy);
+    let waiver_policy_id = policy::architecture_waiver_policy_blake3(&policy).expect("fixture waiver policy identity");
     let production = synthetic_unit(&waiver_policy_id, false);
     let test = synthetic_unit(&waiver_policy_id, true);
     let mut configuration = ir::CompilerArchitectureFact::Configuration {

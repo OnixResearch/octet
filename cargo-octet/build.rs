@@ -25,9 +25,13 @@ const EMBEDDED_DIRECTORIES: &[&str] = &[
     "vendor/sources/artifact",
 ];
 
-fn main() {
-    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir.parent().expect("cargo-octet repo root").to_path_buf();
+fn main() -> Result<(), String> {
+    let manifest_dir =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or_else(|| "missing CARGO_MANIFEST_DIR".to_owned())?);
+    let repo_root = manifest_dir
+        .parent()
+        .ok_or_else(|| format!("cargo-octet manifest dir `{}` has no parent", manifest_dir.display()))?
+        .to_path_buf();
 
     let mut files = Vec::new();
     collect_file(&repo_root.join("Cargo.toml"), Path::new("Cargo.toml"), &mut files);
@@ -47,13 +51,13 @@ fn main() {
         if *relative == "LICENSES" && !path.is_dir() {
             continue;
         }
-        collect_dir(&path, Path::new(relative), &mut files);
+        collect_dir(&path, Path::new(relative), &mut files)?;
     }
     files.sort_by(|left, right| left.0.cmp(&right.0));
 
     let mut hasher = blake3::Hasher::new();
     for (relative, absolute) in &files {
-        let bytes = fs::read(absolute).unwrap_or_else(|error| panic!("read {}: {error}", absolute.display()));
+        let bytes = fs::read(absolute).map_err(|error| format!("read {}: {error}", absolute.display()))?;
         hasher.update(relative.as_bytes());
         hasher.update(&[HASH_INPUT_SEPARATOR]);
         hasher.update(&bytes);
@@ -61,17 +65,19 @@ fn main() {
     }
     let hash = hasher.finalize().to_hex().to_string();
 
-    let out_path = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("embedded_source.rs");
+    let out_dir = env::var_os("OUT_DIR").ok_or_else(|| "missing OUT_DIR".to_owned())?;
+    let out_path = PathBuf::from(out_dir).join("embedded_source.rs");
     let mut generated = String::new();
-    writeln!(&mut generated, "pub const EMBEDDED_SOURCE_HASH: &str = {hash:?};").expect("write embedded source hash");
+    writeln!(&mut generated, "pub const EMBEDDED_SOURCE_HASH: &str = {hash:?};")
+        .map_err(|error| format!("format embedded source hash: {error}"))?;
     generated.push_str("pub const EMBEDDED_SOURCE_FILES: &[(&str, &[u8])] = &[\n");
     for (relative, absolute) in &files {
         let absolute_display = absolute.display().to_string();
         writeln!(&mut generated, "    ({relative:?}, include_bytes!({absolute_display:?}) as &[u8]),")
-            .expect("write embedded source entry");
+            .map_err(|error| format!("format embedded source entry: {error}"))?;
     }
     generated.push_str("];\n");
-    fs::write(&out_path, generated).unwrap_or_else(|error| panic!("write {}: {error}", out_path.display()));
+    fs::write(&out_path, generated).map_err(|error| format!("write {}: {error}", out_path.display()))?;
 
     println!("cargo:rerun-if-changed={}", repo_root.join("Cargo.toml").display());
     println!("cargo:rerun-if-changed={}", repo_root.join("Cargo.lock").display());
@@ -83,23 +89,25 @@ fn main() {
     for relative in EMBEDDED_DIRECTORIES {
         println!("cargo:rerun-if-changed={}", repo_root.join(relative).display());
     }
+    Ok(())
 }
 
-fn collect_dir(root: &Path, relative_root: &Path, files: &mut Vec<(String, PathBuf)>) {
-    for entry in fs::read_dir(root).unwrap_or_else(|error| panic!("read {}: {error}", root.display())) {
-        let entry = entry.unwrap_or_else(|error| panic!("dir entry under {}: {error}", root.display()));
+fn collect_dir(root: &Path, relative_root: &Path, files: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+    for entry in fs::read_dir(root).map_err(|error| format!("read {}: {error}", root.display()))? {
+        let entry = entry.map_err(|error| format!("dir entry under {}: {error}", root.display()))?;
         let entry_path = entry.path();
         let relative = relative_root.join(entry.file_name());
         if entry
             .file_type()
-            .unwrap_or_else(|error| panic!("file type for {}: {error}", entry_path.display()))
+            .map_err(|error| format!("file type for {}: {error}", entry_path.display()))?
             .is_dir()
         {
-            collect_dir(&entry_path, &relative, files);
+            collect_dir(&entry_path, &relative, files)?;
         } else {
             collect_file(&entry_path, &relative, files);
         }
     }
+    Ok(())
 }
 
 fn collect_file(path: &Path, relative: &Path, files: &mut Vec<(String, PathBuf)>) {

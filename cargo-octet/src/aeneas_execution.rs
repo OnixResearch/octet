@@ -2,7 +2,6 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::Component;
 use std::path::Path;
@@ -1046,28 +1045,30 @@ pub(crate) struct AeneasProviderPaths {
 
 /// Execute an Aeneas rail using explicit provider executable paths supplied by the shell.
 pub(crate) fn execute_aeneas_from_environment(rail: &ProofRail, source_root: &Path) -> AeneasCommandSummary {
-    let executable_paths = [
-        (CHARON_EXECUTABLE_ENV, "Charon"),
-        (AENEAS_EXECUTABLE_ENV, "Aeneas"),
-        (LEAN_EXECUTABLE_ENV, "Lean"),
-        (AENEAS_LEAN_LIBRARY_ENV, "Aeneas Lean library"),
-        (NETWORK_SANDBOX_ENV, "network sandbox"),
-    ];
-    let mut configured = Vec::new();
-    for (name, label) in executable_paths {
-        match env::var_os(name) {
-            Some(value) => configured.push(PathBuf::from(value)),
-            None => return failed_summary(format!("missing pinned Aeneas {label} executable in {name}")),
-        }
-    }
-    let [charon, aeneas, lean, aeneas_lean_library, network_sandbox] =
-        <[PathBuf; 5]>::try_from(configured).expect("every provider path is configured");
-    let provider = AeneasProviderPaths {
-        charon,
-        aeneas,
-        lean,
-        aeneas_lean_library,
-        network_sandbox,
+    let required_path = |name: &str, label: &str| {
+        env::var_os(name)
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("missing pinned Aeneas {label} executable in {name}"))
+    };
+    let provider = match (
+        required_path(CHARON_EXECUTABLE_ENV, "Charon"),
+        required_path(AENEAS_EXECUTABLE_ENV, "Aeneas"),
+        required_path(LEAN_EXECUTABLE_ENV, "Lean"),
+        required_path(AENEAS_LEAN_LIBRARY_ENV, "Aeneas Lean library"),
+        required_path(NETWORK_SANDBOX_ENV, "network sandbox"),
+    ) {
+        (Ok(charon), Ok(aeneas), Ok(lean), Ok(aeneas_lean_library), Ok(network_sandbox)) => AeneasProviderPaths {
+            charon,
+            aeneas,
+            lean,
+            aeneas_lean_library,
+            network_sandbox,
+        },
+        (Err(message), _, _, _, _)
+        | (_, Err(message), _, _, _)
+        | (_, _, Err(message), _, _)
+        | (_, _, _, Err(message), _)
+        | (_, _, _, _, Err(message)) => return failed_summary(message),
     };
     execute_aeneas_with_provider(rail, source_root, &provider)
 }
@@ -1173,8 +1174,8 @@ pub(crate) fn execute_aeneas_with_provider(
     let mut timed_out = false;
     let mut command_argv = Vec::new();
     for observation in &report.observations {
-        let _ = write!(stdout, "[{}]\n{}", observation.kind.as_str(), observation.stdout);
-        let _ = write!(stderr, "[{}]\n{}", observation.kind.as_str(), observation.stderr);
+        append_labeled_output(&mut stdout, observation.kind.as_str(), &observation.stdout);
+        append_labeled_output(&mut stderr, observation.kind.as_str(), &observation.stderr);
         stdout_original_bytes += observation.stdout_original_bytes;
         stderr_original_bytes += observation.stderr_original_bytes;
         stdout_truncated |= observation.stdout_truncated;
@@ -1185,7 +1186,10 @@ pub(crate) fn execute_aeneas_with_provider(
     let diagnostics = validate_aeneas_execution_report(&report);
     let command_succeeded = diagnostics.is_empty();
     if command_succeeded {
-        let _ = writeln!(stdout, "{AENEAS_PASS_SIGNAL} {}", theorem_path.display());
+        stdout.push_str(AENEAS_PASS_SIGNAL);
+        stdout.push(' ');
+        stdout.push_str(&theorem_path.display().to_string());
+        stdout.push('\n');
     }
     let artifacts = if command_succeeded { gates.artifacts } else { Vec::new() };
     AeneasCommandSummary {
@@ -1387,6 +1391,13 @@ fn failed_summary(diagnostic: String) -> AeneasCommandSummary {
     }
 }
 
+fn append_labeled_output(out: &mut String, label: &str, text: &str) {
+    out.push('[');
+    out.push_str(label);
+    out.push_str("]\n");
+    out.push_str(text);
+}
+
 fn deterministic_work_root(source_root: &Path, rail: &ProofRail) -> PathBuf {
     let identity = format!("{}\n{}\n{}", source_root.display(), rail.backend, rail.command_argv.join("\u{1f}"));
     let digest = blake3::hash(identity.as_bytes()).to_hex().to_string();
@@ -1394,8 +1405,8 @@ fn deterministic_work_root(source_root: &Path, rail: &ProofRail) -> PathBuf {
 }
 
 fn command_blake3(argv: &[String]) -> String {
-    let encoded = serde_json::to_vec(argv).expect("Aeneas argv must serialize");
-    blake3::hash(&encoded).to_hex().to_string()
+    let encoded = serde_json::Value::Array(argv.iter().cloned().map(serde_json::Value::String).collect()).to_string();
+    blake3::hash(encoded.as_bytes()).to_hex().to_string()
 }
 
 /// Fake Aeneas provider whose stages replay the frozen real-fixture artifacts.

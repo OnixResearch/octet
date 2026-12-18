@@ -12,7 +12,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
@@ -176,8 +175,13 @@ impl LeanBackend {
         })?;
         let file = directory.join("Check.lean");
         let result = self.execute_lean(&file, source);
-        let _ = std::fs::remove_dir_all(&directory);
-        result
+        let cleanup_error = std::fs::remove_dir_all(&directory).err();
+        match (result, cleanup_error) {
+            (Ok(()), Some(error)) => Err(BackendError {
+                message: format!("clean Lean work directory `{}`: {error}", directory.display()),
+            }),
+            (result, _) => result,
+        }
     }
 
     fn execute_lean(&self, file: &Path, source: &str) -> Result<(), BackendError> {
@@ -207,10 +211,9 @@ impl LeanBackend {
                 });
             }
             if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
+                let teardown = terminate_child(&mut child);
                 return Err(BackendError {
-                    message: format!("Lean exceeded the {} ms bounded timeout", self.timeout_ms),
+                    message: format!("Lean exceeded the {} ms bounded timeout{teardown}", self.timeout_ms),
                 });
             }
             thread::sleep(Duration::from_millis(10));
@@ -218,15 +221,42 @@ impl LeanBackend {
     }
 }
 
+fn terminate_child(child: &mut std::process::Child) -> String {
+    let mut notes = Vec::new();
+    if let Err(error) = child.kill() {
+        notes.push(format!("kill: {error}"));
+    }
+    if let Err(error) = child.wait() {
+        notes.push(format!("wait: {error}"));
+    }
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" (teardown: {})", notes.join("; "))
+    }
+}
+
 fn read_bounded_output(child: &mut std::process::Child) -> String {
     let mut bytes = Vec::new();
-    if let Some(stdout) = child.stdout.as_mut() {
-        let _ = stdout.take(4_096).read_to_end(&mut bytes);
+    let mut read_errors = Vec::new();
+    if let Some(stdout) = child.stdout.as_mut()
+        && let Err(error) = stdout.take(4_096).read_to_end(&mut bytes)
+    {
+        read_errors.push(format!("stdout read: {error}"));
     }
-    if let Some(stderr) = child.stderr.as_mut() {
-        let _ = stderr.take(4_096).read_to_end(&mut bytes);
+    if let Some(stderr) = child.stderr.as_mut()
+        && let Err(error) = stderr.take(4_096).read_to_end(&mut bytes)
+    {
+        read_errors.push(format!("stderr read: {error}"));
     }
-    String::from_utf8_lossy(&bytes).trim().to_owned()
+    let output = String::from_utf8_lossy(&bytes).trim().to_owned();
+    if read_errors.is_empty() {
+        output
+    } else if output.is_empty() {
+        read_errors.join("; ")
+    } else {
+        format!("{output} ({})", read_errors.join("; "))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -296,8 +326,7 @@ def mrCheckedNeg (a : Int) : MrResult :=
             format!(" ({} : Int)", parameters.join(" "))
         };
         let body = encode_expr(&function.body, &names);
-        writeln!(&mut source, "def {lean_name}{signature} : MrResult := {body}")
-            .expect("writing to a String cannot fail");
+        push_line(&mut source, &format!("def {lean_name}{signature} : MrResult := {body}"));
     }
     let lean_item = names.get(item).ok_or_else(|| EncodeError::Undefined(item.to_owned()))?;
     let arguments = args
@@ -317,8 +346,13 @@ def mrCheckedNeg (a : Int) : MrResult :=
         Value::Aborted(AbortKind::Overflow) => "MrResult.error MrAbort.overflow".to_owned(),
         Value::Aborted(AbortKind::DivideByZero) => "MrResult.error MrAbort.divideByZero".to_owned(),
     };
-    writeln!(&mut source, "example : {call} = {expected} := by decide").expect("writing to a String cannot fail");
+    push_line(&mut source, &format!("example : {call} = {expected} := by decide"));
     Ok(source)
+}
+
+fn push_line(out: &mut String, line: &str) {
+    out.push_str(line);
+    out.push('\n');
 }
 
 fn encode_expr(expression: &Expr, names: &BTreeMap<String, String>) -> String {

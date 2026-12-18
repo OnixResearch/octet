@@ -285,9 +285,9 @@ fn proof_bundle_entries(registry: &PolicyRegistry) -> Vec<ProofBundleEntry> {
         .iter()
         .filter(|policy| policy_is_verified(policy))
         .flat_map(|policy| {
-            policy.proof_rails.iter().enumerate().map(move |(rail_index, rail)| ProofBundleEntry {
+            policy.proof_rails.iter().zip(0_u32..).map(move |(rail, rail_index)| ProofBundleEntry {
                 policy_id: policy.policy_id.clone(),
-                rail_index: u32::try_from(rail_index).expect("proof rail index should fit u32"),
+                rail_index,
                 proof_rail: rail.clone(),
             })
         })

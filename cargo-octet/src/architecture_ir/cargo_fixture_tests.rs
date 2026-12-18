@@ -112,7 +112,8 @@ fn policy_with_mode(
         manifest_path: root.join("fixture-policy.manifest.json"),
         source_blake3: identity.clone(),
         policy_blake3: identity,
-        waiver_policy_blake3: octet_standards::project_architecture_policy::architecture_waiver_policy_blake3(&policy),
+        waiver_policy_blake3: octet_standards::project_architecture_policy::architecture_waiver_policy_blake3(&policy)
+            .expect("fixture waiver policy identity"),
         policy,
     }
 }

@@ -10,8 +10,8 @@ use serde::Serialize;
 
 use crate::checker::check_request_with_backend_and_command;
 use crate::evaluate::IrBackend;
-use crate::identity::canonical_identity;
 use crate::identity::framed_blake3;
+use crate::identity::program_identity;
 use crate::model::ArithmeticModel;
 use crate::model::Assumptions;
 use crate::model::Budget;
@@ -132,7 +132,7 @@ pub struct CaseReport {
     /// Admission identity, when admission succeeded.
     pub input_identity: String,
     /// Deterministic work units.
-    pub work_units: usize,
+    pub work_units: u64,
 }
 
 /// Integer ratio, serialized without floating point.
@@ -158,7 +158,7 @@ pub struct Metrics {
     /// Outcome counts by kind.
     pub outcome_counts: BTreeMap<String, usize>,
     /// Deterministic work units, not wall-clock time.
-    pub total_work_units: usize,
+    pub total_work_units: u64,
 }
 
 /// Deterministic experiment report.
@@ -196,7 +196,7 @@ pub fn run_cases(cases: &[CorpusCase]) -> ExperimentReport {
         ("timeout".to_owned(), 0),
         ("tool-error".to_owned(), 0),
     ]);
-    let mut total_work_units = 0usize;
+    let mut total_work_units = 0_u64;
     for case in cases {
         match check_request_with_backend_and_command(&case.request, &IrBackend, EXPERIMENT_COMMAND) {
             Ok(receipt) => {
@@ -270,11 +270,6 @@ fn outcome_label(outcome: &Outcome) -> String {
 }
 
 /// Compute and install role bindings for a request's supplied variants.
-///
-/// # Panics
-///
-/// Panics only if the fixed role-binding serialization becomes infallible-in-name-only;
-/// the serializer is total for these scalar identities.
 #[must_use]
 pub fn sealed_bindings(variants: &[Variant]) -> Vec<RoleBinding> {
     variants
@@ -282,8 +277,7 @@ pub fn sealed_bindings(variants: &[Variant]) -> Vec<RoleBinding> {
         .map(|variant| RoleBinding {
             role: variant.role,
             source_identity: framed_blake3(crate::checker::SOURCE_DOMAIN, &[variant.source_text.as_bytes()]),
-            subject_identity: canonical_identity(crate::checker::SUBJECT_DOMAIN, &variant.program)
-                .expect("subject identity serialization must be infallible"),
+            subject_identity: program_identity(crate::checker::SUBJECT_DOMAIN, &variant.program),
         })
         .collect()
 }

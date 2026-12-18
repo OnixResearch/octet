@@ -765,13 +765,13 @@ fn check_hexagonal_ports(registry: &PolicyRegistry, sources: &[SourceFile], diag
     let Some(obligations) = PortObligations::from_policy(policy) else {
         return;
     };
-    if sources.is_empty() {
+    let Some(default_source) = sources.first() else {
         return;
-    }
+    };
     if !obligations.legacy_core_owner_scope.is_empty() {
         diagnostics.push(policy_diagnostic(
             policy,
-            fallback_source(sources),
+            default_source,
             None,
             "port mechanism uses legacy `core_owner_scope` ownership",
             "replace `core_owner_scope` with `application_owner_scope` and move the port contract to the application shell",
@@ -783,8 +783,15 @@ fn check_hexagonal_ports(registry: &PolicyRegistry, sources: &[SourceFile], diag
     }
 
     for port_trait in &obligations.port_traits {
-        append_port_defined_in_application_diagnostic(policy, sources, &obligations, port_trait, diagnostics);
-        append_port_adapter_impl_diagnostic(policy, sources, &obligations, port_trait, diagnostics);
+        append_port_defined_in_application_diagnostic(
+            policy,
+            sources,
+            default_source,
+            &obligations,
+            port_trait,
+            diagnostics,
+        );
+        append_port_adapter_impl_diagnostic(policy, sources, default_source, &obligations, port_trait, diagnostics);
         append_inward_concrete_port_impl_diagnostics(policy, sources, &obligations, port_trait, diagnostics);
     }
 }
@@ -792,6 +799,7 @@ fn check_hexagonal_ports(registry: &PolicyRegistry, sources: &[SourceFile], diag
 fn append_port_defined_in_application_diagnostic(
     policy: &PolicyEntry,
     sources: &[SourceFile],
+    default_source: &SourceFile,
     obligations: &PortObligations,
     port_trait: &str,
     diagnostics: &mut Vec<Diagnostic>,
@@ -805,7 +813,7 @@ fn append_port_defined_in_application_diagnostic(
     }
     diagnostics.push(policy_diagnostic(
         policy,
-        fallback_source(sources),
+        default_source,
         None,
         &format!(
             "declared port `{port_trait}` must be defined as a trait in application scope `{}`",
@@ -818,6 +826,7 @@ fn append_port_defined_in_application_diagnostic(
 fn append_port_adapter_impl_diagnostic(
     policy: &PolicyEntry,
     sources: &[SourceFile],
+    default_source: &SourceFile,
     obligations: &PortObligations,
     port_trait: &str,
     diagnostics: &mut Vec<Diagnostic>,
@@ -837,7 +846,7 @@ fn append_port_adapter_impl_diagnostic(
     }
     diagnostics.push(policy_diagnostic(
         policy,
-        fallback_source(sources),
+        default_source,
         None,
         &format!(
             "declared port `{port_trait}` has no implementation in permitted adapter scopes [{}]",
@@ -918,18 +927,19 @@ enum LexState {
 /// literal contents are dropped, so text inside them cannot match a declaration.
 fn rust_code_lines(text: &str) -> Vec<String> {
     let chars = text.chars().collect::<Vec<_>>();
-    let mut lines = vec![String::new()];
+    let mut lines = Vec::new();
+    let mut current = String::new();
     let mut state = LexState::Code;
     let mut index = 0;
     while index < chars.len() {
         let character = chars[index];
         let next = chars.get(index + 1).copied();
         if character == '\n' {
-            lines.push(String::new());
+            lines.push(std::mem::take(&mut current));
             index += 1;
             continue;
         }
-        let line = lines.last_mut().expect("lines start non-empty");
+        let line = &mut current;
         match state {
             LexState::Code => match (character, next) {
                 ('/', Some('/')) => {
@@ -1007,6 +1017,7 @@ fn rust_code_lines(text: &str) -> Vec<String> {
         }
         index += 1;
     }
+    lines.push(current);
     lines
 }
 
@@ -1022,10 +1033,6 @@ fn raw_string_hashes(chars: &[char], index: usize) -> Option<usize> {
 
 fn scoped_sources<'a>(sources: &'a [SourceFile], scopes: &'a [String]) -> impl Iterator<Item = &'a SourceFile> {
     sources.iter().filter(move |source| scopes.iter().any(|scope| source.path.contains(scope)))
-}
-
-fn fallback_source(sources: &[SourceFile]) -> &SourceFile {
-    sources.first().expect("architecture checks require at least one source file")
 }
 
 fn check_raw_type_state_operations(

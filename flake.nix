@@ -3938,8 +3938,8 @@
                   sentinel_bin="$scratch/sentinel-bin"
                   sentinel_marker="$scratch/cargo-invoked"
                   baseline_relative="standards/self-check-warning-budget/octet-baseline.json"
-                  accepted_warning_total=4045
-                  accepted_identity_total=2846
+                  accepted_warning_total=3903
+                  accepted_identity_total=2701
                   lint_failure_exit=1
                   integration_failure_exit=2
                   sentinel_exit=99

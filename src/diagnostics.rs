@@ -24,14 +24,13 @@ pub(crate) struct CompatibilityAliasSnapshot {
 }
 
 fn help_text(meta: &LintDiagnosticMeta) -> String {
-    match meta.example_mode {
-        ExampleMode::Required => format!(
-            "Tiger Style ({}): {} Example: {}",
-            meta.principle,
-            meta.guidance,
-            meta.example_text.expect("missing required example text"),
-        ),
-        ExampleMode::None => format!("Tiger Style ({}): {}", meta.principle, meta.guidance),
+    match (meta.example_mode, meta.example_text) {
+        (ExampleMode::Required, Some(example)) => {
+            format!("Tiger Style ({}): {} Example: {}", meta.principle, meta.guidance, example)
+        }
+        (ExampleMode::Required, None) | (ExampleMode::None, _) => {
+            format!("Tiger Style ({}): {}", meta.principle, meta.guidance)
+        }
     }
 }
 
@@ -76,11 +75,8 @@ pub(crate) fn compatibility_alias_snapshots() -> Vec<CompatibilityAliasSnapshot>
         .collect()
 }
 
-pub(crate) fn diagnostic_meta(lint_name: &str) -> &'static LintDiagnosticMeta {
-    DIAGNOSTIC_METADATA
-        .iter()
-        .find(|meta| meta.lint_name == lint_name)
-        .unwrap_or_else(|| panic!("missing diagnostic metadata for lint `{lint_name}`"))
+pub(crate) fn diagnostic_meta(lint_name: &str) -> Option<&'static LintDiagnosticMeta> {
+    DIAGNOSTIC_METADATA.iter().find(|meta| meta.lint_name == lint_name)
 }
 
 pub(crate) enum LintSuggestion {
@@ -121,8 +117,10 @@ pub(crate) fn emit_tiger_style_lint(
         Some(span),
         DiagDecorator(|diag| {
             diag.primary_message(message.clone());
-            diag.help(help_text(meta));
-            diag.note(format!("see Tiger Style guide: {}", meta.guide_section));
+            if let Some(meta) = meta {
+                diag.help(help_text(meta));
+                diag.note(format!("see Tiger Style guide: {}", meta.guide_section));
+            }
         }),
     );
 }
@@ -144,8 +142,10 @@ pub(crate) fn emit_tiger_style_lint_with_notes(
         Some(span),
         DiagDecorator(|diag| {
             diag.primary_message(message.clone());
-            diag.help(help_text(meta));
-            diag.note(format!("see Tiger Style guide: {}", meta.guide_section));
+            if let Some(meta) = meta {
+                diag.help(help_text(meta));
+                diag.note(format!("see Tiger Style guide: {}", meta.guide_section));
+            }
             for note in notes {
                 diag.note(note.clone());
             }
@@ -191,9 +191,13 @@ pub(crate) fn emit_tiger_style_lint_with_suggestion(
                     diag.multipart_suggestion(message, parts, applicability);
                 }
             }
-            diag.help(help_text(meta));
+            if let Some(meta) = meta {
+                diag.help(help_text(meta));
+            }
             diag.note(format!("structured suggestion applicability: {}", applicability_label(applicability)));
-            diag.note(format!("see Tiger Style guide: {}", meta.guide_section));
+            if let Some(meta) = meta {
+                diag.note(format!("see Tiger Style guide: {}", meta.guide_section));
+            }
         }),
     );
 }

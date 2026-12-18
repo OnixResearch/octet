@@ -133,6 +133,91 @@ pub struct AdapterDeclaration {
     pub loss_bound: LossBound,
 }
 
+impl octet_architecture_ir::CanonicalJson for TraceStep {
+    fn write_canonical_json(&self, writer: &mut octet_architecture_ir::CanonicalJsonWriter) {
+        let Self { action, expected_state } = self;
+        writer.write_object(|object| {
+            object.field("action", action);
+            object.field("expected_state", expected_state);
+        });
+    }
+}
+
+impl octet_architecture_ir::CanonicalJson for Trace {
+    fn write_canonical_json(&self, writer: &mut octet_architecture_ir::CanonicalJsonWriter) {
+        let Self { trace_id, steps } = self;
+        writer.write_object(|object| {
+            object.field("trace_id", trace_id);
+            object.field("steps", steps);
+        });
+    }
+}
+
+impl octet_architecture_ir::CanonicalJson for TraceSet {
+    fn write_canonical_json(&self, writer: &mut octet_architecture_ir::CanonicalJsonWriter) {
+        let Self { format, traces } = self;
+        writer.write_object(|object| {
+            object.field("format", format);
+            object.field("traces", traces);
+        });
+    }
+}
+
+impl octet_architecture_ir::CanonicalJson for StateProjection {
+    fn write_canonical_json(&self, writer: &mut octet_architecture_ir::CanonicalJsonWriter) {
+        let Self {
+            model_states,
+            implementation_states,
+            description,
+        } = self;
+        writer.write_object(|object| {
+            object.field("model_states", model_states);
+            object.field("implementation_states", implementation_states);
+            object.field("description", description);
+        });
+    }
+}
+
+impl octet_architecture_ir::CanonicalJson for LossBound {
+    fn write_canonical_json(&self, writer: &mut octet_architecture_ir::CanonicalJsonWriter) {
+        match self {
+            Self::Exact => writer.write_str("exact"),
+            Self::Bounded { bound } => writer.write_object(|object| {
+                object.field("bounded", &BoundedLossField { bound });
+            }),
+        }
+    }
+}
+
+struct BoundedLossField<'a> {
+    bound: &'a str,
+}
+
+impl octet_architecture_ir::CanonicalJson for BoundedLossField<'_> {
+    fn write_canonical_json(&self, writer: &mut octet_architecture_ir::CanonicalJsonWriter) {
+        writer.write_object(|object| {
+            object.field("bound", self.bound);
+        });
+    }
+}
+
+impl octet_architecture_ir::CanonicalJson for AdapterDeclaration {
+    fn write_canonical_json(&self, writer: &mut octet_architecture_ir::CanonicalJsonWriter) {
+        let Self {
+            adapter_id,
+            trace_format,
+            projection,
+            loss_bound,
+        } = self;
+        writer.write_object(|object| {
+            object.field("adapter_id", adapter_id);
+            object.field("trace_format", trace_format);
+            object.field("projection", projection);
+            object.field("loss_bound", loss_bound);
+        });
+    }
+}
+
 /// Adapter identity and declared projection bound into a plan or receipt.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

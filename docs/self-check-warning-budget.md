@@ -15,11 +15,11 @@ Octet ratchets its `--workspace --lib` self-check against a reviewed set of stab
 
 ## Stored budget and qualification status
 
-The stored baseline contains **2,846 unique stable identities**, with semantic
-`baseline_hash` `b3:e5436e65a1d2b85ce5b54ae82cd1885208bef785215463e62d0966fd14798ab4`.
+The stored baseline contains **2,701 unique stable identities**, with semantic
+`baseline_hash` `b3:058f8c1500042f14b5d84b220d03b4055a1d0e0ec2b6bc8825c995463397ef9d`.
 The baseline file's BLAKE3 identity is
-`b3:577134f082f7837ed7e659484c49fe82ec4f5c2651c691b65e722ae5a5ab671e`.
-The flake expects **4,045 warning occurrences**; repeated findings can share
+`b3:bf748c3ca99e6f3d3edf0319994f669c6544cbff724e6365dae011aac668c1d6`.
+The flake expects **3,903 warning occurrences**; repeated findings can share
 one ID.
 
 These are checked-in expectations, not owner approval of new findings or a

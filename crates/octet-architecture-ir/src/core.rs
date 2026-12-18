@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use crate::identity::canonical_identity;
 use crate::identity::canonical_json;
+use crate::identity::canonical_json_identity;
 use crate::model::ArchitectureCollectionLimits;
 use crate::model::COMPILER_ARCHITECTURE_COVERAGE_SCHEMA_VERSION;
 use crate::model::COMPILER_ARCHITECTURE_IR_SCHEMA_VERSION;
@@ -37,13 +37,9 @@ const ISSUE_ID_DOMAIN: &str = "octet.compiler-architecture-ir.issue/v1";
 const RECEIPT_ID_DOMAIN: &str = "octet.compiler-architecture-ir.receipt/v1";
 
 /// Compute the canonical identity of a compilation unit.
-///
-/// # Panics
-///
-/// Panics only if the fixed, serializable identity fields cannot be serialized.
 #[must_use]
 pub fn compilation_unit_identity(unit: &CompilationUnit) -> String {
-    canonical_identity(
+    canonical_json_identity(
         UNIT_ID_DOMAIN,
         &(
             &unit.package_name,
@@ -63,17 +59,12 @@ pub fn compilation_unit_identity(unit: &CompilationUnit) -> String {
             &unit.invocation_blake3,
         ),
     )
-    .expect("compilation-unit identity fields must serialize")
 }
 
 /// Compute the canonical identity of a source span.
-///
-/// # Panics
-///
-/// Panics only if the fixed, serializable identity fields cannot be serialized.
 #[must_use]
 pub fn source_span_identity(span: &SourceSpan) -> String {
-    canonical_identity(
+    canonical_json_identity(
         SPAN_ID_DOMAIN,
         &(
             &span.origin,
@@ -84,14 +75,9 @@ pub fn source_span_identity(span: &SourceSpan) -> String {
             span.from_expansion,
         ),
     )
-    .expect("source-span identity fields must serialize")
 }
 
 /// Compute the canonical identity of a compiler architecture fact.
-///
-/// # Panics
-///
-/// Panics only if the fixed, serializable identity fields cannot be serialized.
 #[must_use]
 // One exhaustive arm per fact variant keeps every identity field list in a single
 // reviewable place; splitting the match would hide which fields each identity binds.
@@ -100,7 +86,7 @@ pub fn fact_identity(fact: &CompilerArchitectureFact) -> String {
     match fact {
         CompilerArchitectureFact::Module {
             module_path, span_id, ..
-        } => canonical_identity(FACT_ID_DOMAIN, &("module", module_path, span_id)),
+        } => canonical_json_identity(FACT_ID_DOMAIN, &("module", module_path, span_id)),
         CompilerArchitectureFact::Item {
             item_id,
             qualified_path,
@@ -110,7 +96,7 @@ pub fn fact_identity(fact: &CompilerArchitectureFact) -> String {
             signature_id,
             span_id,
             ..
-        } => canonical_identity(
+        } => canonical_json_identity(
             FACT_ID_DOMAIN,
             &("item", item_id, qualified_path, item_kind, origin_crate, visibility, signature_id, span_id),
         ),
@@ -121,14 +107,17 @@ pub fn fact_identity(fact: &CompilerArchitectureFact) -> String {
             origin_crate,
             type_kind,
             ..
-        } => canonical_identity(FACT_ID_DOMAIN, &("type", type_id, display, definition_path, origin_crate, type_kind)),
+        } => canonical_json_identity(
+            FACT_ID_DOMAIN,
+            &("type", type_id, display, definition_path, origin_crate, type_kind),
+        ),
         CompilerArchitectureFact::Trait {
             trait_id,
             qualified_path,
             origin_crate,
             span_id,
             ..
-        } => canonical_identity(FACT_ID_DOMAIN, &("trait", trait_id, qualified_path, origin_crate, span_id)),
+        } => canonical_json_identity(FACT_ID_DOMAIN, &("trait", trait_id, qualified_path, origin_crate, span_id)),
         CompilerArchitectureFact::Implementation {
             implementation_id,
             trait_id,
@@ -136,7 +125,7 @@ pub fn fact_identity(fact: &CompilerArchitectureFact) -> String {
             self_type_id,
             span_id,
             ..
-        } => canonical_identity(
+        } => canonical_json_identity(
             FACT_ID_DOMAIN,
             &("implementation", implementation_id, trait_id, trait_definition, self_type_id, span_id),
         ),
@@ -148,7 +137,7 @@ pub fn fact_identity(fact: &CompilerArchitectureFact) -> String {
             output_type_id,
             is_public,
             ..
-        } => canonical_identity(
+        } => canonical_json_identity(
             FACT_ID_DOMAIN,
             &(
                 "signature",
@@ -167,7 +156,7 @@ pub fn fact_identity(fact: &CompilerArchitectureFact) -> String {
             dispatch,
             span_id,
             ..
-        } => canonical_identity(
+        } => canonical_json_identity(
             FACT_ID_DOMAIN,
             &("call", caller_item_id, callee_item_id, resolved_definition, dispatch, span_id),
         ),
@@ -177,7 +166,7 @@ pub fn fact_identity(fact: &CompilerArchitectureFact) -> String {
             constructor_definition,
             span_id,
             ..
-        } => canonical_identity(
+        } => canonical_json_identity(
             FACT_ID_DOMAIN,
             &("constructor", caller_item_id, constructed_type_id, constructor_definition, span_id),
         ),
@@ -187,7 +176,7 @@ pub fn fact_identity(fact: &CompilerArchitectureFact) -> String {
             primitive_definition,
             span_id,
             ..
-        } => canonical_identity(
+        } => canonical_json_identity(
             FACT_ID_DOMAIN,
             &("effect", caller_item_id, capability_family, primitive_definition, span_id),
         ),
@@ -196,13 +185,16 @@ pub fn fact_identity(fact: &CompilerArchitectureFact) -> String {
             callsite_span_id,
             macro_definition,
             ..
-        } => canonical_identity(FACT_ID_DOMAIN, &("expansion", generated_span_id, callsite_span_id, macro_definition)),
+        } => canonical_json_identity(
+            FACT_ID_DOMAIN,
+            &("expansion", generated_span_id, callsite_span_id, macro_definition),
+        ),
         CompilerArchitectureFact::Configuration {
             predicate,
             active,
             span_id,
             ..
-        } => canonical_identity(FACT_ID_DOMAIN, &("configuration", predicate, active, span_id)),
+        } => canonical_json_identity(FACT_ID_DOMAIN, &("configuration", predicate, active, span_id)),
         CompilerArchitectureFact::TypeShape {
             type_id,
             definition_path,
@@ -211,7 +203,7 @@ pub fn fact_identity(fact: &CompilerArchitectureFact) -> String {
             implemented_traits,
             span_id,
             ..
-        } => canonical_identity(
+        } => canonical_json_identity(
             FACT_ID_DOMAIN,
             &(
                 "type-shape",
@@ -230,7 +222,7 @@ pub fn fact_identity(fact: &CompilerArchitectureFact) -> String {
             is_unsafe,
             span_id,
             ..
-        } => canonical_identity(
+        } => canonical_json_identity(
             FACT_ID_DOMAIN,
             &("function-safety", item_id, qualified_path, output_type_id, is_unsafe, span_id),
         ),
@@ -243,7 +235,7 @@ pub fn fact_identity(fact: &CompilerArchitectureFact) -> String {
             status,
             span_id,
             ..
-        } => canonical_identity(
+        } => canonical_json_identity(
             FACT_ID_DOMAIN,
             &(
                 "call-argument-provenance",
@@ -257,31 +249,21 @@ pub fn fact_identity(fact: &CompilerArchitectureFact) -> String {
             ),
         ),
     }
-    .expect("compiler architecture fact identity fields must serialize")
 }
 
 /// Compute the canonical identity of an unknown compiler fact.
-///
-/// # Panics
-///
-/// Panics only if the fixed, serializable identity fields cannot be serialized.
 #[must_use]
 pub fn unknown_fact_identity(unknown: &UnknownCompilerFact) -> String {
-    canonical_identity(
+    canonical_json_identity(
         UNKNOWN_ID_DOMAIN,
         &(unknown.kind, &unknown.owner_item_id, &unknown.target_identity, &unknown.span_id, &unknown.detail),
     )
-    .expect("unknown compiler fact identity fields must serialize")
 }
 
 /// Compute the canonical identity of a compiler architecture shard.
-///
-/// # Panics
-///
-/// Panics only if the fixed, serializable identity fields cannot be serialized.
 #[must_use]
 pub fn shard_identity(shard: &CompilerArchitectureShard) -> String {
-    canonical_identity(
+    canonical_json_identity(
         SHARD_ID_DOMAIN,
         &(
             &shard.schema_version,
@@ -293,7 +275,6 @@ pub fn shard_identity(shard: &CompilerArchitectureShard) -> String {
             &shard.non_claims,
         ),
     )
-    .expect("compiler architecture shard identity fields must serialize")
 }
 
 /// Normalize compiler architecture shards into coverage, an optional IR, issues, and a receipt.
@@ -1092,8 +1073,7 @@ fn validate_count_limit(
 }
 
 fn issue(code: &str, unit_id: Option<&str>, fact_id: Option<&str>, message: &str) -> CompilerArchitectureIssue {
-    let issue_id = canonical_identity(ISSUE_ID_DOMAIN, &(code, unit_id, fact_id, message))
-        .expect("compiler architecture issue identity fields must serialize");
+    let issue_id = canonical_json_identity(ISSUE_ID_DOMAIN, &(code, unit_id, fact_id, message));
     CompilerArchitectureIssue {
         schema_version: COMPILER_ARCHITECTURE_ISSUE_SCHEMA_VERSION.to_owned(),
         issue_id,
@@ -1105,13 +1085,9 @@ fn issue(code: &str, unit_id: Option<&str>, fact_id: Option<&str>, message: &str
 }
 
 /// Compute the canonical identity of a compiler coverage artifact.
-///
-/// # Panics
-///
-/// Panics only if the fixed, serializable identity fields cannot be serialized.
 #[must_use]
 pub fn coverage_identity(coverage: &CompilerArchitectureCoverage) -> String {
-    canonical_identity(
+    canonical_json_identity(
         COVERAGE_ID_DOMAIN,
         &(
             &coverage.schema_version,
@@ -1124,17 +1100,12 @@ pub fn coverage_identity(coverage: &CompilerArchitectureCoverage) -> String {
             &coverage.invalid_shard_ids,
         ),
     )
-    .expect("compiler architecture coverage identity fields must serialize")
 }
 
 /// Compute the canonical identity of a normalized compiler Architecture IR artifact.
-///
-/// # Panics
-///
-/// Panics only if the fixed, serializable identity fields cannot be serialized.
 #[must_use]
 pub fn ir_identity(ir: &CompilerArchitectureIr) -> String {
-    canonical_identity(
+    canonical_json_identity(
         IR_ID_DOMAIN,
         &(
             &ir.schema_version,
@@ -1147,17 +1118,12 @@ pub fn ir_identity(ir: &CompilerArchitectureIr) -> String {
             &ir.non_claims,
         ),
     )
-    .expect("compiler architecture IR identity fields must serialize")
 }
 
 /// Compute the canonical identity of a compiler architecture collection receipt.
-///
-/// # Panics
-///
-/// Panics only if the fixed, serializable identity fields cannot be serialized.
 #[must_use]
 pub fn receipt_identity(receipt: &CompilerArchitectureReceipt) -> String {
-    canonical_identity(
+    canonical_json_identity(
         RECEIPT_ID_DOMAIN,
         &(
             &receipt.schema_version,
@@ -1169,7 +1135,6 @@ pub fn receipt_identity(receipt: &CompilerArchitectureReceipt) -> String {
             &receipt.non_claims,
         ),
     )
-    .expect("compiler architecture receipt identity fields must serialize")
 }
 
 fn valid_blake3(value: &str) -> bool {

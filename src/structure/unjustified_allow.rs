@@ -515,14 +515,13 @@ impl LintPathSet {
                 crate::LINT_INVENTORY.iter().map(|entry| entry.name).find(|name| *name == lint_name)
             })
             .flat_map(|lint_name| {
-                let group = crate::diagnostics::diagnostic_meta(lint_name).domain_group;
-                [
-                    lint_name.to_owned(),
-                    crate::diagnostics::canonical_lint_name(lint_name),
-                    group.to_owned(),
-                ]
-                .into_iter()
-                .map(move |path| LintPath { path, lint_name })
+                let mut entries = Vec::with_capacity(3);
+                entries.push(lint_name.to_owned());
+                entries.push(crate::diagnostics::canonical_lint_name(lint_name));
+                if let Some(meta) = crate::diagnostics::diagnostic_meta(lint_name) {
+                    entries.push(meta.domain_group.to_owned());
+                }
+                entries.into_iter().map(move |path| LintPath { path, lint_name })
             })
             .collect();
         Self { paths }

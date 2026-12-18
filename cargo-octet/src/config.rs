@@ -170,7 +170,7 @@ fn load_architecture_policy(
         manifest_path: export_manifest_path,
         source_blake3: blake3::hash(&source_bytes).to_hex().to_string(),
         policy_blake3: blake3::hash(&export_bytes).to_hex().to_string(),
-        waiver_policy_blake3: architecture_waiver_policy_blake3(&policy),
+        waiver_policy_blake3: architecture_waiver_policy_blake3(&policy)?,
         policy,
     };
     selected.validate_loaded_binding()?;
@@ -389,7 +389,10 @@ cargo_check_args = ["--tests"]
         assert_eq!(selected.source_path, PathBuf::from("octet-architecture.ncl"));
         assert_eq!(selected.policy_blake3.len(), BLAKE3_HEX_LENGTH);
         assert_eq!(selected.source_blake3.len(), BLAKE3_HEX_LENGTH);
-        assert_eq!(selected.waiver_policy_blake3, architecture_waiver_policy_blake3(&selected.policy));
+        assert_eq!(
+            selected.waiver_policy_blake3,
+            architecture_waiver_policy_blake3(&selected.policy).expect("waiver policy identity")
+        );
         assert_ne!(selected.waiver_policy_blake3, selected.policy_blake3);
     }
 

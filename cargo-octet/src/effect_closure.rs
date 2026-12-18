@@ -175,6 +175,38 @@ pub struct ProviderIdentity {
     pub features: Vec<String>,
 }
 
+impl octet_architecture_ir::CanonicalJson for ProviderKind {
+    fn write_canonical_json(&self, writer: &mut octet_architecture_ir::CanonicalJsonWriter) {
+        let label = match self {
+            Self::CargoPackage => "cargo-package",
+            Self::Toolchain => "toolchain",
+            Self::Workspace => "workspace",
+        };
+        writer.write_str(label);
+    }
+}
+
+impl octet_architecture_ir::CanonicalJson for ProviderIdentity {
+    fn write_canonical_json(&self, writer: &mut octet_architecture_ir::CanonicalJsonWriter) {
+        let Self {
+            kind,
+            name,
+            version,
+            source,
+            target,
+            features,
+        } = self;
+        writer.write_object(|object| {
+            object.field("kind", kind);
+            object.field("name", name);
+            object.field("version", version);
+            object.field("source", source);
+            object.field("target", target);
+            object.field("features", features);
+        });
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct EvidenceReference {
     pub kind: String,
@@ -2960,10 +2992,13 @@ pub fn verify_receipt_identity(receipt: &EffectClosureReceipt) -> Vec<String> {
     }
     diagnostics.extend(validate_receipt_structure(receipt));
 
-    let expected = receipt_identity(receipt);
-    if receipt.receipt_identity != expected {
-        diagnostics
-            .push(format!("{DIAGNOSTIC_RECEIPT_IDENTITY}: expected `{expected}`, got `{}`", receipt.receipt_identity));
+    match receipt_identity(receipt) {
+        Ok(expected) if receipt.receipt_identity == expected => {}
+        Ok(expected) => diagnostics
+            .push(format!("{DIAGNOSTIC_RECEIPT_IDENTITY}: expected `{expected}`, got `{}`", receipt.receipt_identity)),
+        Err(error) => {
+            diagnostics.push(format!("{DIAGNOSTIC_RECEIPT_IDENTITY}: serialize receipt identity: {error}"));
+        }
     }
     let expected_status = if receipt.diagnostics.is_empty() {
         AdmissionStatus::Admitted
@@ -4303,7 +4338,7 @@ fn canonical_blake3_identity(value: &str) -> String {
 }
 
 pub fn provider_identity_blake3(provider: &ProviderIdentity) -> String {
-    let canonical = serde_json::to_vec(provider).expect("provider identity serialization is infallible");
+    let canonical = octet_architecture_ir::canonical_json_bytes(provider);
     full_hash_bytes(b"octet-effect-closure-provider/v1", &canonical)
 }
 
@@ -4343,15 +4378,30 @@ fn diagnostic(
 }
 
 pub(crate) fn finalize_receipt(mut receipt: EffectClosureReceipt) -> EffectClosureReceipt {
-    receipt.receipt_identity = receipt_identity(&receipt);
+    match receipt_identity(&receipt) {
+        Ok(identity) => receipt.receipt_identity = identity,
+        Err(error) => {
+            receipt.status = AdmissionStatus::Denied;
+            receipt.receipt_identity.clear();
+            receipt.diagnostics.push(diagnostic(
+                DIAGNOSTIC_RECEIPT_IDENTITY,
+                format!("serialize effect-closure receipt identity: {error}"),
+                None,
+                None,
+                None,
+            ));
+            receipt.diagnostics.sort();
+            receipt.diagnostics.dedup();
+        }
+    }
     receipt
 }
 
-fn receipt_identity(receipt: &EffectClosureReceipt) -> String {
+fn receipt_identity(receipt: &EffectClosureReceipt) -> Result<String, String> {
     let mut canonical = receipt.clone();
     canonical.receipt_identity.clear();
-    let bytes = serde_json::to_vec(&canonical).expect("effect-closure receipt serialization is infallible");
-    full_hash_bytes(RECEIPT_DOMAIN.as_bytes(), &bytes)
+    let bytes = serde_json::to_vec(&canonical).map_err(|error| format!("serialize effect-closure receipt: {error}"))?;
+    Ok(full_hash_bytes(RECEIPT_DOMAIN.as_bytes(), &bytes))
 }
 
 fn full_hash(input: &str) -> String {

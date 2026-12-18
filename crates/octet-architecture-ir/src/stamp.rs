@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-use crate::identity::canonical_identity;
+use crate::identity::canonical_json_identity;
 use crate::model::CompilationUnit;
 
 /// Directory, beside the collector context file, that holds one freshness stamp per expected unit.
@@ -29,13 +29,9 @@ pub fn compilation_unit_stamp_path(context_path: &Path, unit: &CompilationUnit) 
 /// The locator is every unit field except `unit_id` and the volatile policy, source, and invocation
 /// hashes, so one Cargo unit keeps one stamp file while its identity changes; the stamp content
 /// carries the current `unit_id`.
-///
-/// # Panics
-///
-/// Panics only if the fixed, serializable locator fields cannot be serialized.
 #[must_use]
 pub fn compilation_unit_stamp_name(unit: &CompilationUnit) -> String {
-    let locator = canonical_identity(
+    let locator = canonical_json_identity(
         UNIT_STAMP_DOMAIN,
         &(
             &unit.package_name,
@@ -51,7 +47,6 @@ pub fn compilation_unit_stamp_name(unit: &CompilationUnit) -> String {
             &unit.toolchain_blake3,
             &unit.collector_blake3,
         ),
-    )
-    .expect("compilation-unit stamp locator fields must serialize");
+    );
     format!("{locator}.{UNIT_STAMP_EXTENSION}")
 }

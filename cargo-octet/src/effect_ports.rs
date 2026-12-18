@@ -113,7 +113,9 @@ pub fn build_process_command_plan(input: ProcessCommandPlanInput) -> Result<Proc
         return Err(diagnostics);
     }
 
-    let executable = input.command_argv.first().expect("diagnostics reject empty argv").clone();
+    let Some(executable) = input.command_argv.first().cloned() else {
+        return Err(vec!["effect plan requires non-empty command argv".to_owned()]);
+    };
     let args = input.command_argv.iter().skip(1).cloned().collect::<Vec<_>>();
     let mut environment_allowlist = input.environment_allowlist;
     environment_allowlist.sort();

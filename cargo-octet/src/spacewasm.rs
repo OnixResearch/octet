@@ -52,7 +52,7 @@ pub(crate) fn function_abis(bytes: &[u8]) -> Result<Vec<FunctionAbi>, String> {
         abis.push(resolve(&types, index, "import", namespace, name)?);
     }
     for (name, index) in exports {
-        let ty = functions.get(index as usize).ok_or("missing exported function")?;
+        let ty = usize::try_from(index).ok().and_then(|idx| functions.get(idx)).ok_or("missing exported function")?;
         abis.push(resolve(&types, *ty, "export", "module".to_owned(), name)?);
     }
     abis.sort();
@@ -72,7 +72,8 @@ fn resolve(
     namespace: String,
     name: String,
 ) -> Result<FunctionAbi, String> {
-    let (parameters, results) = types.get(index as usize).ok_or("missing function type")?;
+    let (parameters, results) =
+        usize::try_from(index).ok().and_then(|idx| types.get(idx)).ok_or("missing function type")?;
     Ok(FunctionAbi {
         direction: direction.to_owned(),
         namespace,
@@ -135,7 +136,8 @@ fn exported_total(bytes: &[u8]) -> Result<bool, String> {
         }
     }
     Ok(total
-        .and_then(|index| globals.get(index as usize))
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|idx| globals.get(idx))
         .is_some_and(|ty| ty.mutable && ty.content_type == wasmparser::ValType::I32))
 }
 

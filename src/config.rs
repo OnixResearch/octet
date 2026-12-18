@@ -693,7 +693,7 @@ pub fn load(
 ) -> Config {
     let sections = DYLINT_TOML_SECTIONS.map(|name| {
         let section = crate::dylint_abi::config_toml(name)
-            .unwrap_or_else(|error| panic!("Could not read config section `[{name}]`: {error}"));
+            .unwrap_or_else(|error| sess.dcx().fatal(format!("Could not read config section `[{name}]`: {error}")));
         (name, section)
     });
     let (selected, notices) = prefer_octet_or_legacy_config(sections);
@@ -702,13 +702,16 @@ pub fn load(
     }
     let mut cfg = selected.map_or_else(Config::default, |(name, section)| {
         section.try_into::<Config>().unwrap_or_else(|error| {
-            panic!("Could not parse config section `[{name}]` as `{}`: {error}", std::any::type_name::<Config>())
+            sess.dcx().fatal(format!(
+                "Could not parse config section `[{name}]` as `{}`: {error}",
+                std::any::type_name::<Config>()
+            ))
         })
     });
     cfg.durability_catalog = durability_catalog.clone();
-    let profile = selected_strict_profile().unwrap_or_else(|error| panic!("{error}"));
-    octet_lint_metadata::strict_profile::boolean_api_policy().unwrap_or_else(|error| panic!("{error}"));
-    cfg.reject_broad_boolean_suppression().unwrap_or_else(|error| panic!("{error}"));
+    let profile = selected_strict_profile().unwrap_or_else(|error| sess.dcx().fatal(error));
+    octet_lint_metadata::strict_profile::boolean_api_policy().unwrap_or_else(|error| sess.dcx().fatal(error));
+    cfg.reject_broad_boolean_suppression().unwrap_or_else(|error| sess.dcx().fatal(error));
     let (mut diagnostics, applied) = cfg.resolve(profile.as_ref());
     // Scopes resolve against the same root as `source::span_in_scopes`, with
     // symlinks and `..` followed as `cargo octet` does when it validates them.
@@ -718,7 +721,7 @@ pub fn load(
     for diagnostic in diagnostics {
         sess.dcx().warn(diagnostic.message);
     }
-    applied.unwrap_or_else(|error| panic!("{error}"));
+    applied.unwrap_or_else(|error| sess.dcx().fatal(error));
     // An invalid profile fails closed: the error is reported and the durability
     // lints stay inert instead of silently accepting an unanalyzed boundary.
     if let Some(error) = cfg.resolve_durability_profile(sess, durability_catalog) {

@@ -216,9 +216,18 @@ fn finalize_evaluation(ctx: EvaluationArtifactsContext<'_>) -> CharonSemanticEva
         ))
     });
     let snapshot_identity = prefixed_identity(ctx.envelope.snapshot_text.as_bytes());
-    let projection_identity = identity_for_json(&ctx.core_output.projection);
-    let analysis_identity = identity_for_json(&ctx.core_output.analysis);
-    let comparison_identity = ctx.comparison.as_ref().map(identity_for_json);
+    let projection_identity = match identity_for_json(&ctx.core_output.projection) {
+        Ok(identity) => identity,
+        Err(error) => return failed_evaluation(error),
+    };
+    let analysis_identity = match identity_for_json(&ctx.core_output.analysis) {
+        Ok(identity) => identity,
+        Err(error) => return failed_evaluation(error),
+    };
+    let comparison_identity = match ctx.comparison.as_ref().map(identity_for_json).transpose() {
+        Ok(identity) => identity,
+        Err(error) => return failed_evaluation(error),
+    };
     let bound_profile_identity = ctx.is_consumer_workspace.then_some(ctx.profile_identity.as_str());
     let artifacts = artifact_bindings(
         &snapshot_identity,
@@ -292,14 +301,14 @@ pub(crate) fn validate_details(details: &CharonSemanticReceiptDetails, non_claim
     if details.verification_role != RECORDED_ONLY_ROLE {
         diagnostics.push("Charon semantic receipt must remain recorded_only".to_owned());
     }
-    if details.projection_identity != identity_for_json(&details.projection) {
+    if identity_for_json(&details.projection).as_deref() != Ok(details.projection_identity.as_str()) {
         diagnostics.push("Charon semantic projection identity does not match receipt details".to_owned());
     }
-    if details.analysis_identity != identity_for_json(&details.analysis) {
+    if identity_for_json(&details.analysis).as_deref() != Ok(details.analysis_identity.as_str()) {
         diagnostics.push("Charon semantic analysis identity does not match receipt details".to_owned());
     }
     match (&details.comparison, &details.comparison_identity) {
-        (Some(comparison), Some(identity)) if *identity == identity_for_json(comparison) => {}
+        (Some(comparison), Some(identity)) if identity_for_json(comparison).as_deref() == Ok(identity.as_str()) => {}
         (None, None) => {}
         _ => diagnostics.push("Charon semantic comparison identity does not match receipt details".to_owned()),
     }
@@ -466,9 +475,9 @@ fn artifact_bindings(
     artifacts
 }
 
-fn identity_for_json(value: &impl serde::Serialize) -> String {
-    let bytes = render_json(value).expect("serializing typed Charon semantic evidence must succeed");
-    prefixed_identity(bytes.as_bytes())
+fn identity_for_json(value: &impl serde::Serialize) -> Result<String, String> {
+    let bytes = render_json(value)?;
+    Ok(prefixed_identity(bytes.as_bytes()))
 }
 
 fn render_json(value: &impl serde::Serialize) -> Result<String, String> {

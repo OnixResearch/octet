@@ -109,15 +109,15 @@ pub struct DependencyIdentity {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct WorkReport {
     /// Backend evaluations performed.
-    pub evaluations: usize,
+    pub evaluations: u64,
     /// Relation checks performed.
-    pub relation_checks: usize,
+    pub relation_checks: u64,
 }
 
 impl WorkReport {
     /// Deterministic work units.
     #[must_use]
-    pub fn work_units(&self) -> usize {
+    pub fn work_units(&self) -> u64 {
         self.evaluations.saturating_add(self.relation_checks)
     }
 }
@@ -216,15 +216,13 @@ impl MergeRailReceipt {
 
     /// Compute the receipt identity over the payload with a cleared identity field.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics only if the fixed receipt payload cannot be serialized; the serializer is total for
-    /// the receipt's scalar and string fields.
-    #[must_use]
-    pub fn computed_identity(&self) -> String {
+    /// Returns an error if the receipt payload cannot be serialized as canonical JSON.
+    pub fn computed_identity(&self) -> Result<String, String> {
         let mut copy = self.clone();
         copy.receipt_identity.clear();
-        canonical_identity(RECEIPT_DOMAIN, &copy).expect("receipt identity serialization must be infallible")
+        canonical_identity(RECEIPT_DOMAIN, &copy)
     }
 }
 
@@ -263,8 +261,14 @@ pub fn validate_receipt(receipt: &MergeRailReceipt, current_input_identity: &str
     if receipt.claim_scope != CLAIM_SCOPE {
         issues.push(ReceiptIssue::new("claim_scope_mismatch", "unexpected claim scope"));
     }
-    if receipt.receipt_identity != receipt.computed_identity() {
-        issues.push(ReceiptIssue::new("receipt_identity_mismatch", "receipt payload does not match its identity"));
+    match receipt.computed_identity() {
+        Ok(expected) if receipt.receipt_identity == expected => {}
+        Ok(_) => {
+            issues.push(ReceiptIssue::new("receipt_identity_mismatch", "receipt payload does not match its identity"));
+        }
+        Err(error) => {
+            issues.push(ReceiptIssue::new("receipt_identity_serialization_error", error));
+        }
     }
     if receipt.input_identity != current_input_identity {
         issues.push(ReceiptIssue::new("stale_input", "receipt admission identity does not match the current request"));
@@ -286,7 +290,8 @@ pub fn validate_receipt(receipt: &MergeRailReceipt, current_input_identity: &str
     if receipt.work.evaluations > receipt.budget.max_evaluations {
         issues.push(ReceiptIssue::new("work_exceeds_budget", "recorded evaluations exceed the admitted budget"));
     }
-    let admitted_inputs = receipt.observables.iter().map(|observable| observable.admitted_inputs).sum::<usize>();
+    const { assert!(usize::BITS <= u64::BITS) };
+    let admitted_inputs = receipt.observables.iter().map(|observable| observable.admitted_inputs as u64).sum::<u64>();
     if receipt.work.relation_checks > admitted_inputs {
         issues.push(ReceiptIssue::new("work_mismatch", "recorded relation checks exceed admitted inputs"));
     }

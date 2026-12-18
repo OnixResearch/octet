@@ -18,16 +18,23 @@ const PARENT_DIRECTORY_SEGMENT: &str = "..";
 #[cfg(test)]
 const THRESHOLD_PERCENT_MAX: u8 = 100;
 
-pub trait FindingDomainView {
+pub trait FindingIdentityView {
     fn lint_name(&self) -> &str;
     fn group_name(&self) -> &str;
     fn stable_id(&self) -> &str;
     fn semantic_id(&self) -> &str;
+}
+
+pub trait FindingLocationView {
     fn artifact_locator(&self) -> &str;
     fn severity(&self) -> &str;
     fn line(&self) -> u32;
     fn column(&self) -> u32;
 }
+
+pub trait FindingDomainView: FindingIdentityView + FindingLocationView {}
+
+impl<T: FindingIdentityView + FindingLocationView> FindingDomainView for T {}
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct LintName(String);
@@ -326,7 +333,7 @@ mod tests {
         column: u32,
     }
 
-    impl FindingDomainView for FindingFixture {
+    impl FindingIdentityView for FindingFixture {
         fn lint_name(&self) -> &str {
             self.lint
         }
@@ -342,7 +349,9 @@ mod tests {
         fn semantic_id(&self) -> &str {
             self.semantic_id
         }
+    }
 
+    impl FindingLocationView for FindingFixture {
         fn artifact_locator(&self) -> &str {
             self.file
         }

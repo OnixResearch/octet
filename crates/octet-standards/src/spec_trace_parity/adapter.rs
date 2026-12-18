@@ -42,14 +42,9 @@ pub trait TraceAdapter {
 }
 
 /// Return the canonical BLAKE3 identity of an adapter declaration.
-///
-/// # Panics
-///
-/// Panics only if the closed adapter declaration cannot be serialized, which
-/// cannot happen for its string-only fields.
 #[must_use]
 pub fn adapter_identity(declaration: &AdapterDeclaration) -> String {
-    prefixed_identity(&serde_json::to_vec(declaration).expect("adapter declaration must serialize"))
+    prefixed_identity(&octet_architecture_ir::canonical_json_bytes(declaration))
 }
 
 /// Bind an adapter declaration to its exact identity.

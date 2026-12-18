@@ -6,7 +6,8 @@ use serde::Serialize;
 
 use crate::baseline::BaselineEvaluation;
 use crate::determinism::RunMetadata;
-use crate::domain_types::FindingDomainView;
+use crate::domain_types::FindingIdentityView;
+use crate::domain_types::FindingLocationView;
 use crate::domain_types::validate_finding_domain;
 use crate::evidence::EvidenceTier;
 
@@ -73,7 +74,7 @@ pub struct Finding {
     pub crate_name: String,
 }
 
-impl FindingDomainView for Finding {
+impl FindingIdentityView for Finding {
     fn lint_name(&self) -> &str {
         &self.lint
     }
@@ -89,7 +90,9 @@ impl FindingDomainView for Finding {
     fn semantic_id(&self) -> &str {
         &self.semantic_id
     }
+}
 
+impl FindingLocationView for Finding {
     fn artifact_locator(&self) -> &str {
         &self.file
     }

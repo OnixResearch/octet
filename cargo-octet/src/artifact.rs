@@ -307,7 +307,7 @@ pub fn run(args: &ArtifactArgs) -> Result<i32, String> {
             serde_json::to_string_pretty(&report)
                 .map_err(|error| format!("serialize artifact verification report: {error}"))?
         ),
-        OutputFormat::Sarif => unreachable!("SARIF rejected before rendering"),
+        OutputFormat::Sarif => return Err("SARIF output format is not supported by artifact verify".to_owned()),
     }
 
     Ok(if report.diagnostics.is_empty() {
@@ -1201,7 +1201,13 @@ fn validate_project_architecture_bundle(file_map: &BTreeMap<String, Vec<u8>>, di
         .map_or_default(|bytes| crate::evidence::artifact_blake3_hex(bytes));
     let observed_command = crate::evidence::artifact_blake3_hex(command);
     let observed_waiver_policy =
-        octet_standards::project_architecture_policy::architecture_waiver_policy_blake3(&policy);
+        match octet_standards::project_architecture_policy::architecture_waiver_policy_blake3(&policy) {
+            Ok(identity) => identity,
+            Err(error) => {
+                diagnostics.push(format!("compute project architecture waiver policy identity: {error}"));
+                return;
+            }
+        };
     let regenerated = octet_standards::project_architecture_gate::evaluate_project_architecture(
         &octet_standards::project_architecture_gate::ProjectArchitectureGateInput {
             policy: &policy,

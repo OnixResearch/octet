@@ -338,13 +338,13 @@ struct CanonicalProjection<'a> {
     non_claims: Vec<&'a str>,
 }
 
-fn identity(domain: &str, value: &impl Serialize) -> String {
-    let json = serde_json::to_string(value).expect("canonical identity payload serializes");
+fn identity(domain: &str, value: &impl Serialize) -> Result<String, String> {
+    let json = serde_json::to_string(value).map_err(|error| format!("serialize `{domain}` identity: {error}"))?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain.as_bytes());
     hasher.update(&[0]);
     hasher.update(json.as_bytes());
-    format!("{BLAKE3_PREFIX}{}", hasher.finalize().to_hex())
+    Ok(format!("{BLAKE3_PREFIX}{}", hasher.finalize().to_hex()))
 }
 
 fn sorted_non_claims(items: &[String]) -> Vec<&str> {
@@ -354,7 +354,7 @@ fn sorted_non_claims(items: &[String]) -> Vec<&str> {
     values
 }
 
-pub fn profile_identity(profile: &KamaciteEffectProfile) -> String {
+pub fn profile_identity(profile: &KamaciteEffectProfile) -> Result<String, String> {
     let mut dispositions = profile.ambient_dispositions.iter().collect::<Vec<_>>();
     dispositions.sort();
     let mut emissions = profile.semantic_emissions.iter().collect::<Vec<_>>();
@@ -373,7 +373,7 @@ pub fn profile_identity(profile: &KamaciteEffectProfile) -> String {
     })
 }
 
-pub fn projection_identity(projection: &KamaciteEffectSummaryProjection) -> String {
+pub fn projection_identity(projection: &KamaciteEffectSummaryProjection) -> Result<String, String> {
     let mut operations = projection.operations.iter().collect::<Vec<_>>();
     operations.sort();
     identity(PROJECTION_IDENTITY_DOMAIN, &CanonicalProjection {
@@ -388,13 +388,13 @@ pub fn projection_identity(projection: &KamaciteEffectSummaryProjection) -> Stri
     })
 }
 
-fn comparison_identity(comparison: &KamaciteEffectComparison) -> String {
+fn comparison_identity(comparison: &KamaciteEffectComparison) -> Result<String, String> {
     let mut canonical = comparison.clone();
     canonical.comparison_identity.clear();
     identity(COMPARISON_IDENTITY_DOMAIN, &canonical)
 }
 
-fn handoff_identity(handoff: &KamaciteEffectHandoff) -> String {
+fn handoff_identity(handoff: &KamaciteEffectHandoff) -> Result<String, String> {
     let mut canonical = handoff.clone();
     canonical.handoff_identity.clear();
     identity(HANDOFF_IDENTITY_DOMAIN, &canonical)
@@ -768,6 +768,10 @@ pub fn compare(
 
     rows.sort();
     rows.dedup();
+    let mapping_profile_identity =
+        resolve_identity_or_record(profile_identity(profile), DIAGNOSTIC_PROFILE_INVALID, &mut diagnostics);
+    let projection_id =
+        resolve_identity_or_record(projection_identity(projection), DIAGNOSTIC_PROJECTION_INVALID, &mut diagnostics);
     diagnostics.sort();
     diagnostics.dedup();
     let admitted_rows = rows.iter().all(|row| row.class.is_admitted());
@@ -789,9 +793,9 @@ pub fn compare(
         producer_tool_version: env!("CARGO_PKG_VERSION").to_owned(),
         profile_id: profile.profile_id.clone(),
         mapping_id: profile.mapping_id.clone(),
-        mapping_profile_identity: profile_identity(profile),
+        mapping_profile_identity,
         closure_receipt_identity: receipt.receipt_identity.clone(),
-        projection_identity: projection_identity(projection),
+        projection_identity: projection_id,
         preserves_profile_schema: projection.preserves_profile_schema.clone(),
         preserves_profile_identity: projection.preserves_profile_identity.clone(),
         effect_summary_schema: projection.kamacite_schema_version.clone(),
@@ -801,9 +805,37 @@ pub fn compare(
         non_claims,
         comparison_identity: String::new(),
     };
-    let computed = comparison_identity(&comparison);
-    comparison.comparison_identity = computed;
+    finalize_comparison_identity(&mut comparison);
     comparison
+}
+
+fn resolve_identity_or_record(
+    result: Result<String, String>,
+    code: &'static str,
+    diagnostics: &mut Vec<ComparisonDiagnostic>,
+) -> String {
+    match result {
+        Ok(id) => id,
+        Err(error) => {
+            diagnostics.push(comparison_diagnostic(ValidationIssue::new(code, error), ComparisonClass::StaleIdentity));
+            String::new()
+        }
+    }
+}
+
+fn finalize_comparison_identity(comparison: &mut KamaciteEffectComparison) {
+    match comparison_identity(comparison) {
+        Ok(computed) => comparison.comparison_identity = computed,
+        Err(error) => {
+            comparison.status = AdmissionStatus::Denied;
+            comparison.diagnostics.push(comparison_diagnostic(
+                ValidationIssue::new(DIAGNOSTIC_HANDOFF_IDENTITY, error),
+                ComparisonClass::StaleIdentity,
+            ));
+            comparison.diagnostics.sort();
+            comparison.diagnostics.dedup();
+        }
+    }
 }
 
 fn comparison_diagnostic(issue: ValidationIssue, class: ComparisonClass) -> ComparisonDiagnostic {
@@ -1153,8 +1185,7 @@ pub fn build_handoff(comparison: &KamaciteEffectComparison) -> Result<KamaciteEf
         non_claims,
         handoff_identity: String::new(),
     };
-    let computed = handoff_identity(&handoff);
-    handoff.handoff_identity = computed;
+    handoff.handoff_identity = handoff_identity(&handoff)?;
     Ok(handoff)
 }
 
@@ -1234,12 +1265,13 @@ pub fn validate_handoff(handoff: &KamaciteEffectHandoff) -> Vec<ValidationIssue>
         issues.push(ValidationIssue::new(code, "handoff non_claims must not be empty"));
     }
     issues.extend(validate_claim_boundary(&handoff.non_claims.join("\n")));
-    let expected = handoff_identity(handoff);
-    if handoff.handoff_identity != expected {
-        issues.push(ValidationIssue::new(
+    match handoff_identity(handoff) {
+        Ok(expected) if handoff.handoff_identity == expected => {}
+        Ok(expected) => issues.push(ValidationIssue::new(
             DIAGNOSTIC_HANDOFF_IDENTITY,
             format!("expected `{expected}`, got `{}`", handoff.handoff_identity),
-        ));
+        )),
+        Err(error) => issues.push(ValidationIssue::new(DIAGNOSTIC_HANDOFF_IDENTITY, error)),
     }
     issues.sort();
     issues.dedup();
@@ -1773,7 +1805,7 @@ mod tests {
         let mut reparented = handoff.clone();
         reparented.closure_receipt_identity =
             "b3:1111111111111111111111111111111111111111111111111111111111111111".to_owned();
-        reparented.handoff_identity = handoff_identity(&reparented);
+        reparented.handoff_identity = handoff_identity(&reparented).expect("reparented handoff identity");
         assert!(validate_handoff(&reparented).is_empty());
         assert_issue(&verify_handoff_against(&reparented, &comparison), DIAGNOSTIC_HANDOFF_PARENT);
     }

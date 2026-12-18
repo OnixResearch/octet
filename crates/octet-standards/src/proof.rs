@@ -303,7 +303,7 @@ pub fn validate_proof_receipt(rail: &ProofRail, sources: &[SourceFile], proof_so
 pub fn validate_proof_receipt_with_identity(
     rail: &ProofRail,
     policy_id: Option<&str>,
-    rail_index: Option<usize>,
+    rail_index: Option<u64>,
     sources: &[SourceFile],
     proof_source: &SourceFile,
 ) -> Vec<String> {
@@ -724,7 +724,7 @@ pub fn render_verus_proof_receipt_contract() -> String {
 fn validate_verus_proof_receipt(
     rail: &ProofRail,
     policy_id: Option<&str>,
-    rail_index: Option<usize>,
+    rail_index: Option<u64>,
     sources: &[SourceFile],
     proof_source: &SourceFile,
 ) -> Vec<String> {
@@ -738,19 +738,21 @@ fn validate_verus_proof_receipt(
     if let Some(expected_policy_id) = policy_id {
         push_mismatch(&mut diagnostics, FIELD_POLICY_ID, expected_policy_id, &receipt.policy_id);
     }
-    if let Some(expected_rail_index) = rail_index
-        && receipt.rail_index != expected_rail_index
-    {
-        diagnostics.push(format!(
-            "proof receipt field `{FIELD_RAIL_INDEX}` expected `{expected_rail_index}` but got `{}`",
-            receipt.rail_index
-        ));
-    }
+    let expected_rail_usize = rail_index.and_then(|expected_rail_index| {
+        let converted = usize::try_from(expected_rail_index).ok();
+        if converted != Some(receipt.rail_index) {
+            diagnostics.push(format!(
+                "proof receipt field `{FIELD_RAIL_INDEX}` expected `{expected_rail_index}` but got `{}`",
+                receipt.rail_index
+            ));
+        }
+        converted
+    });
     push_mismatch(&mut diagnostics, FIELD_BACKEND, &rail.backend, &receipt.backend);
     push_mismatch(&mut diagnostics, FIELD_PASS_SIGNAL, &rail.pass_signal, &receipt.pass_signal);
     push_mismatch(&mut diagnostics, FIELD_VERIFIER_MODE, verifier_mode(rail), &receipt.verifier_mode);
     diagnostics.extend(validate_producer_checker_identity(rail, &receipt));
-    diagnostics.extend(validate_receipt_package_lock(rail, policy_id, rail_index, sources, &receipt));
+    diagnostics.extend(validate_receipt_package_lock(rail, policy_id, expected_rail_usize, sources, &receipt));
     if !matches!(receipt.status.as_str(), PROOF_STATUS_PASSED | PROOF_STATUS_FAILED) {
         diagnostics.push(format!("proof receipt field `{FIELD_STATUS}` has unsupported status `{}`", receipt.status));
     }
@@ -1340,8 +1342,10 @@ fn check_proof_rail(
         return diagnostics;
     }
 
+    const { assert!(usize::BITS <= u64::BITS) };
+    let rail_index_u64 = rail_index as u64;
     if proof_sources.iter().any(|proof_source| {
-        validate_proof_receipt_with_identity(rail, Some(&policy.policy_id), Some(rail_index), sources, proof_source)
+        validate_proof_receipt_with_identity(rail, Some(&policy.policy_id), Some(rail_index_u64), sources, proof_source)
             .is_empty()
     }) {
         return diagnostics;
@@ -1350,7 +1354,7 @@ fn check_proof_rail(
     let first_failure = validate_proof_receipt_with_identity(
         rail,
         Some(&policy.policy_id),
-        Some(rail_index),
+        Some(rail_index_u64),
         sources,
         proof_sources[0],
     );

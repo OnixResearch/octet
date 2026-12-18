@@ -163,12 +163,11 @@ impl<'a> GateIndexes<'a> {
             } else {
                 fact_package(fact, &item_packages, &type_packages)
             };
-            let unit = observed
-                .iter()
-                .find(|unit| Some(unit.package_name.as_str()) == owner)
-                .or_else(|| observed.first())
-                .expect("production fact has an observing unit");
-            definition_units.insert(fact.fact_id(), *unit);
+            if let Some(unit) =
+                observed.iter().find(|unit| Some(unit.package_name.as_str()) == owner).or_else(|| observed.first())
+            {
+                definition_units.insert(fact.fact_id(), *unit);
+            }
         }
         let spans = ir.spans.iter().map(|span| (span.span_id.as_str(), span)).collect();
         Self {

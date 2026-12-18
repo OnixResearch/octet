@@ -525,16 +525,15 @@ impl ArchitectureCollector {
         // every unit; only definitions local to a non-library target are qualified.
         let target_qualifier = self.target_qualifier.as_deref().filter(|_| mentions_local_definition(resolved));
         let type_id = match target_qualifier {
-            None => octet_architecture_ir::canonical_identity(
+            None => octet_architecture_ir::canonical_json_identity(
                 TYPE_ID_DOMAIN,
                 &(&display, &definition_path, &origin_crate, type_kind, &self.selected.unit.source_blake3),
             ),
-            Some(target) => octet_architecture_ir::canonical_identity(
+            Some(target) => octet_architecture_ir::canonical_json_identity(
                 TYPE_ID_DOMAIN,
                 &(target, &display, &definition_path, &origin_crate, type_kind, &self.selected.unit.source_blake3),
             ),
-        }
-        .expect("compiler type identity must serialize");
+        };
         if self.type_ids.contains(&type_id) {
             return type_id;
         }
@@ -1493,11 +1492,10 @@ impl<'tcx> LateLintPass<'tcx> for ArchitectureCollector {
                         .map(|def_id| self.local_item_identity(cx, def_id.expect_local())),
                     _ => None,
                 };
-                let implementation_id = octet_architecture_ir::canonical_identity(
+                let implementation_id = octet_architecture_ir::canonical_json_identity(
                     IMPLEMENTATION_ID_DOMAIN,
                     &(&item_id, &trait_definition, &self_type_id, &self.selected.unit.source_blake3),
-                )
-                .expect("compiler implementation identity must serialize");
+                );
                 let mut fact = CompilerArchitectureFact::Implementation {
                     fact_id: String::new(),
                     implementation_id,
@@ -2407,16 +2405,15 @@ fn item_identity(
     source_blake3: &str,
 ) -> String {
     match target_qualifier {
-        None => octet_architecture_ir::canonical_identity(
+        None => octet_architecture_ir::canonical_json_identity(
             ITEM_ID_DOMAIN,
             &(package_name, qualified_path, item_kind, signature_id, source_blake3),
         ),
-        Some(target) => octet_architecture_ir::canonical_identity(
+        Some(target) => octet_architecture_ir::canonical_json_identity(
             ITEM_ID_DOMAIN,
             &(package_name, target, qualified_path, item_kind, signature_id, source_blake3),
         ),
     }
-    .expect("compiler item identity must serialize")
 }
 
 // Whether a type names a definition from the crate being compiled.
@@ -2442,8 +2439,7 @@ fn signature_shape_identity(cx: &LateContext<'_>, def_id: LocalDefId) -> String 
     let signature = cx.tcx.fn_sig(def_id).instantiate_identity().skip_normalization().skip_binder();
     let inputs = signature.inputs().iter().map(ToString::to_string).collect::<Vec<_>>();
     let output = signature.output().to_string();
-    octet_architecture_ir::canonical_identity(SIGNATURE_ID_DOMAIN, &(inputs, output))
-        .expect("compiler signature shape identity must serialize")
+    octet_architecture_ir::canonical_json_identity(SIGNATURE_ID_DOMAIN, &(inputs, output))
 }
 
 // r[impl octet.compiler_architecture_ir.body_owner_kinds]

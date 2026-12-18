@@ -141,34 +141,37 @@ fn import_targets(text: &str) -> Vec<ImportTarget> {
                 }
                 _ => pos + 1,
             },
-            Some(Mode::Multiline { percents }) => match bytes[pos] {
-                // Nickel lexes `"%…{` and `%…{` as one candidate interpolation
-                // and `"%…` as a candidate end. Interpolation needs at least the
-                // opener's `%` count, and any extra leading `%` stay literal.
-                // An end needs at least that count; a longer run is a Nickel
-                // lexical error.
-                byte @ (b'"' | b'%') => {
-                    let quote = usize::from(byte == b'"');
-                    let run = run_while(bytes, pos + quote, |byte| byte == b'%');
-                    let after = pos + quote + run;
-                    if run > 0 && bytes.get(after) == Some(&b'{') {
-                        if run >= *percents {
-                            stack.push(Mode::Code { braces: 0 });
-                        }
-                        after + 1
-                    } else {
-                        if quote == 1 && run >= *percents {
-                            stack.pop();
-                        }
-                        after
-                    }
-                }
-                _ => pos + 1,
-            },
+            Some(Mode::Multiline { percents }) => {
+                let percents = *percents;
+                advance_multiline_string(bytes, pos, percents, &mut stack)
+            }
             None => bytes.len(),
         };
     }
     targets
+}
+
+fn advance_multiline_string(bytes: &[u8], pos: usize, percents: usize, stack: &mut Vec<Mode>) -> usize {
+    // Nickel lexes `"%…{` and `%…{` as one candidate interpolation and `"%…` as a candidate end.
+    // Interpolation needs at least the opener's `%` count, and any extra leading `%` stay literal.
+    // An end needs at least that count; a longer run is a Nickel lexical error.
+    let byte = bytes[pos];
+    if byte != b'"' && byte != b'%' {
+        return pos + 1;
+    }
+    let quote = usize::from(byte == b'"');
+    let run = run_while(bytes, pos + quote, |current| current == b'%');
+    let after = pos + quote + run;
+    if run > 0 && bytes.get(after) == Some(&b'{') {
+        if run >= percents {
+            stack.push(Mode::Code { braces: 0 });
+        }
+        return after + 1;
+    }
+    if quote == 1 && run >= percents {
+        stack.pop();
+    }
+    after
 }
 
 /// Read the target after an `import` keyword ending at `pos`.

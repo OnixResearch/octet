@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -499,10 +498,9 @@ fn render_human(
     config: &OctetSeamCheckConfig,
     diagnostics: &[OctetSeamDiagnostic],
 ) -> String {
-    let mut out = String::new();
+    let mut lines = Vec::with_capacity(diagnostics.len() + corpus.skipped.len() + 1);
     for diagnostic in diagnostics {
-        let _ = writeln!(
-            out,
+        lines.push(format!(
             "{}[{}] {}/{}:{}-{}: {}",
             severity_label(diagnostic.severity),
             diagnostic.rule_id,
@@ -511,18 +509,17 @@ fn render_human(
             diagnostic.start_line,
             diagnostic.end_line,
             diagnostic.message
-        );
+        ));
     }
     for skipped in &corpus.skipped {
-        let _ = writeln!(out, "skipped {}/{}: {}", skipped.repo, skipped.path, skipped.reason);
+        lines.push(format!("skipped {}/{}: {}", skipped.repo, skipped.path, skipped.reason));
     }
     let counts = rule_counts(diagnostics)
         .iter()
         .map(|(rule, count)| format!("{rule}={count}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let _ = writeln!(
-        out,
+    lines.push(format!(
         "octet seams: {} diagnostics in {} files across {} repositories ({}); pairs={} tests={} min_tokens={}",
         diagnostics.len(),
         corpus.total_files(),
@@ -535,7 +532,9 @@ fn render_human(
             "included"
         },
         config.analysis.min_fn_tokens
-    );
+    ));
+    let mut out = lines.join("\n");
+    out.push('\n');
     out
 }
 
@@ -705,6 +704,7 @@ fn sarif_physical_location(repo: &str, path: &str, start_line: usize, end_line: 
 }
 
 fn sarif_artifact_uri(repo: &str, path: &str) -> String {
+    const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
     let raw = if repo.is_empty() {
         path.to_owned()
     } else {
@@ -715,7 +715,9 @@ fn sarif_artifact_uri(repo: &str, path: &str) -> String {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
             encoded.push(char::from(byte));
         } else {
-            let _ = write!(encoded, "%{byte:02X}");
+            encoded.push('%');
+            encoded.push(char::from(UPPER_HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(UPPER_HEX[usize::from(byte & 0x0f)]));
         }
     }
     encoded

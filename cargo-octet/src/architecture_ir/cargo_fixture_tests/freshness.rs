@@ -170,7 +170,8 @@ fn real_cargo_cached_shards_follow_cargo_freshness() {
 
     let mut revised = policy_with_mode(root, &host, false, ArchitectureMode::Inventory);
     revised.policy.capability_classifications[0].rationale.push_str(" (revised)");
-    revised.waiver_policy_blake3 = architecture_waiver_policy_blake3(&revised.policy);
+    revised.waiver_policy_blake3 =
+        architecture_waiver_policy_blake3(&revised.policy).expect("fixture waiver policy identity");
     assert_ne!(revised.waiver_policy_blake3, policy.waiver_policy_blake3);
     let policy_changed = fixture.collect("architecture run after non-waiver policy change", &revised);
     assert!(policy_changed.expected_unit_ids.is_disjoint(&first.expected_unit_ids));

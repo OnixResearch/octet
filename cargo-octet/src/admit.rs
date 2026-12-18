@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::env;
+#[cfg(test)]
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Component;
@@ -886,7 +887,7 @@ pub(crate) fn run_verification_with(
             serde_json::to_string_pretty(&report)
                 .map_err(|error| format!("serialize admission verification report: {error}"))?
         ),
-        OutputFormat::Sarif => unreachable!("SARIF is rejected by admission argument parsing"),
+        OutputFormat::Sarif => return Err("SARIF output format is not supported by admission commands".to_owned()),
     }
     Ok(if report.diagnostics.is_empty() {
         EXIT_ADMITTED
@@ -1638,60 +1639,60 @@ fn kamacite_diagnostics(status: Option<&KamaciteStatusArtifact>) -> impl Iterato
 }
 
 fn render_summary(receipt: &EffectClosureReceipt, kamacite: Option<&KamaciteBundle>) -> String {
-    let mut summary = String::new();
     let status = status_from_receipt(
         receipt,
         kamacite.map(|bundle| &bundle.comparison),
         kamacite.and_then(|bundle| bundle.handoff.as_ref()),
     );
-    let _ = writeln!(&mut summary, "Octet effect closure admission");
-    let _ = writeln!(&mut summary, "Status: {}", status.status);
-    let _ = writeln!(&mut summary, "Claim scope: {}", receipt.claim_scope);
-    let _ = writeln!(
-        &mut summary,
-        "Profile: {}\nBinding profile: {}\nJustification summary: reviewed-assumptions={}, checked-proofs={}, unresolved-obligations={}, formal-proof-promoted={}",
-        receipt.inputs.profile_id,
-        receipt.binding_profile.as_str(),
-        receipt.justification_summary.reviewed_assumptions,
-        receipt.justification_summary.checked_proofs,
-        receipt.justification_summary.unresolved_obligations,
-        receipt.justification_summary.formal_proof_promoted
-    );
-    let _ = writeln!(&mut summary, "Profile hash: {}", receipt.inputs.profile_hash);
-    let _ = writeln!(&mut summary, "Config hash: {}", receipt.inputs.config_hash);
-    let _ = writeln!(&mut summary, "Receipt identity: {}", receipt.receipt_identity);
-    let _ = writeln!(&mut summary, "Selected sources: {}", receipt.sources.len());
-    let _ = writeln!(&mut summary, "Functions: {}", receipt.nodes.len());
-    let _ = writeln!(&mut summary, "Reviewed providers: {}", receipt.providers.len());
-    let _ = writeln!(&mut summary, "Diagnostics: {}", receipt.diagnostics.len());
+    let mut lines = vec![
+        "Octet effect closure admission".to_owned(),
+        format!("Status: {}", status.status),
+        format!("Claim scope: {}", receipt.claim_scope),
+        format!(
+            "Profile: {}\nBinding profile: {}\nJustification summary: reviewed-assumptions={}, checked-proofs={}, unresolved-obligations={}, formal-proof-promoted={}",
+            receipt.inputs.profile_id,
+            receipt.binding_profile.as_str(),
+            receipt.justification_summary.reviewed_assumptions,
+            receipt.justification_summary.checked_proofs,
+            receipt.justification_summary.unresolved_obligations,
+            receipt.justification_summary.formal_proof_promoted
+        ),
+        format!("Profile hash: {}", receipt.inputs.profile_hash),
+        format!("Config hash: {}", receipt.inputs.config_hash),
+        format!("Receipt identity: {}", receipt.receipt_identity),
+        format!("Selected sources: {}", receipt.sources.len()),
+        format!("Functions: {}", receipt.nodes.len()),
+        format!("Reviewed providers: {}", receipt.providers.len()),
+        format!("Diagnostics: {}", receipt.diagnostics.len()),
+    ];
     for diagnostic in &receipt.diagnostics {
         let call_site = diagnostic.call_site_id.as_deref().unwrap_or("-");
-        let _ = writeln!(&mut summary, "- {} [{}] {}", diagnostic.code, call_site, diagnostic.message);
+        lines.push(format!("- {} [{}] {}", diagnostic.code, call_site, diagnostic.message));
     }
     if let Some(kamacite) = kamacite {
         let comparison = &kamacite.comparison;
-        let _ = writeln!(&mut summary, "Kamacite comparison: {}", status_string(comparison.status));
-        let _ = writeln!(&mut summary, "Kamacite comparison identity: {}", comparison.comparison_identity);
-        let _ = writeln!(&mut summary, "Kamacite mapping profile identity: {}", comparison.mapping_profile_identity);
-        let _ = writeln!(
-            &mut summary,
+        lines.push(format!("Kamacite comparison: {}", status_string(comparison.status)));
+        lines.push(format!("Kamacite comparison identity: {}", comparison.comparison_identity));
+        lines.push(format!("Kamacite mapping profile identity: {}", comparison.mapping_profile_identity));
+        lines.push(format!(
             "Kamacite effect summary: {}:{}",
             comparison.effect_summary_identity.domain, comparison.effect_summary_identity.hex
-        );
+        ));
         if let Some(handoff) = &kamacite.handoff {
-            let _ = writeln!(&mut summary, "Kamacite handoff identity: {}", handoff.handoff_identity);
+            lines.push(format!("Kamacite handoff identity: {}", handoff.handoff_identity));
         }
-        let _ = writeln!(&mut summary, "Kamacite comparison rows: {}", comparison.rows.len());
-        let _ = writeln!(&mut summary, "Kamacite diagnostics: {}", comparison.diagnostics.len());
+        lines.push(format!("Kamacite comparison rows: {}", comparison.rows.len()));
+        lines.push(format!("Kamacite diagnostics: {}", comparison.diagnostics.len()));
         for diagnostic in &comparison.diagnostics {
-            let _ =
-                writeln!(&mut summary, "- {} [{}] {}", diagnostic.code, diagnostic.class.as_str(), diagnostic.message);
+            lines.push(format!("- {} [{}] {}", diagnostic.code, diagnostic.class.as_str(), diagnostic.message));
         }
     }
-    let _ = writeln!(&mut summary, "Non-claims:");
+    lines.push("Non-claims:".to_owned());
     for non_claim in &receipt.non_claims {
-        let _ = writeln!(&mut summary, "- {non_claim}");
+        lines.push(format!("- {non_claim}"));
     }
+    let mut summary = lines.join("\n");
+    summary.push('\n');
     summary
 }
 
@@ -1719,7 +1720,7 @@ fn render_admission_output(
             ))
             .map_err(|error| format!("serialize admission status output: {error}"))?
         ),
-        OutputFormat::Sarif => unreachable!("SARIF is rejected by admission argument parsing"),
+        OutputFormat::Sarif => return Err("SARIF output format is not supported by admission commands".to_owned()),
     }
     eprintln!("Admission artifacts: {}", artifact_dir.display());
     Ok(())

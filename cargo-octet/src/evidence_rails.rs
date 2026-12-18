@@ -6066,7 +6066,7 @@ fn render_cli_output(receipt: &EvidenceRailReceipt, output_format: OutputFormat)
             }
         }
         OutputFormat::Json => println!("{}", render_receipt_json(receipt)?.trim_end()),
-        OutputFormat::Sarif => unreachable!("SARIF rejected before rendering"),
+        OutputFormat::Sarif => return Err("SARIF output format is not supported by evidence collect".to_owned()),
     }
     Ok(())
 }

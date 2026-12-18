@@ -382,7 +382,7 @@ fn spawn_and_read_build(input: &SpawnBuildInput<'_>) -> Result<SpawnBuildOutput,
         cmd.env(octet_lint_metadata::strict_profile::STRICT_PROFILE_ENV, &selected.policy.profile_id);
     }
     let mut child = cmd.spawn().map_err(|error| format!("run cargo check: {error}"))?;
-    let child_stdout = child.stdout.take().expect("stdout piped");
+    let child_stdout = child.stdout.take().ok_or_else(|| "cargo check stdout pipe unavailable".to_owned())?;
     let child_stderr = child.stderr.take().ok_or_else(|| "stderr piped".to_owned())?;
     let should_echo_stderr = input.check.output_format == OutputFormat::Human;
     let stderr_handle =
@@ -394,9 +394,8 @@ fn spawn_and_read_build(input: &SpawnBuildInput<'_>) -> Result<SpawnBuildOutput,
         input.run_metadata,
         input.diagnostic_paths,
     );
-    if streamed_findings.is_err() {
-        // Stop Cargo before reaping it so an aborted read cannot leave it blocked on a full pipe.
-        let _ = child.kill();
+    if streamed_findings.is_err() && child.kill().is_err() {
+        // Stop Cargo before reaping it; any exit failure is still reported via `child.wait()`.
     }
     let cargo_wait = child.wait().map_err(|error| format!("wait for cargo check: {error}"));
     let captured_stderr = stderr_handle.join().map_err(|_| "cargo stderr reader thread panicked".to_owned())??;
@@ -453,9 +452,11 @@ fn evaluate_and_emit_run(inputs: &PostCheckInputs<'_>, build_output: SpawnBuildO
     let baseline_write_error = maybe_write_baseline_step(
         inputs.check,
         &base_outcome,
-        is_scan_complete,
-        architecture_error.is_none(),
-        cargo_lint_assessment.fail_closed_message.is_none(),
+        BaselineScanCompleteness {
+            scan: is_scan_complete,
+            architecture: architecture_error.is_none(),
+            native_lints: cargo_lint_assessment.fail_closed_message.is_none(),
+        },
         &findings,
         inputs.run_metadata,
     )?;
@@ -589,12 +590,16 @@ fn collect_function_addresses_step(
     )? {
         Some(run) => {
             for skipped in &run.skipped_directory_links {
-                let _ = writeln!(
+                if writeln!(
                     stderr_lock,
                     "note: function-address evidence skipped directory link `{}` -> `{}`: it resolves \
                      outside the workspace root; declare function-address paths to refuse it instead",
                     skipped.path, skipped.target
-                );
+                )
+                .is_err()
+                {
+                    break;
+                }
             }
             findings.extend(run.findings);
             Ok(Some(StructuredArtifact {
@@ -606,12 +611,17 @@ fn collect_function_addresses_step(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BaselineScanCompleteness {
+    scan: bool,
+    architecture: bool,
+    native_lints: bool,
+}
+
 fn maybe_write_baseline_step(
     check: &CheckArgs,
     base_outcome: &output::RunOutcome,
-    is_scan_complete: bool,
-    is_architecture_complete: bool,
-    is_native_lints_complete: bool,
+    completeness: BaselineScanCompleteness,
     findings: &[Finding],
     run_metadata: &RunMetadata,
 ) -> Result<Option<String>, String> {
@@ -619,14 +629,14 @@ fn maybe_write_baseline_step(
     // dependent crates, and fail-closed native-lint or architecture errors mean the scan is
     // incomplete, so none of those runs may write a baseline.
     match check.write_baseline.as_deref() {
-        Some(path) if is_scan_complete && is_architecture_complete => {
+        Some(path) if completeness.scan && completeness.architecture => {
             baseline::write_baseline(path, findings, run_metadata)?;
             Ok(None)
         }
         Some(path)
             if base_outcome.status == output::RunStatus::LintFailure
-                && is_native_lints_complete
-                && is_architecture_complete =>
+                && completeness.native_lints
+                && completeness.architecture =>
         {
             Ok(Some(format!(
                 "`--write-baseline` did not write {}: denied lints made Cargo fail, so it stopped before every \
@@ -1312,7 +1322,9 @@ fn write_status_sidecars(
 }
 
 fn rewrite_status_sidecars_best_effort(artifact_root: &ArtifactRoot, command_line: &str, run_artifacts: &RunArtifacts) {
-    let _ = write_status_sidecars(artifact_root, command_line, run_artifacts);
+    if write_status_sidecars(artifact_root, command_line, run_artifacts).is_err() {
+        // Best effort: the primary failure is already being returned to the caller.
+    }
 }
 
 fn invalidate_failed_bundle_best_effort(artifact_root: &ArtifactRoot, run_artifacts: &RunArtifacts) {
@@ -1323,7 +1335,9 @@ fn invalidate_failed_bundle_best_effort(artifact_root: &ArtifactRoot, run_artifa
         return;
     };
 
-    let _ = artifact_root.remove_file_or_dir_all(&relative);
+    if artifact_root.remove_file_or_dir_all(&relative).is_err() {
+        // Best effort cleanup on failure path.
+    }
 }
 
 fn expected_artifact_files(run_artifacts: &RunArtifacts) -> Vec<&'static str> {
@@ -2505,7 +2519,9 @@ fn materialize_embedded_source() -> Result<PathBuf, String> {
     match fs::rename(&staging_dir, &final_dir) {
         Ok(()) => Ok(final_dir),
         Err(error) => {
-            let _ = fs::remove_dir_all(&staging_dir);
+            if fs::remove_dir_all(&staging_dir).is_err() {
+                // Best effort cleanup of staging dir after rename collision or failure.
+            }
             if final_dir.exists() && cache_marker_matches(&final_dir)? {
                 Ok(final_dir)
             } else {

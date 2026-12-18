@@ -148,7 +148,7 @@ fn lean_backend_rejects_cycles_before_invoking_lean() {
     }));
 }
 
-fn identical_request(output: &octet_merge_rail::frontend::FrontendOutput, max_cases: usize) -> MergeRequest {
+fn identical_request(output: &octet_merge_rail::frontend::FrontendOutput, max_cases: u64) -> MergeRequest {
     let variants = Role::ALL.iter().map(|role| output.clone().into_variant(*role)).collect::<Vec<Variant>>();
     let bindings = Role::ALL.iter().map(|role| output.binding(*role)).collect::<Vec<_>>();
     MergeRequest {

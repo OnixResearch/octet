@@ -126,13 +126,15 @@ pub(crate) fn fixture_inventory_specs(
     family: SupplementFamilyArg,
     scope: SupplementScopeArg,
 ) -> Result<&'static [SupplementFixtureSpec], String> {
-    validate_fixture_inventory_scope(family, scope)?;
-    Ok(match (family, scope) {
-        (SupplementFamilyArg::Hir, SupplementScopeArg::RustcHirFixtureSpike) => RUSTC_HIR_SPIKE_FIXTURES,
-        (SupplementFamilyArg::Thir, SupplementScopeArg::RustcThirFixtureSpike) => RUSTC_THIR_SPIKE_FIXTURES,
-        (SupplementFamilyArg::Mir, SupplementScopeArg::RustcMirFixtureSpike) => RUSTC_MIR_SPIKE_FIXTURES,
-        _ => unreachable!("scope validated above"),
-    })
+    match (family, scope) {
+        (SupplementFamilyArg::Hir, SupplementScopeArg::RustcHirFixtureSpike) => Ok(RUSTC_HIR_SPIKE_FIXTURES),
+        (SupplementFamilyArg::Thir, SupplementScopeArg::RustcThirFixtureSpike) => Ok(RUSTC_THIR_SPIKE_FIXTURES),
+        (SupplementFamilyArg::Mir, SupplementScopeArg::RustcMirFixtureSpike) => Ok(RUSTC_MIR_SPIKE_FIXTURES),
+        _ => {
+            validate_fixture_inventory_scope(family, scope)?;
+            Err("unsupported object supplement fixture scope".to_owned())
+        }
+    }
 }
 
 pub(crate) fn parse_supplement_fixture_shape(

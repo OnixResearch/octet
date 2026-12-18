@@ -470,18 +470,17 @@ pub fn validate_project_architecture_policy(
 /// export-byte identity changes whenever a waiver is added; this identity stays
 /// fixed across waiver edits and changes when any other policy field changes.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics only if the typed policy cannot be serialized, which its plain-data
-/// fields rule out.
-#[must_use]
-pub fn architecture_waiver_policy_blake3(policy: &ProjectArchitecturePolicy) -> String {
+/// Returns an error if the typed policy cannot be serialized as canonical JSON.
+pub fn architecture_waiver_policy_blake3(policy: &ProjectArchitecturePolicy) -> Result<String, String> {
     let binding = ProjectArchitecturePolicy {
         waivers: Vec::new(),
         ..policy.clone()
     };
-    let bytes = serde_json::to_vec(&binding).expect("typed project architecture policy must serialize as JSON");
-    blake3::hash(&bytes).to_hex().to_string()
+    let bytes = serde_json::to_vec(&binding)
+        .map_err(|error| format!("serialize project architecture policy for waiver identity: {error}"))?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
 /// Validate one waiver against one current finding identity.

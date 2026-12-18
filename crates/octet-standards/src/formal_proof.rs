@@ -40,13 +40,6 @@ const VACUOUS_THEOREM_IDENTIFIER: &str = "True";
 const FORBIDDEN_THEOREM_DECLARATIONS: &[&str] = &["admit", "sorry"];
 const AENEAS_PROVIDER_PROFILE_JSON: &str =
     include_str!("../../../standards/proof-rails/aeneas-lean/generated/profile.json");
-const REQUIRED_AENEAS_FIELDS: &[&str] = &[
-    "aeneas_release",
-    "charon_revision",
-    "ocaml_toolchain",
-    "lean_toolchain",
-    "aeneas_lean_library",
-];
 
 /// Provider-neutral status for one formal-proof execution.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1483,20 +1476,14 @@ fn aeneas_root_source_artifact(chain: &AeneasStageChain) -> Option<&AeneasStageA
 #[must_use]
 pub fn validate_aeneas_lean_payload(payload: &AeneasLeanProofPayload) -> Vec<String> {
     let mut diagnostics = validate_aeneas_stage_chain(&payload.stage_chain);
-    for field in REQUIRED_AENEAS_FIELDS {
-        let value = match *field {
-            "aeneas_release" => &payload.aeneas_release,
-            "charon_revision" => &payload.charon_revision,
-            "ocaml_toolchain" => &payload.ocaml_toolchain,
-            "lean_toolchain" => &payload.lean_toolchain,
-            "aeneas_lean_library" => &payload.aeneas_lean_library,
-            "target_triple" => &payload.extraction_policy.target_triple,
-            "mir_start_stage" => &payload.extraction_policy.mir_start_stage,
-            "drop_policy" => &payload.extraction_policy.drop_policy,
-            "start_from" => &payload.extraction_policy.start_from,
-            "serialization_format" => &payload.extraction_policy.serialization_format,
-            _ => unreachable!("required Aeneas field list contains an unknown field"),
-        };
+    let required_fields = [
+        ("aeneas_release", payload.aeneas_release.as_str()),
+        ("charon_revision", payload.charon_revision.as_str()),
+        ("ocaml_toolchain", payload.ocaml_toolchain.as_str()),
+        ("lean_toolchain", payload.lean_toolchain.as_str()),
+        ("aeneas_lean_library", payload.aeneas_lean_library.as_str()),
+    ];
+    for (field, value) in required_fields {
         push_non_empty(&mut diagnostics, field, value);
     }
     push_non_empty_strings(&mut diagnostics, "checked_source_surface", &payload.checked_source_surface);

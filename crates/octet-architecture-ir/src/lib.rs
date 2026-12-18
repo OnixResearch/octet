@@ -3,6 +3,7 @@
 mod contract;
 mod core;
 mod identity;
+mod json;
 mod membership;
 mod model;
 mod roles;
@@ -23,8 +24,14 @@ pub use core::verify_ir_unit_bindings;
 pub use core::verify_observation_set;
 
 pub use contract::render_nickel_contract;
+pub use identity::CanonicalJson;
+pub use identity::CanonicalJsonArray;
+pub use identity::CanonicalJsonObject;
+pub use identity::CanonicalJsonWriter;
 pub use identity::canonical_identity;
 pub use identity::canonical_json;
+pub use identity::canonical_json_bytes;
+pub use identity::canonical_json_identity;
 pub use identity::framed_blake3;
 pub use membership::verify_ir_unit_memberships;
 pub use model::*;

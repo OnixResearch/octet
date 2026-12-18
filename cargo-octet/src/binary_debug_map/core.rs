@@ -346,11 +346,12 @@ fn align4(value: usize) -> Option<usize> {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
+    const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
 
     let mut rendered = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        let _ = write!(&mut rendered, "{byte:02x}");
+    for &byte in bytes {
+        rendered.push(char::from(LOWER_HEX[usize::from(byte >> 4)]));
+        rendered.push(char::from(LOWER_HEX[usize::from(byte & 0x0f)]));
     }
     rendered
 }
@@ -430,26 +431,8 @@ fn collect_units(
                     Some(file) => file_path(dwarf, &unit, file, header)?,
                     None => None,
                 };
-                let path = match raw_path {
-                    Some(raw) => match normalize_source_path(&raw, comp_dir.as_deref(), input.profile) {
-                        PathOutcome::Admitted(path) => Some(path),
-                        PathOutcome::Excluded => None,
-                        PathOutcome::Failed(failure) => {
-                            if failure.code == RESOURCE_LIMIT_ISSUE {
-                                return Err(failure);
-                            }
-                            let severity = severity_for(input.profile, failure.code, false);
-                            facts.findings.push(BinaryDebugMapFinding {
-                                issue_code: failure.code.to_owned(),
-                                severity,
-                                message: failure.message,
-                                address: Some(row.address()),
-                            });
-                            None
-                        }
-                    },
-                    None => None,
-                };
+                let path =
+                    resolve_line_path(raw_path.as_deref(), comp_dir.as_deref(), row.address(), input.profile, facts)?;
                 line_points.push(LinePoint {
                     address: row.address(),
                     path,
@@ -465,6 +448,35 @@ fn collect_units(
         collect_subprograms(dwarf, &unit, &line_points, symbols, facts, input, &mut range_count, &mut symbol_count)?;
     }
     Ok(())
+}
+
+fn resolve_line_path(
+    raw_path: Option<&str>,
+    comp_dir: Option<&str>,
+    address: u64,
+    profile: &Profile,
+    facts: &mut Facts,
+) -> Result<Option<String>, CoreFailure> {
+    let Some(raw) = raw_path else {
+        return Ok(None);
+    };
+    match normalize_source_path(raw, comp_dir, profile) {
+        PathOutcome::Admitted(path) => Ok(Some(path)),
+        PathOutcome::Excluded => Ok(None),
+        PathOutcome::Failed(failure) => {
+            if failure.code == RESOURCE_LIMIT_ISSUE {
+                return Err(failure);
+            }
+            let severity = severity_for(profile, failure.code, false);
+            facts.findings.push(BinaryDebugMapFinding {
+                issue_code: failure.code.to_owned(),
+                severity,
+                message: failure.message,
+                address: Some(address),
+            });
+            Ok(None)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

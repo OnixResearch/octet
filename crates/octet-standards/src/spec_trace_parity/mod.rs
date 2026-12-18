@@ -171,12 +171,7 @@ pub fn is_b3(value: &str) -> bool {
 }
 
 /// Return the canonical BLAKE3 identity of a trace set.
-///
-/// # Panics
-///
-/// Panics only if the closed trace-set type cannot be serialized, which cannot
-/// happen for its string-only fields.
 #[must_use]
 pub fn trace_set_identity(trace_set: &TraceSet) -> String {
-    prefixed_identity(&serde_json::to_vec(trace_set).expect("trace set must serialize"))
+    prefixed_identity(&octet_architecture_ir::canonical_json_bytes(trace_set))
 }

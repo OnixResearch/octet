@@ -546,7 +546,9 @@ fn run_corpus_contract(output_format: OutputFormat) -> Result<i32, String> {
     match output_format {
         OutputFormat::Human => print_corpus_contract_human(&report),
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?),
-        OutputFormat::Sarif => unreachable!("SARIF rejected above"),
+        OutputFormat::Sarif => {
+            return Err("object corpus contract does not support SARIF output; use human or json".to_owned());
+        }
     }
     Ok(0)
 }
@@ -564,7 +566,9 @@ fn run_supplement_fixtures(
     match output_format {
         OutputFormat::Human => print_hir_fixture_inventory_human(&report),
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?),
-        OutputFormat::Sarif => unreachable!("SARIF rejected above"),
+        OutputFormat::Sarif => {
+            return Err("object supplement fixtures does not support SARIF output; use human or json".to_owned());
+        }
     }
     Ok(0)
 }
@@ -710,7 +714,7 @@ fn run_supplement_check(
     if current.is_empty() {
         return Err("no functions matched supplement check selection".to_owned());
     }
-    let comparisons = supplement_comparisons(&expected, &current);
+    let comparisons = supplement_comparisons(&expected, &current)?;
     let status = if comparisons.iter().all(|comparison| comparison.status == "match") {
         "pass"
     } else {
@@ -1215,7 +1219,7 @@ fn supplement_entry_key(value: &serde_json::Value) -> SupplementEntryKey {
 fn supplement_comparisons(
     expected: &[serde_json::Value],
     current: &[FunctionObjectSupplementV1],
-) -> Vec<SupplementComparison> {
+) -> Result<Vec<SupplementComparison>, String> {
     let mut comparisons = vec![SupplementComparison {
         supplement: None,
         field: "supplement_count",
@@ -1225,8 +1229,12 @@ fn supplement_comparisons(
     }];
     let mut unpaired_current = current
         .iter()
-        .map(|supplement| Some(serde_json::to_value(supplement).expect("serialize current supplement")))
-        .collect::<Vec<_>>();
+        .map(|supplement| {
+            serde_json::to_value(supplement)
+                .map(Some)
+                .map_err(|error| format!("serialize current supplement: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut paired_current = expected
         .iter()
         .map(|entry| {
@@ -1248,7 +1256,7 @@ fn supplement_comparisons(
     for current_entry in leftover_current {
         comparisons.extend(supplement_entry_comparisons(&serde_json::Value::Null, &current_entry));
     }
-    comparisons
+    Ok(comparisons)
 }
 
 fn supplement_entry_comparisons(
@@ -1310,7 +1318,9 @@ fn print_supplement_emit_report(report: &serde_json::Value, output_format: Outpu
             println!("claims_semantic_equivalence=false");
         }
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(report).map_err(|error| error.to_string())?),
-        OutputFormat::Sarif => unreachable!("SARIF rejected before supplement emit output"),
+        OutputFormat::Sarif => {
+            return Err("object supplement emit does not support SARIF output; use human or json".to_owned());
+        }
     }
     Ok(())
 }
@@ -1336,7 +1346,9 @@ fn print_supplement_check_report(report: &SupplementCheckReport, output_format: 
             println!("claims_semantic_equivalence={}", report.boundary.claims_semantic_equivalence);
         }
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(report).map_err(|error| error.to_string())?),
-        OutputFormat::Sarif => unreachable!("SARIF rejected before supplement check output"),
+        OutputFormat::Sarif => {
+            return Err("object supplement check does not support SARIF output; use human or json".to_owned());
+        }
     }
     Ok(())
 }
@@ -2920,7 +2932,8 @@ mod tests {
         let mut expected = serde_json::to_value(&current).expect("serialize expected supplement");
         expected["rustc_version"] = serde_json::json!("different-rustc");
 
-        let comparisons = supplement_comparisons(std::slice::from_ref(&expected), std::slice::from_ref(&current));
+        let comparisons = supplement_comparisons(std::slice::from_ref(&expected), std::slice::from_ref(&current))
+            .expect("serialize current supplement");
         let rustc = comparisons
             .iter()
             .find(|comparison| comparison.field == "rustc_version")
@@ -2947,7 +2960,8 @@ mod tests {
         expected["observation_hash"] = serde_json::json!("b3:tampered");
         expected["extraction_caveats"][0]["detail"] = serde_json::json!("tampered caveat");
 
-        let comparisons = supplement_comparisons(std::slice::from_ref(&expected), std::slice::from_ref(&current));
+        let comparisons = supplement_comparisons(std::slice::from_ref(&expected), std::slice::from_ref(&current))
+            .expect("serialize current supplement");
         for field in [
             "source_path",
             "function_name",

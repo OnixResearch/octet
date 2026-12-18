@@ -127,12 +127,11 @@ fn apply_boolean_guard_scheduling(sess: &rustc_session::Session, cfg: &Config) {
     }
 }
 
-fn lint_id_for_name(lint_name: &str) -> rustc_lint::LintId {
-    let entry = LINT_INVENTORY
+fn lint_id_for_name(lint_name: &str) -> Option<rustc_lint::LintId> {
+    LINT_INVENTORY
         .iter()
         .find(|lint| lint.name == lint_name)
-        .unwrap_or_else(|| panic!("missing lint inventory entry for `{lint_name}`"));
-    rustc_lint::LintId::of(entry.lint)
+        .map(|entry| rustc_lint::LintId::of(entry.lint))
 }
 
 /// Command-line lint options that would keep a selected strict-profile floor
@@ -158,7 +157,7 @@ fn profile_floor_weakenings(
     });
     let floor = cfg
         .profile_floor_lints()
-        .map(|lint_name| (lint_name, lint_id_for_name(lint_name)))
+        .filter_map(|lint_name| lint_id_for_name(lint_name).map(|id| (lint_name, id)))
         .collect::<Vec<_>>();
     let force_warned = lint_opts
         .iter()
@@ -201,7 +200,7 @@ fn register_domain_groups(lint_store: &mut rustc_lint::LintStore, cfg: &Config) 
             .lint_names
             .into_iter()
             .filter(|lint_name| !cfg.lint_is_disabled(lint_name))
-            .map(lint_id_for_name)
+            .filter_map(lint_id_for_name)
             .collect::<Vec<_>>();
         if lint_ids.is_empty() {
             continue;
@@ -790,7 +789,8 @@ mod tests {
         LINT_INVENTORY
             .iter()
             .map(|lint| {
-                let meta = diagnostics::diagnostic_meta(lint.name);
+                let meta = diagnostics::diagnostic_meta(lint.name)
+                    .unwrap_or_else(|| panic!("missing diagnostic metadata for `{}`", lint.name));
                 ExpectedLintDoc {
                     name: lint.name.to_owned(),
                     domain: domain_label(meta.domain_group),
@@ -1156,7 +1156,8 @@ mod tests {
     #[test]
     fn lint_metadata_default_levels_match_registered_lints() {
         for lint in LINT_INVENTORY {
-            let meta = diagnostics::diagnostic_meta(lint.name);
+            let meta = diagnostics::diagnostic_meta(lint.name)
+                .unwrap_or_else(|| panic!("missing diagnostic metadata for `{}`", lint.name));
             assert_eq!(
                 meta.default_level,
                 default_level_name(lint.lint.default_level),
@@ -1413,7 +1414,7 @@ mod tests {
         diagnostics::lint_names_for_group(group_name)
             .into_iter()
             .filter(|lint_name| !cfg.lint_is_disabled(lint_name))
-            .map(lint_id_for_name)
+            .filter_map(lint_id_for_name)
             .collect()
     }
 
@@ -1970,7 +1971,8 @@ mod tests {
                     inventory_names().contains(&lint_name),
                     "indexable lint `{lint_name}` must be registered in LINT_INVENTORY"
                 );
-                let meta = diagnostics::diagnostic_meta(lint_name);
+                let meta = diagnostics::diagnostic_meta(lint_name)
+                    .unwrap_or_else(|| panic!("missing diagnostic metadata for `{lint_name}`"));
                 assert_eq!(meta.lint_name, lint_name);
                 assert!(
                     diagnostics::GROUP_NAMES.contains(&meta.domain_group),

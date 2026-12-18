@@ -10,6 +10,8 @@ use crate::evaluate::IrBackend;
 use crate::evaluate::ResolvedProgram;
 use crate::identity::canonical_identity;
 use crate::identity::framed_blake3;
+use crate::identity::function_identity;
+use crate::identity::program_identity;
 use crate::model::Budget;
 use crate::model::Counterexample;
 use crate::model::CounterexampleClass;
@@ -96,7 +98,7 @@ struct AdmissionPayload<'a> {
 /// Returns [`AdmissionError`] when the request is structurally malformed.
 pub fn admission_identity(request: &MergeRequest) -> Result<String, AdmissionError> {
     let admitted = admit(request)?;
-    Ok(admitted.identity())
+    admitted.identity()
 }
 
 /// Check a request with the built-in deterministic scalar backend.
@@ -134,6 +136,7 @@ pub fn check_request_with_backend_and_command(
         return Err(AdmissionError::new("invalid-command", "command must be non-empty"));
     }
     let admitted = admit(request)?;
+    let input_identity = admitted.identity()?;
     let evidence = run_check(&admitted, backend);
     let mut receipt = crate::receipt::MergeRailReceipt::new(
         &admitted.assumptions,
@@ -143,10 +146,11 @@ pub fn check_request_with_backend_and_command(
         admitted.provenance.as_ref(),
         &backend.identity(),
         command,
-        admitted.identity(),
+        input_identity,
         evidence,
     );
-    receipt.receipt_identity = receipt.computed_identity();
+    receipt.receipt_identity =
+        receipt.computed_identity().map_err(|detail| AdmissionError::new("serialization-error", detail))?;
     Ok(receipt)
 }
 
@@ -299,7 +303,7 @@ fn admit(request: &MergeRequest) -> Result<Admitted, AdmissionError> {
 }
 
 impl Admitted {
-    fn identity(&self) -> String {
+    fn identity(&self) -> Result<String, AdmissionError> {
         let payload = AdmissionPayload {
             profile_id: crate::PROFILE_ID,
             profile_version: crate::PROFILE_VERSION,
@@ -312,7 +316,8 @@ impl Admitted {
             budget: &self.budget,
             provenance: &self.provenance,
         };
-        canonical_identity(ADMISSION_DOMAIN, &payload).expect("admission identity serialization must be infallible")
+        canonical_identity(ADMISSION_DOMAIN, &payload)
+            .map_err(|detail| AdmissionError::new("serialization-error", detail))
     }
 }
 
@@ -330,16 +335,30 @@ pub(crate) struct CheckEvidence {
 )]
 fn run_check(admitted: &Admitted, backend: &dyn Backend) -> CheckEvidence {
     let roles = computed_role_identities(admitted);
-    let mut observable_identities = admitted
-        .observables
-        .iter()
-        .map(|observable| ObservableIdentity {
+    let mut observable_identities = Vec::with_capacity(admitted.observables.len());
+    for observable in &admitted.observables {
+        let domain_id = match domain_identity(observable) {
+            Ok(id) => id,
+            Err(detail) => {
+                return CheckEvidence {
+                    roles,
+                    observables: observable_identities,
+                    dependencies: Vec::new(),
+                    outcome: Outcome::ToolError {
+                        backend: backend.identity().id,
+                        message: detail,
+                    },
+                    work: WorkReport::default(),
+                };
+            }
+        };
+        observable_identities.push(ObservableIdentity {
             logical: observable.logical.clone(),
             arity: observable.arity,
             admitted_inputs: 0,
-            domain_identity: domain_identity(observable),
-        })
-        .collect::<Vec<_>>();
+            domain_identity: domain_id,
+        });
+    }
     let dependencies = Vec::new();
     let work = WorkReport::default();
     let stop = |observable_identities: Vec<ObservableIdentity>,
@@ -528,38 +547,34 @@ fn run_check(admitted: &Admitted, backend: &dyn Backend) -> CheckEvidence {
     let dependency_set = dependency_set.unwrap_or_default();
     let mut dependency_identities = Vec::with_capacity(dependency_set.len());
     for logical in &dependency_set {
-        let mut identity: Option<String> = None;
-        for role in Role::ALL {
+        let base_function = &resolved[&Role::Base][logical];
+        let base_identity = function_identity(FUNCTION_DOMAIN, base_function);
+        for role in [Role::A, Role::B, Role::Merge] {
             let function = &resolved[&role][logical];
-            let current = canonical_identity(FUNCTION_DOMAIN, function)
-                .expect("function identity serialization must be infallible");
-            if let Some(expected) = &identity {
-                if expected != &current {
-                    return stop(
-                        observable_identities,
-                        dependencies,
-                        Outcome::Unsupported {
-                            reason: UnsupportedReason::ChangedDependency,
-                            detail: format!(
-                                "dependency `{logical}` has a different semantic identity in role `{}`",
-                                role.as_str()
-                            ),
-                        },
-                        work,
-                    );
-                }
-            } else {
-                identity = Some(current);
+            let current = function_identity(FUNCTION_DOMAIN, function);
+            if base_identity != current {
+                return stop(
+                    observable_identities,
+                    dependencies,
+                    Outcome::Unsupported {
+                        reason: UnsupportedReason::ChangedDependency,
+                        detail: format!(
+                            "dependency `{logical}` has a different semantic identity in role `{}`",
+                            role.as_str()
+                        ),
+                    },
+                    work,
+                );
             }
         }
         dependency_identities.push(DependencyIdentity {
             logical: logical.clone(),
-            subject_identity: identity.expect("every dependency has at least one role"),
+            subject_identity: base_identity,
         });
     }
 
     let total_inputs = admitted_inputs.values().map(Vec::len).sum::<usize>();
-    let mut evaluations = 0usize;
+    let mut evaluations = 0_u64;
     let mut observations = BTreeMap::new();
     let context = EvalContext {
         arithmetic: admitted.assumptions.arithmetic,
@@ -644,7 +659,7 @@ fn run_check(admitted: &Admitted, backend: &dyn Backend) -> CheckEvidence {
 
     let mut counterexamples = Vec::new();
     let mut truncated = false;
-    let mut relation_checks = 0usize;
+    let mut relation_checks = 0_u64;
     for observable in &admitted.observables {
         let inputs = &admitted_inputs[&observable.logical];
         for (input_index, input) in inputs.iter().enumerate() {
@@ -708,14 +723,13 @@ fn computed_role_identities(admitted: &Admitted) -> Vec<RoleIdentity> {
             RoleIdentity {
                 role: *role,
                 source_identity: framed_blake3(SOURCE_DOMAIN, &[variant.source_text.as_bytes()]),
-                subject_identity: canonical_identity(SUBJECT_DOMAIN, &variant.program)
-                    .expect("subject identity serialization must be infallible"),
+                subject_identity: program_identity(SUBJECT_DOMAIN, &variant.program),
             }
         })
         .collect()
 }
 
-fn domain_identity(observable: &Observable) -> String {
+fn domain_identity(observable: &Observable) -> Result<String, String> {
     #[derive(serde::Serialize)]
     struct DomainPayload<'a> {
         arity: u16,
@@ -725,7 +739,6 @@ fn domain_identity(observable: &Observable) -> String {
         arity: observable.arity,
         domain: &observable.domain,
     })
-    .expect("domain identity serialization must be infallible")
 }
 
 fn check_bindings(admitted: &Admitted, roles: &[RoleIdentity]) -> Result<(), UnsupportedDetail> {
@@ -967,7 +980,8 @@ fn enumerate_inputs(observable: &Observable) -> Result<Vec<Vec<i64>>, InputError
                 let mut extended = tuple.clone();
                 extended.push(*value);
                 next.push(extended);
-                if next.len() > observable.domain.max_cases {
+                const { assert!(usize::BITS <= u64::BITS) };
+                if (next.len() as u64) > observable.domain.max_cases {
                     return Err(InputError::ExceedsBound);
                 }
             }

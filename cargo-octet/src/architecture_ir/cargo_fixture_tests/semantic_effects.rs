@@ -254,7 +254,8 @@ fn probe_policy(root: &std::path::Path, host: &str) -> crate::architecture_ir::S
         manifest_path: root.join("fixture-policy.manifest.json"),
         source_blake3: identity.clone(),
         policy_blake3: identity,
-        waiver_policy_blake3: octet_standards::project_architecture_policy::architecture_waiver_policy_blake3(&parsed),
+        waiver_policy_blake3: octet_standards::project_architecture_policy::architecture_waiver_policy_blake3(&parsed)
+            .expect("fixture waiver policy identity"),
         policy: parsed,
     }
 }

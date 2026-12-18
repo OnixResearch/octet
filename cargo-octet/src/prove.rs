@@ -480,7 +480,7 @@ fn load_registry(args: &ProveArgs) -> Result<PolicyRegistry, String> {
     } else {
         args.policy_artifacts_dir
             .as_ref()
-            .expect("parser requires a registry source")
+            .ok_or_else(|| "prove requires `--registry` or `--policy-artifacts-dir`".to_owned())?
             .join(POLICIES_JSON_FILE)
     };
     let text = read_workspace_file(&registry_path)?;
@@ -706,10 +706,11 @@ fn execute_proof(
         // loaded them; adding them again would make each proof path match twice.
         validation_sources
             .extend(proof_sources.into_iter().filter(|proof| !sources.iter().any(|source| source.path == proof.path)));
+        const { assert!(usize::BITS <= u64::BITS) };
         diagnostics.extend(validate_proof_receipt_with_identity(
             selected.rail,
             Some(&selected.policy.policy_id),
-            Some(selected.rail_index),
+            Some(selected.rail_index as u64),
             &validation_sources,
             &proof_source,
         ));
@@ -1721,7 +1722,7 @@ fn configured_log_limit(limit: usize) -> usize {
 }
 
 fn command_blake3(argv: &[String]) -> String {
-    let text = serde_json::to_string(argv).expect("command argv should serialize");
+    let text = serde_json::Value::Array(argv.iter().cloned().map(serde_json::Value::String).collect()).to_string();
     crate::evidence::artifact_blake3_hex(text.as_bytes())
 }
 
@@ -1834,7 +1835,7 @@ fn failed_receipt_text(policy_id: &str, rail_index: usize, diagnostics: &[String
         "status": PROOF_STATUS_FAILED,
         "diagnostics": diagnostics,
     });
-    format!("{}\n", serde_json::to_string_pretty(&value).expect("failed receipt json"))
+    format!("{value:#}\n")
 }
 
 /// Refuses an artifact directory `prepare_artifact_dir` would reject, without creating or pruning
@@ -2421,8 +2422,11 @@ fn initial_aeneas_proof_card(
             blake3: provenance.blake3.clone(),
         });
     }
-    let FormalProofProvider::AeneasLean(payload) = &envelope.provider else {
-        unreachable!("Aeneas proof card helper requires the Aeneas provider")
+    let (verifier_identity_summary, toolchain_identity_summary) = match &envelope.provider {
+        FormalProofProvider::AeneasLean(payload) => {
+            (format!("aeneas-lean@{}", payload.aeneas_release), payload.lean_toolchain.clone())
+        }
+        FormalProofProvider::VerusV1(_) => ("verus-v1".to_owned(), String::new()),
     };
     let mut non_claims = default_card_non_claims();
     non_claims.extend(envelope.non_claims.clone());
@@ -2437,9 +2441,9 @@ fn initial_aeneas_proof_card(
         source_paths: envelope.source_bindings.iter().map(|binding| binding.locator.clone()).collect(),
         proof_target_paths: envelope.artifact_identities.iter().map(|identity| identity.locator.clone()).collect(),
         verifier_mode: row.verifier_mode.clone(),
-        verifier_identity_summary: format!("aeneas-lean@{}", payload.aeneas_release),
+        verifier_identity_summary,
         solver_identity_summary: String::new(),
-        toolchain_identity_summary: payload.lean_toolchain.clone(),
+        toolchain_identity_summary,
         receipt_path: row.receipt.clone(),
         artifact_blake3_identities: identities,
         evidence_tier: envelope.evidence_tier.as_str().to_owned(),

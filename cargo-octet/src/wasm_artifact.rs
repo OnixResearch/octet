@@ -914,7 +914,11 @@ fn record_scope_links(
         Payload::InstanceSection(reader) => {
             for instance in reader.clone().into_iter().flatten() {
                 if let wasmparser::Instance::Instantiate { module_index, .. } = instance {
-                    let child = scopes[id].modules.get(module_index as usize).copied().flatten();
+                    let child = usize::try_from(module_index)
+                        .ok()
+                        .and_then(|idx| scopes[id].modules.get(idx))
+                        .copied()
+                        .flatten();
                     record_instantiation(child, scopes, extraction);
                 }
             }
@@ -923,7 +927,11 @@ fn record_scope_links(
             for instance in reader.clone().into_iter().flatten() {
                 match instance {
                     wasmparser::ComponentInstance::Instantiate { component_index, .. } => {
-                        let child = scopes[id].components.get(component_index as usize).copied().flatten();
+                        let child = usize::try_from(component_index)
+                            .ok()
+                            .and_then(|idx| scopes[id].components.get(idx))
+                            .copied()
+                            .flatten();
                         record_instantiation(child, scopes, extraction);
                     }
                     wasmparser::ComponentInstance::FromExports(exports) => {
@@ -946,7 +954,7 @@ fn record_scope_links(
                     ComponentExternalKind::Component => &mut scopes[id].components,
                     _ => continue,
                 };
-                let child = entities.get(export.index as usize).copied().flatten();
+                let child = usize::try_from(export.index).ok().and_then(|idx| entities.get(idx)).copied().flatten();
                 entities.push(child);
             }
         }
@@ -960,9 +968,10 @@ fn record_scope_export(
     scopes: &mut [BinaryScope],
     all_escape: &mut bool,
 ) {
+    let index = usize::try_from(export.index).ok();
     let child = match export.kind {
-        wasmparser::ComponentExternalKind::Module => scopes[id].modules.get(export.index as usize),
-        wasmparser::ComponentExternalKind::Component => scopes[id].components.get(export.index as usize),
+        wasmparser::ComponentExternalKind::Module => index.and_then(|idx| scopes[id].modules.get(idx)),
+        wasmparser::ComponentExternalKind::Component => index.and_then(|idx| scopes[id].components.get(idx)),
         _ => return,
     }
     .copied()

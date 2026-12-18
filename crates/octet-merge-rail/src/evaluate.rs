@@ -27,7 +27,7 @@ pub struct EvalContext {
     /// Arithmetic model.
     pub arithmetic: ArithmeticModel,
     /// Maximum expression steps in one evaluation.
-    pub max_steps: usize,
+    pub max_steps: u64,
 }
 
 /// Result of one backend evaluation.
@@ -98,7 +98,7 @@ impl Backend for IrBackend {
         args: &[Value],
         context: &EvalContext,
     ) -> Result<EvalOutcome, BackendError> {
-        let mut steps = 0usize;
+        let mut steps = 0_u64;
         Ok(eval_item(program, item, args, context, &mut steps))
     }
 }
@@ -115,7 +115,7 @@ fn eval_item(
     item: &str,
     args: &[Value],
     context: &EvalContext,
-    steps: &mut usize,
+    steps: &mut u64,
 ) -> EvalOutcome {
     let Some(function) = program.get(item) else {
         return EvalOutcome::Unsupported {
@@ -150,7 +150,7 @@ fn eval_item(
     }
 }
 
-fn eval_expr(expr: &Expr, program: &ResolvedProgram, args: &[i64], context: &EvalContext, steps: &mut usize) -> Step {
+fn eval_expr(expr: &Expr, program: &ResolvedProgram, args: &[i64], context: &EvalContext, steps: &mut u64) -> Step {
     *steps = steps.saturating_add(1);
     if *steps > context.max_steps {
         return Step::Exhausted;
@@ -169,16 +169,7 @@ fn eval_expr(expr: &Expr, program: &ResolvedProgram, args: &[i64], context: &Eva
         Expr::Mul(left, right) => binary(left, right, program, args, context, steps, context.arithmetic, BinaryOp::Mul),
         Expr::Div(left, right) => binary(left, right, program, args, context, steps, context.arithmetic, BinaryOp::Div),
         Expr::Rem(left, right) => binary(left, right, program, args, context, steps, context.arithmetic, BinaryOp::Rem),
-        Expr::Neg(value) => match eval_expr(value, program, args, context, steps) {
-            Step::Value(Value::Int(value)) => Step::Value(Value::Int(match context.arithmetic {
-                ArithmeticModel::Wrapping => value.wrapping_neg(),
-                ArithmeticModel::Checked => match value.checked_neg() {
-                    Some(value) => value,
-                    None => return Step::Value(Value::Aborted(AbortKind::Overflow)),
-                },
-            })),
-            other => other,
-        },
+        Expr::Neg(value) => eval_neg(eval_expr(value, program, args, context, steps), context.arithmetic),
         Expr::If(test, then_value, else_value) => {
             let test = match eval_expr(test, program, args, context, steps) {
                 Step::Value(Value::Int(value)) => value,
@@ -227,7 +218,7 @@ fn binary(
     program: &ResolvedProgram,
     args: &[i64],
     context: &EvalContext,
-    steps: &mut usize,
+    steps: &mut u64,
     arithmetic: ArithmeticModel,
     operation: BinaryOp,
 ) -> Step {
@@ -274,6 +265,20 @@ fn binary(
         }
     };
     match result {
+        Some(value) => Step::Value(Value::Int(value)),
+        None => Step::Value(Value::Aborted(AbortKind::Overflow)),
+    }
+}
+
+fn eval_neg(value: Step, arithmetic: ArithmeticModel) -> Step {
+    let Step::Value(Value::Int(value)) = value else {
+        return value;
+    };
+    let negated = match arithmetic {
+        ArithmeticModel::Wrapping => Some(value.wrapping_neg()),
+        ArithmeticModel::Checked => value.checked_neg(),
+    };
+    match negated {
         Some(value) => Step::Value(Value::Int(value)),
         None => Step::Value(Value::Aborted(AbortKind::Overflow)),
     }

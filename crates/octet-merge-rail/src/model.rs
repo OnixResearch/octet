@@ -388,7 +388,7 @@ pub struct InputDomain {
     /// Candidate scalar values.
     pub values: Vec<i64>,
     /// Maximum enumerated input tuples for this observable.
-    pub max_cases: usize,
+    pub max_cases: u64,
     /// Conjunction of per-argument predicates.
     pub precondition: Vec<Predicate>,
 }
@@ -396,7 +396,7 @@ pub struct InputDomain {
 impl InputDomain {
     /// Build a domain over the cartesian product of `values`.
     #[must_use]
-    pub fn new(values: Vec<i64>, max_cases: usize, precondition: Vec<Predicate>) -> Self {
+    pub fn new(values: Vec<i64>, max_cases: u64, precondition: Vec<Predicate>) -> Self {
         Self {
             values,
             max_cases,
@@ -420,15 +420,15 @@ pub struct Observable {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Budget {
     /// Maximum number of backend evaluations across all roles and inputs.
-    pub max_evaluations: usize,
+    pub max_evaluations: u64,
     /// Maximum evaluation steps for one backend evaluation.
-    pub max_steps_per_evaluation: usize,
+    pub max_steps_per_evaluation: u64,
 }
 
 impl Budget {
     /// Build a budget.
     #[must_use]
-    pub fn new(max_evaluations: usize, max_steps_per_evaluation: usize) -> Self {
+    pub fn new(max_evaluations: u64, max_steps_per_evaluation: u64) -> Self {
         Self {
             max_evaluations,
             max_steps_per_evaluation,
@@ -704,9 +704,9 @@ pub enum Outcome {
         /// Interrupted phase.
         phase: TimeoutPhase,
         /// Completed evaluations.
-        completed: usize,
+        completed: u64,
         /// Limit that stopped the run.
-        limit: usize,
+        limit: u64,
     },
     /// The injected backend failed.
     ToolError {

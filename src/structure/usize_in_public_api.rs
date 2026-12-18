@@ -90,7 +90,8 @@ fn usize_suggestion(decl: &hir::FnDecl<'_>) -> Option<LintSuggestion> {
         .collect();
 
     if parts.len() == 1 {
-        let (span, replacement) = parts.into_iter().next().unwrap();
+        let mut iter = parts.into_iter();
+        let (span, replacement) = iter.next()?;
         Some(LintSuggestion::Single {
             span,
             message: format!("replace with `{replacement}` for cross-platform consistency"),

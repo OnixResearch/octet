@@ -687,3 +687,177 @@ fn generated_nickel_contract_is_fresh() {
 
     assert_eq!(checked_in, render_nickel_contract());
 }
+
+#[test]
+fn canonical_json_scalars_and_records_match_serde_json() {
+    let ascii: String = (0_u8..=127_u8).map(char::from).collect();
+    let unicode = format!("{ascii}—λ🦀\"\\\n\r\t\x08\x0c\x00\x1f");
+    assert_eq!(canonical_json_bytes(&unicode), serde_json::to_vec(&unicode).expect("serialize string"));
+
+    let unit = unit();
+    assert_eq!(canonical_json_bytes(&unit), serde_json::to_vec(&unit).expect("serialize unit"));
+
+    let workspace_span = span();
+    assert_eq!(canonical_json_bytes(&workspace_span), serde_json::to_vec(&workspace_span).expect("serialize span"));
+    let external_span = SourceSpan {
+        span_id: "e".repeat(64),
+        origin: SourceOrigin::ExternalGenerated {
+            provenance_blake3: "f".repeat(64),
+        },
+        byte_start: 1,
+        byte_end: 2,
+        line_start: 3,
+        column_start: 4,
+        from_expansion: true,
+    };
+    assert_eq!(
+        canonical_json_bytes(&external_span),
+        serde_json::to_vec(&external_span).expect("serialize external span")
+    );
+
+    let unknown = UnknownCompilerFact {
+        unknown_id: "u".repeat(64),
+        kind: UnknownFactKind::AmbiguousValueProvenance,
+        owner_item_id: Some("o".repeat(64)),
+        target_identity: None,
+        span_id: Some("s".repeat(64)),
+        detail: unicode,
+    };
+    assert_eq!(canonical_json_bytes(&unknown), serde_json::to_vec(&unknown).expect("serialize unknown"));
+
+    let membership = UnitFactMembership {
+        unit_id: unit.unit_id.clone(),
+        fact_ids: vec!["a".repeat(64)],
+        unknown_ids: vec![unknown.unknown_id.clone()],
+    };
+    assert_eq!(canonical_json_bytes(&membership), serde_json::to_vec(&membership).expect("serialize membership"));
+}
+
+#[test]
+fn canonical_json_all_fact_variants_match_serde_json() {
+    let workspace_span = span();
+    let all_facts = vec![
+        CompilerArchitectureFact::Module {
+            fact_id: "1".repeat(64),
+            module_path: "demo::core".to_owned(),
+            span_id: workspace_span.span_id.clone(),
+        },
+        CompilerArchitectureFact::Item {
+            fact_id: "2".repeat(64),
+            item_id: "i".repeat(64),
+            qualified_path: "demo::core::f".to_owned(),
+            item_kind: ItemKind::TypeAlias,
+            origin_crate: "demo".to_owned(),
+            visibility: "pub".to_owned(),
+            signature_id: Some("sig".to_owned()),
+            span_id: workspace_span.span_id.clone(),
+        },
+        CompilerArchitectureFact::Type {
+            fact_id: "3".repeat(64),
+            type_id: "t".repeat(64),
+            display: "demo::T".to_owned(),
+            definition_path: Some("demo::T".to_owned()),
+            origin_crate: "demo".to_owned(),
+            type_kind: TypeKind::TraitObject,
+        },
+        CompilerArchitectureFact::Trait {
+            fact_id: "4".repeat(64),
+            trait_id: "tr".repeat(32),
+            qualified_path: "demo::Port".to_owned(),
+            origin_crate: "demo".to_owned(),
+            span_id: workspace_span.span_id.clone(),
+        },
+        CompilerArchitectureFact::Implementation {
+            fact_id: "5".repeat(64),
+            implementation_id: "im".repeat(32),
+            trait_id: None,
+            trait_definition: Some("demo::Port".to_owned()),
+            self_type_id: "t".repeat(64),
+            span_id: workspace_span.span_id.clone(),
+        },
+        CompilerArchitectureFact::Signature {
+            fact_id: "6".repeat(64),
+            signature_id: "sg".repeat(32),
+            owner_item_id: "i".repeat(64),
+            input_type_ids: vec!["t".repeat(64)],
+            input_by_reference: vec![true, false],
+            output_type_id: "t".repeat(64),
+            is_public: true,
+        },
+        CompilerArchitectureFact::Call {
+            fact_id: "7".repeat(64),
+            caller_item_id: "i".repeat(64),
+            callee_item_id: None,
+            resolved_definition: Some("std::fs::read".to_owned()),
+            dispatch: DispatchKind::Intrinsic,
+            span_id: workspace_span.span_id.clone(),
+        },
+    ];
+    for fact in &all_facts {
+        assert_eq!(canonical_json_bytes(fact), serde_json::to_vec(fact).expect("serialize fact"));
+    }
+}
+
+#[test]
+fn canonical_json_remaining_fact_variants_match_serde_json() {
+    let workspace_span = span();
+    let external_span_id = "e".repeat(64);
+    let all_facts = vec![
+        CompilerArchitectureFact::Constructor {
+            fact_id: "8".repeat(64),
+            caller_item_id: "i".repeat(64),
+            constructed_type_id: "t".repeat(64),
+            constructor_definition: None,
+            span_id: workspace_span.span_id.clone(),
+        },
+        CompilerArchitectureFact::Effect {
+            fact_id: "9".repeat(64),
+            caller_item_id: "i".repeat(64),
+            capability_family: CapabilityFamily::UnsafeCode,
+            primitive_definition: "core::ptr::read".to_owned(),
+            span_id: workspace_span.span_id.clone(),
+        },
+        CompilerArchitectureFact::Expansion {
+            fact_id: "a".repeat(64),
+            generated_span_id: workspace_span.span_id.clone(),
+            callsite_span_id: external_span_id,
+            macro_definition: Some("std::println".to_owned()),
+        },
+        CompilerArchitectureFact::Configuration {
+            fact_id: "b".repeat(64),
+            predicate: "unix".to_owned(),
+            active: true,
+            span_id: None,
+        },
+        CompilerArchitectureFact::TypeShape {
+            fact_id: "c".repeat(64),
+            type_id: "t".repeat(64),
+            definition_path: "demo::T".to_owned(),
+            field_visibilities: vec!["pub".to_owned()],
+            field_type_definitions: vec!["u64".to_owned()],
+            implemented_traits: vec!["Clone".to_owned()],
+            span_id: workspace_span.span_id.clone(),
+        },
+        CompilerArchitectureFact::FunctionSafety {
+            fact_id: "d".repeat(64),
+            item_id: "i".repeat(64),
+            qualified_path: "demo::f".to_owned(),
+            output_type_id: "t".repeat(64),
+            is_unsafe: false,
+            span_id: workspace_span.span_id.clone(),
+        },
+        CompilerArchitectureFact::CallArgumentProvenance {
+            fact_id: "e".repeat(64),
+            caller_item_id: "i".repeat(64),
+            callee_definition: "demo::sink".to_owned(),
+            argument_position: 2,
+            argument_type_id: "t".repeat(64),
+            origin_definitions: vec!["demo::src".to_owned()],
+            status: ValueProvenanceStatus::Merged,
+            span_id: workspace_span.span_id.clone(),
+        },
+    ];
+    for fact in &all_facts {
+        assert_eq!(canonical_json_bytes(fact), serde_json::to_vec(fact).expect("serialize fact"));
+    }
+}

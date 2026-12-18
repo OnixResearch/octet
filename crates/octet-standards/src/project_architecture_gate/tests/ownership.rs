@@ -390,11 +390,11 @@ fn receipt_partition_is_required_identity_bound_and_structurally_checked() {
             2 => invalid.test_only.as_mut().expect("partition").fact_ids.reverse(),
             _ => invalid.test_only.as_mut().expect("partition").unknown_ids.push(HASH_C.to_owned()),
         }
-        invalid.receipt_id = receipt_identity(&invalid);
+        invalid.receipt_id = receipt_identity(&invalid).expect("invalid receipt identity");
         assert!(!verify_project_architecture_receipt(&invalid).is_empty(), "case {case}");
     }
     // Receipt self-verification is consistency, not an independent ownership observation.
-    stale.receipt_id = receipt_identity(&stale);
+    stale.receipt_id = receipt_identity(&stale).expect("stale receipt identity");
     assert!(verify_project_architecture_receipt(&stale).is_empty());
     assert_ne!(stale, fixture.evaluate(None), "artifact replay must compare the full disposition");
 }

@@ -373,7 +373,7 @@ fn publish_collector_context(
     )?;
     let context_path = shard_directory
         .parent()
-        .expect("architecture shard directory has a parent")
+        .ok_or_else(|| format!("architecture shard directory `{}` has no parent", shard_directory.display()))?
         .join("collector-context.json");
     refresh_unit_stamps(
         &octet_architecture_ir::compilation_unit_stamp_directory(&context_path),
