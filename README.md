@@ -191,5 +191,6 @@ The [lint reference](docs/lint-reference.md) defines which Rust patterns Octet c
 
 ## License
 
-[AGPL-3.0-or-later](LICENSE). See [NOTICE](NOTICE) and
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
+option (`MIT OR Apache-2.0`). See [NOTICE](NOTICE) and
 [third-party notices](THIRD_PARTY_NOTICES.md) for attribution.

@@ -38,7 +38,13 @@ fn main() -> Result<(), String> {
     collect_file(&repo_root.join("Cargo.lock"), Path::new("Cargo.lock"), &mut files);
     collect_file(&repo_root.join("build.rs"), Path::new("build.rs"), &mut files);
     collect_file(&repo_root.join("rust-toolchain.toml"), Path::new("rust-toolchain.toml"), &mut files);
-    for relative in ["LICENSE", "NOTICE", "README.md", "THIRD_PARTY_NOTICES.md"] {
+    for relative in [
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "NOTICE",
+        "README.md",
+        "THIRD_PARTY_NOTICES.md",
+    ] {
         let path = repo_root.join(relative);
         if path.is_file() {
             collect_file(&path, Path::new(relative), &mut files);
@@ -83,7 +89,13 @@ fn main() -> Result<(), String> {
     println!("cargo:rerun-if-changed={}", repo_root.join("Cargo.lock").display());
     println!("cargo:rerun-if-changed={}", repo_root.join("build.rs").display());
     println!("cargo:rerun-if-changed={}", repo_root.join("rust-toolchain.toml").display());
-    for relative in ["LICENSE", "NOTICE", "README.md", "THIRD_PARTY_NOTICES.md"] {
+    for relative in [
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "NOTICE",
+        "README.md",
+        "THIRD_PARTY_NOTICES.md",
+    ] {
         println!("cargo:rerun-if-changed={}", repo_root.join(relative).display());
     }
     for relative in EMBEDDED_DIRECTORIES {

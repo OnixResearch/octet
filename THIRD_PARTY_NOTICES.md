@@ -1,6 +1,6 @@
 # Third-party notices and provenance
 
-Octet's `AGPL-3.0-or-later` grant does not replace third-party licenses,
+Octet's `MIT OR Apache-2.0` grant does not replace third-party licenses,
 copyrights, or attribution. Preserve upstream notices when redistributing
 source or binaries. This inventory covers identified checked-in material;
 it is not an exhaustive license inventory of Cargo or Nix dependency closures.
@@ -70,8 +70,9 @@ The Cairn copyright holders' explicit grant in the selected upstream
 [`cairn-policy/LICENSING.md`](vendor/sources/cairn/cairn-policy/LICENSING.md)
 offers the four policy inputs and generated policy contents under
 `AGPL-3.0-or-later OR MIT OR Apache-2.0`. These imported policy copies use
-the upstream `AGPL-3.0-or-later` option; its full text is preserved at
-[`vendor/sources/cairn/LICENSES/AGPL-3.0-or-later.txt`](vendor/sources/cairn/LICENSES/AGPL-3.0-or-later.txt).
+the upstream `MIT OR Apache-2.0` options; their full texts are preserved at
+[`vendor/sources/cairn/LICENSE-MIT`](vendor/sources/cairn/LICENSE-MIT) and
+[`vendor/sources/cairn/LICENSE-APACHE`](vendor/sources/cairn/LICENSE-APACHE).
 This is an upstream grant, not permission inferred from Octet's project
 license. It does not relicense Cairn's CLI, exporter/toolchain, other policy
 files, documentation, or independently licensed third-party material.
@@ -142,6 +143,7 @@ standalone license text; its source selection and Cargo directory source remain
 unmodified. `cargo octet seams` links it; maintainer distribution approval and
 release qualification remain separate requirements.
 
-The frozen `crates/valence-core/` compatibility fixture retains its existing
-AGPL declaration. It is not the standalone Valence provider and does not
-establish that provider's license. See its README and the release checklist.
+The frozen `crates/valence-core/` compatibility fixture uses Octet's
+`MIT OR Apache-2.0` declaration. It is not the standalone Valence provider and
+does not establish that provider's license. See its README and the release
+checklist.

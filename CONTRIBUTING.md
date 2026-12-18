@@ -37,9 +37,12 @@ historical receipts as a qualified release. Review the
 
 ## Contribution license
 
-Submit original contributions under `AGPL-3.0-or-later`, the existing project
-license in [LICENSE](LICENSE). You retain your copyright. Submit only material
-you have the right to contribute, including any required employer permission.
+Unless you explicitly state otherwise, any original contribution intentionally
+submitted for inclusion in Octet by you, as defined in the Apache-2.0 license,
+is dual-licensed under `MIT OR Apache-2.0` ([LICENSE-MIT](LICENSE-MIT) and
+[LICENSE-APACHE](LICENSE-APACHE)), without any additional terms or conditions.
+You retain your copyright. Submit only material you have the right to
+contribute, including any required employer permission.
 
 For third-party material, preserve its original license and attribution,
 identify the immutable upstream revision and local modifications, include the

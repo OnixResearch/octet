@@ -640,7 +640,14 @@ pub(crate) fn build_standalone_cargo_octet() -> StandaloneCargoOctet {
     }
     // Filtered Nix sources may omit optional legal/readme files; the build
     // script tolerates their absence and the full package source includes them.
-    for relative in ["LICENSE", "LICENSES", "NOTICE", "README.md", "THIRD_PARTY_NOTICES.md"] {
+    for relative in [
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "LICENSES",
+        "NOTICE",
+        "README.md",
+        "THIRD_PARTY_NOTICES.md",
+    ] {
         let from = repo_root.join(relative);
         if from.exists() {
             copy_path(&from, &source_root.join(relative));

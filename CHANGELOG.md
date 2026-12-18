@@ -6,6 +6,15 @@ source revisions and the reviewed nightly/Dylint cohort.
 For the full lint catalog, see `docs/lint-reference.md`.
 For rollout profiles, see `docs/downstream-rollout.md`.
 
+## Unreleased: Dual-licensed Octet under MIT OR Apache-2.0
+
+Relicensed Octet's original crates, documentation, configuration, fixtures, and
+templates from `AGPL-3.0-or-later` to dual `MIT OR Apache-2.0` (`LICENSE-MIT`
+and `LICENSE-APACHE`). Updated project notices, `Cargo.toml` manifests,
+embedded legal files, and the Cairn policy import selection to use Cairn's
+upstream `MIT OR Apache-2.0` grant. Historical `0.1.1-rc.1` release records
+retain their original terms.
+
 ## Unreleased: Retired the legacy rename classifier
 
 Removed the one-time Python rename inventory tool and its sweep allowlist

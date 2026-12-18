@@ -90,7 +90,7 @@ This did not establish the separate composite Onix `release-readiness` check, wh
 
 ## Legal, history, and distribution limits
 
-Preserve `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `LICENSES/`, and upstream notices. Do not reintroduce removed Adam Murray standards prose without redistribution permission or merge old prohibited history back in.
+Preserve `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `LICENSES/`, and upstream notices. Do not reintroduce removed Adam Murray standards prose without redistribution permission or merge old prohibited history back in.
 
 Review reachable history and nested archives as well as the working tree. Secret scanning does not establish privacy or distribution rights. Canonical cleanup cannot erase forks, caches, old clones, or prior disclosure.
 

@@ -2,7 +2,7 @@
 
 ## Category
 
-Octet checks Rust against repository-owned lint and architecture policy and saves findings with verifiable artifact identities. The supported RC uses source-only Nix on `x86_64-linux`, pinned nightly Rust/Dylint, and `AGPL-3.0-or-later`.
+Octet checks Rust against repository-owned lint and architecture policy and saves findings with verifiable artifact identities. Current source is dual-licensed `MIT OR Apache-2.0` (the historical `0.1.1-rc.1` tag used `AGPL-3.0-or-later`) and uses source-only Nix on `x86_64-linux` with pinned nightly Rust/Dylint.
 
 ## One-liners
 
@@ -43,9 +43,9 @@ Add it when the Octet catalog or saved policy evidence addresses a review need y
 
 The supported Nix path pins the compiler/plugin combination. Stable-only tooling requirements are incompatible with this cohort.
 
-### "The AGPL is a problem for us."
+### "What license does Octet use?"
 
-State `AGPL-3.0-or-later` plainly and point to [LICENSE](../../LICENSE) and [notices](../../THIRD_PARTY_NOTICES.md).
+Current source is dual-licensed under `MIT OR Apache-2.0` ([LICENSE-MIT](../../LICENSE-MIT), [LICENSE-APACHE](../../LICENSE-APACHE)), with third-party terms recorded in [notices](../../THIRD_PARTY_NOTICES.md). Historical `v0.1.1-rc.1` artifacts used `AGPL-3.0-or-later`.
 
 ### "Will this flood us with findings?"
 
