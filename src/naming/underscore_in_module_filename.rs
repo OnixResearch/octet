@@ -4,8 +4,8 @@ use rustc_ast::Crate;
 use rustc_lint::EarlyContext;
 use rustc_lint::EarlyLintPass;
 use rustc_lint::LintContext;
-use rustc_session::declare_tool_lint;
-use rustc_session::impl_lint_pass;
+use rustc_lint::declare_tool_lint;
+use rustc_lint::impl_lint_pass;
 use rustc_span::Span;
 use rustc_span::SyntaxContext;
 

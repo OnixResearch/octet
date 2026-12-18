@@ -3,10 +3,9 @@ use rustc_hir as hir;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
-use rustc_session::declare_tool_lint;
-use rustc_session::impl_lint_pass;
+use rustc_lint::declare_tool_lint;
+use rustc_lint::impl_lint_pass;
 use rustc_span::Span;
-use rustc_span::sym;
 
 use crate::diagnostics::LintSuggestion;
 use crate::diagnostics::emit_tiger_style_lint;
@@ -99,7 +98,35 @@ struct NoTodoAllow {
 
 /// Span of a lint-level attribute on `hir_id` that silences `no_todo`, and
 /// whether it is an `#[expect(..)]`.
+#[cfg(octet_has_lint_check_attr)]
 fn no_todo_allow_attr(cx: &LateContext<'_>, hir_id: hir::HirId) -> Option<(Span, bool)> {
+    let source_map = cx.sess().source_map();
+    cx.tcx.hir_attrs(hir_id).iter().find_map(|attr| {
+        let rustc_attr_ir::Attribute::Parsed(rustc_attr_ir::AttributeKind::LintCheck(checks)) = attr else {
+            return None;
+        };
+        checks.iter().find_map(|check| {
+            let expectation = matches!(check.kind, rustc_attr_ir::lint::LintCheckKind::Expect);
+            if !expectation && !matches!(check.kind, rustc_attr_ir::lint::LintCheckKind::Allow) {
+                return None;
+            }
+
+            // r[impl octet.runner_self_check.warning_budget.cleanup]
+            let has_supported_lint = source_map.span_to_snippet(check.attr_span).map_or_else(
+                |_| attr_matches_supported_no_todo(&check.lint_name_normalized.to_string()),
+                |snippet| attr_matches_supported_no_todo(&snippet),
+            );
+            has_supported_lint.then_some((check.attr_span, expectation))
+        })
+    })
+}
+
+/// Span of a lint-level attribute on `hir_id` that silences `no_todo`, and
+/// whether it is an `#[expect(..)]`.
+#[cfg(not(octet_has_lint_check_attr))]
+fn no_todo_allow_attr(cx: &LateContext<'_>, hir_id: hir::HirId) -> Option<(Span, bool)> {
+    use rustc_span::sym;
+
     let source_map = cx.sess().source_map();
     cx.tcx.hir_attrs(hir_id).iter().find_map(|attr| {
         let expectation = attr.has_name(sym::expect);

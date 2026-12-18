@@ -3,8 +3,8 @@ use rustc_hir as hir;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 use rustc_span::Symbol;
 
 use crate::diagnostics::LintSuggestion;
@@ -37,15 +37,13 @@ fn path_ends_with(path: &[Symbol], suffix: &[&str]) -> bool {
 }
 
 fn borrowed_replacement(cx: &LateContext<'_>, ty: &hir::Ty<'_>) -> Option<BorrowedArgumentCandidate> {
-    let hir::TyKind::Ref(_, borrowed) = &ty.kind else {
-        return None;
-    };
+    let (borrowed_ty, mutbl) = crate::rustc_compat::hir_ty_ref(ty)?;
     // `&mut Vec<T>`/`&mut String`/`&mut PathBuf` need the owned container's
     // growth API (`push`, `push_str`, ...), which the borrowed forms lack.
-    if borrowed.mutbl.is_mut() {
+    if mutbl.is_mut() {
         return None;
     }
-    let hir::TyKind::Path(hir::QPath::Resolved(_, path)) = &borrowed.ty.kind else {
+    let hir::TyKind::Path(hir::QPath::Resolved(_, path)) = &borrowed_ty.kind else {
         return None;
     };
     let hir::def::Res::Def(_, def_id) = path.res else {
@@ -55,24 +53,24 @@ fn borrowed_replacement(cx: &LateContext<'_>, ty: &hir::Ty<'_>) -> Option<Borrow
     let def_path = cx.get_def_path(def_id);
     if path_ends_with(&def_path, &["string", "String"]) {
         return Some(BorrowedArgumentCandidate {
-            span: borrowed.ty.span,
+            span: borrowed_ty.span,
             found: "&String".to_owned(),
             replacement: "str".to_owned(),
         });
     }
     if path_ends_with(&def_path, &["vec", "Vec"]) {
-        let snippet = cx.sess().source_map().span_to_snippet(borrowed.ty.span).ok()?;
+        let snippet = cx.sess().source_map().span_to_snippet(borrowed_ty.span).ok()?;
         let inner_start = snippet.find("Vec<")? + "Vec<".len();
         let inner = snippet[inner_start..].strip_suffix('>')?;
         return Some(BorrowedArgumentCandidate {
-            span: borrowed.ty.span,
+            span: borrowed_ty.span,
             found: format!("&{snippet}"),
             replacement: format!("[{inner}]"),
         });
     }
     if path_ends_with(&def_path, &["path", "PathBuf"]) {
         return Some(BorrowedArgumentCandidate {
-            span: borrowed.ty.span,
+            span: borrowed_ty.span,
             found: "&PathBuf".to_owned(),
             replacement: "Path".to_owned(),
         });

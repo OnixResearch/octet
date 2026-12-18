@@ -23,10 +23,21 @@ For a development checkout:
 nix run path:/path/to/octet#cargo-octet -- check
 ```
 
+To lint with **stable Rust (`1.100.1`)** instead of the default nightly toolchain:
+
+```bash
+nix run path:/path/to/octet#cargo-octet-stable -- check
+```
+
+Consumer flakes can select the stable runner with `lib.mkConsumerCheck { toolchainChannel = "stable"; ... }`.
+`RUSTC_BOOTSTRAP=1` is used only when building Octet's `octet` lint library and `dylint-driver`; consumer crates are compiled and checked as plain stable Rust.
+
 The Nix wrapper supplies Cargo, the compiler, Dylint driver, and lint library.
 If the runner is already installed, use `cargo-octet check`, or
-`cargo octet check` with Cargo on `PATH`. Direct Cargo builds must reproduce the
-pinned nightly/Dylint environment; use the [contributor guide](contributor-guide.md).
+`cargo octet check` with Cargo on `PATH`. Direct Cargo builds use `build.rs`
+capability probes against `rustc_private` and support both current stable Rust
+(`1.100.1+` with `rustc-dev` and `RUSTC_BOOTSTRAP=1` during lint-library builds)
+and `nightly-2026-12-18`; use the [contributor guide](contributor-guide.md).
 
 ## Quick start
 

@@ -1,6 +1,8 @@
 warning: boolean binding `enabled` should have a predicate prefix
   --> $DIR/bool_naming_macro_fallback.rs:3:13
    |
+LL | macro_rules! make_flag {
+LL |     () => {
 LL |         let enabled = true;
    |             ^^^^^^^
 ...
@@ -11,7 +13,6 @@ LL |     make_flag!();
    = note: structured suggestion applicability: MaybeIncorrect
    = note: see Tiger Style guide: Positive Predicates
    = note: `#[warn(tigerstyle::bool_naming)]` on by default
-   = note: this warning originates in the macro `make_flag` (in Nightly builds, run with -Z macro-backtrace for more info)
 help: rename binding to `is_enabled`
    |
 LL |         let is_enabled = true;

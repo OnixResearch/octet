@@ -6,10 +6,10 @@ use rustc_hir::intravisit;
 use rustc_hir::intravisit::Visitor;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
+use rustc_lint::declare_tool_lint;
+use rustc_lint::impl_lint_pass;
 use rustc_middle::hir::nested_filter::OnlyBodies;
 use rustc_middle::ty::TyCtxt;
-use rustc_session::declare_tool_lint;
-use rustc_session::impl_lint_pass;
 use rustc_span::Span;
 
 use crate::durability::Context;

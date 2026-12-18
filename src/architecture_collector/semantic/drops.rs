@@ -71,20 +71,20 @@ fn process_concrete_drop<'tcx>(
     work: &mut Vec<(rustc_middle::ty::Ty<'tcx>, usize)>,
     sinks: &mut super::MirSinks<'_>,
 ) {
-    match item.ty.kind() {
+    match crate::rustc_compat::ty_kind(item.ty) {
         rustc_middle::ty::Adt(adt_def, args) => {
             if let Some(dtor) = adt_def.destructor(ctx.cx.tcx) {
                 record_adt_dtor(ctx, item.ty_display, dtor.did, sinks);
             }
             for field in adt_def.all_fields() {
-                let field_ty = field.ty(ctx.cx.tcx, args);
+                let field_ty = field.ty(ctx.cx.tcx, args).skip_normalization();
                 if field_ty.needs_drop(ctx.cx.tcx, ctx.typing_env) && work.len() < 128 {
                     work.push((field_ty, item.depth + 1));
                 }
             }
         }
         rustc_middle::ty::Tuple(elems) => {
-            for elem in *elems {
+            for elem in elems {
                 if elem.needs_drop(ctx.cx.tcx, ctx.typing_env) && work.len() < 128 {
                     work.push((elem, item.depth + 1));
                 }
@@ -93,7 +93,7 @@ fn process_concrete_drop<'tcx>(
         rustc_middle::ty::Array(elem, _) | rustc_middle::ty::Slice(elem)
             if elem.needs_drop(ctx.cx.tcx, ctx.typing_env) && work.len() < 128 =>
         {
-            work.push((*elem, item.depth + 1));
+            work.push((elem, item.depth + 1));
         }
         _ => {}
     }

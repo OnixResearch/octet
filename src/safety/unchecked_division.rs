@@ -5,9 +5,9 @@ use rustc_hir::ExprKind;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 use rustc_middle::ty;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
 
 use crate::diagnostics::LintSuggestion;
 use crate::diagnostics::emit_tiger_style_lint;
@@ -35,8 +35,8 @@ fn is_integer_ty(ty: ty::Ty<'_>) -> bool {
 
 fn reference_depth(mut ty: ty::Ty<'_>) -> usize {
     let mut depth = 0;
-    while let ty::Ref(_, inner, _) = ty.kind() {
-        ty = *inner;
+    while let ty::Ref(_, inner, _) = crate::rustc_compat::ty_kind(ty) {
+        ty = inner;
         depth += 1;
     }
     depth

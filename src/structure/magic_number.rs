@@ -3,8 +3,8 @@ use rustc_hir as hir;
 use rustc_hir::ExprKind;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 
 use crate::diagnostics::emit_tiger_style_lint;
 use crate::test_context;

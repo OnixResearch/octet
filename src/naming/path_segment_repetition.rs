@@ -4,8 +4,8 @@ use rustc_hir as hir;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
-use rustc_session::declare_tool_lint;
-use rustc_session::impl_lint_pass;
+use rustc_lint::declare_tool_lint;
+use rustc_lint::impl_lint_pass;
 use rustc_span::Ident;
 
 use crate::config::IndexableLintExceptions;
@@ -177,7 +177,7 @@ impl<'tcx> LateLintPass<'tcx> for PathSegmentRepetition {
                 .tcx
                 .crate_types()
                 .iter()
-                .any(|crate_type| *crate_type != rustc_session::config::CrateType::Executable),
+                .any(|crate_type| *crate_type != rustc_structures::CrateType::Executable),
             is_test_harness: cx.sess().opts.test,
             cargo_target: if std::env::var_os("CARGO_BIN_NAME").is_some() {
                 CargoTargetMark::Binary

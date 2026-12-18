@@ -3,9 +3,9 @@ use rustc_hir as hir;
 use rustc_hir::ItemKind;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 use rustc_middle::ty;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
 
 use crate::diagnostics::LintSuggestion;
 use crate::diagnostics::emit_tiger_style_lint;
@@ -23,10 +23,10 @@ declare_tool_lint! {
 declare_lint_pass!(UsizeInPublicApi => [USIZE_IN_PUBLIC_API]);
 
 fn platform_sized_int_name(ty: ty::Ty<'_>) -> Option<&'static str> {
-    match ty.kind() {
+    match crate::rustc_compat::ty_kind(ty) {
         ty::Uint(ty::UintTy::Usize) => Some("usize"),
         ty::Int(ty::IntTy::Isize) => Some("isize"),
-        ty::Ref(_, inner, _) | ty::Slice(inner) | ty::Array(inner, _) => platform_sized_int_name(*inner),
+        ty::Ref(_, inner, _) | ty::Slice(inner) | ty::Array(inner, _) => platform_sized_int_name(inner),
         ty::Tuple(items) => items.iter().find_map(platform_sized_int_name),
         ty::Adt(_, args) => args.types().find_map(platform_sized_int_name),
         _ => None,
@@ -48,6 +48,10 @@ fn collect_platform_int_spans(ty: &hir::Ty<'_>) -> Vec<(rustc_span::Span, &'stat
 }
 
 fn collect_platform_int_ty(ty: &hir::Ty<'_>, out: &mut Vec<(rustc_span::Span, &'static str)>) {
+    if let Some((inner, _)) = crate::rustc_compat::hir_ty_ref(ty) {
+        collect_platform_int_ty(inner, out);
+        return;
+    }
     match &ty.kind {
         hir::TyKind::Path(hir::QPath::Resolved(_, path)) => {
             if let hir::def::Res::PrimTy(prim) = path.res {
@@ -58,7 +62,6 @@ fn collect_platform_int_ty(ty: &hir::Ty<'_>, out: &mut Vec<(rustc_span::Span, &'
                 }
             }
         }
-        hir::TyKind::Ref(_, mut_ty) => collect_platform_int_ty(mut_ty.ty, out),
         hir::TyKind::Slice(inner) | hir::TyKind::Array(inner, _) => collect_platform_int_ty(inner, out),
         hir::TyKind::Tup(items) => items.iter().for_each(|t| collect_platform_int_ty(t, out)),
         _ => {}

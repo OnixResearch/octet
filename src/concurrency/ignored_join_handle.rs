@@ -3,9 +3,9 @@ use rustc_hir::PatKind;
 use rustc_hir::StmtKind;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 use rustc_middle::ty;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
 
 use crate::diagnostics::emit_tiger_style_lint;
 use crate::test_context;
@@ -95,15 +95,15 @@ fn calls_handle_producer(cx: &LateContext<'_>, expr: &hir::Expr<'_>) -> bool {
     let typeck_results = cx.typeck_results();
     let expr = peel_trivial_blocks(expr);
     let def_id = match expr.kind {
-        hir::ExprKind::Call(callee, _) => match typeck_results.expr_ty(callee).kind() {
-            ty::FnDef(def_id, _) => Some(*def_id),
+        hir::ExprKind::Call(callee, _) => match crate::rustc_compat::ty_kind(typeck_results.expr_ty(callee)) {
+            ty::FnDef(def_id, _) => Some(def_id),
             _ => None,
         },
         hir::ExprKind::MethodCall(..) => typeck_results.type_dependent_def_id(expr.hir_id),
         _ => None,
     };
     def_id.is_some_and(|def_id| {
-        let declared_output = cx.tcx.fn_sig(def_id).instantiate_identity().skip_binder().output();
+        let declared_output = cx.tcx.fn_sig(def_id).instantiate_identity().skip_normalization().skip_binder().output();
         wrapped_join_handle_type(cx, declared_output)
     })
 }

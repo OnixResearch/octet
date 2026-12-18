@@ -41,21 +41,20 @@ pub fn iter(workspace: bool) -> Result<impl Iterator<Item = Result<PathBuf>>> {
     let examples = cargo_util::paths::normalize_path(path);
     let iter = WalkDir::new(examples)
         .into_iter()
-        .filter_entry(|entry| entry.depth() <= 2);
-    Ok(iter
+        .filter_entry(|entry| entry.depth() <= 2)
         .map(move |entry| -> Result<Option<PathBuf>> {
             let entry = entry?;
             let path = entry.path();
-            let rust_toolchain_path = path.join("rust-toolchain");
+            let rust_toolchain_toml_path = path.join("rust-toolchain.toml");
             let cargo_toml_path = path.join("Cargo.toml");
             if entry.depth() < 1 || !path.is_dir() {
                 return Ok(None);
             }
             if workspace
-                && rust_toolchain_path.try_exists().with_context(|| {
+                && rust_toolchain_toml_path.try_exists().with_context(|| {
                     format!(
                         "Could not determine whether `{}` exists",
-                        rust_toolchain_path.display()
+                        rust_toolchain_toml_path.display()
                     )
                 })?
             {
@@ -73,5 +72,6 @@ pub fn iter(workspace: bool) -> Result<impl Iterator<Item = Result<PathBuf>>> {
             }
             Ok(None)
         })
-        .filter_map(Result::transpose))
+        .filter_map(Result::transpose);
+    Ok(iter)
 }

@@ -1,8 +1,8 @@
 use rustc_hir as hir;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
-use rustc_session::declare_tool_lint;
-use rustc_session::impl_lint_pass;
+use rustc_lint::declare_tool_lint;
+use rustc_lint::impl_lint_pass;
 
 use crate::diagnostics::emit_tiger_style_lint;
 use crate::test_context;
@@ -40,7 +40,7 @@ fn trait_method_count(cx: &LateContext<'_>, trait_def_id: hir::def_id::LocalDefI
 
 impl<'tcx> LateLintPass<'tcx> for FatTrait {
     fn check_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx hir::Item<'tcx>) {
-        if !matches!(item.kind, hir::ItemKind::Trait(..))
+        if !matches!(item.kind, hir::ItemKind::Trait { .. })
             || item.span.from_expansion()
             || test_context::late_hir_id_is_in_test_context(cx, item.hir_id(), item.span)
         {

@@ -4,8 +4,8 @@ use rustc_hir::PatKind;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 
 use super::use_site_collector;
 use crate::diagnostics::LintSuggestion;

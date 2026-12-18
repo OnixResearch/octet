@@ -8,11 +8,10 @@ use rustc_hir::def::Res;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
+use rustc_lint::declare_tool_lint;
+use rustc_lint::impl_lint_pass;
 use rustc_middle::ty;
-use rustc_session::declare_tool_lint;
-use rustc_session::impl_lint_pass;
 use rustc_span::Span;
-use rustc_span::sym;
 
 use crate::diagnostics::emit_tiger_style_lint;
 use crate::test_context;
@@ -103,7 +102,7 @@ fn pat_is_irrefutable(cx: &LateContext<'_>, pat: &hir::Pat<'_>) -> bool {
         hir::PatKind::TupleStruct(qpath, pats, _) => {
             qpath_is_struct(&qpath) && pats.iter().all(|pat| pat_is_irrefutable(cx, pat))
         }
-        hir::PatKind::Ref(pat, ..) | hir::PatKind::Box(pat) | hir::PatKind::Deref(pat) => pat_is_irrefutable(cx, pat),
+        hir::PatKind::Ref(pat, ..) | hir::PatKind::Deref(pat) => pat_is_irrefutable(cx, pat),
         _ => false,
     }
 }
@@ -137,9 +136,7 @@ fn collect_variant_ids_from_pat(
             hir::PatExprKind::Lit { .. } => false,
         },
         hir::PatKind::Or(pats) => pats.iter().all(|pat| collect_variant_ids_from_pat(cx, pat, covered)),
-        hir::PatKind::Ref(pat, ..) | hir::PatKind::Box(pat) | hir::PatKind::Deref(pat) => {
-            collect_variant_ids_from_pat(cx, pat, covered)
-        }
+        hir::PatKind::Ref(pat, ..) | hir::PatKind::Deref(pat) => collect_variant_ids_from_pat(cx, pat, covered),
         _ => false,
     }
 }
@@ -220,7 +217,7 @@ fn is_exhaustive_unreachable_wildcard(cx: &LateContext<'_>, expr: &hir::Expr<'_>
                 };
                 let enum_hir_id = cx.tcx.local_def_id_to_hir_id(local_enum_def_id);
                 let enum_attrs = cx.tcx.hir_attrs(enum_hir_id);
-                if enum_attrs.iter().any(|attr| attr.has_name(sym::non_exhaustive))
+                if rustc_attr_ir::find_attr!(enum_attrs, rustc_attr_ir::AttributeKind::NonExhaustive(..))
                     || item_span_indicates_non_exhaustive(cx, cx.tcx.hir_span(enum_hir_id))
                 {
                     return false;

@@ -5,9 +5,9 @@ use rustc_hir::PatKind;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 use rustc_middle::ty;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
 use rustc_span::def_id::DefId;
 use rustc_span::sym;
 
@@ -107,10 +107,10 @@ impl<'tcx> LateLintPass<'tcx> for CatchAllOnEnum {
         // `match self { .. }` in a `&self` method (scrutinee `&Enum`) counts;
         // default binding modes let the arm patterns name the variants.
         let scrutinee_ty = cx.typeck_results().expr_ty(scrutinee).peel_refs();
-        let ty::Adt(adt, _) = scrutinee_ty.kind() else {
+        let ty::Adt(adt, _) = crate::rustc_compat::ty_kind(scrutinee_ty) else {
             return;
         };
-        if !adt.is_enum() || is_closed_std_enum(cx, *adt) {
+        if !adt.is_enum() || is_closed_std_enum(cx, adt) {
             return;
         }
 
@@ -134,7 +134,7 @@ impl<'tcx> LateLintPass<'tcx> for CatchAllOnEnum {
         }
 
         let message = "catch-all `_` on enum match returns deny value — new variants will be silently handled";
-        if let Some(suggestion) = expand_wildcard_suggestion(cx, *adt, arms) {
+        if let Some(suggestion) = expand_wildcard_suggestion(cx, adt, arms) {
             emit_tiger_style_lint_with_suggestion(
                 cx,
                 CATCH_ALL_ON_ENUM,
@@ -159,7 +159,7 @@ fn is_closed_std_enum(cx: &LateContext<'_>, adt: ty::AdtDef<'_>) -> bool {
 fn is_irrefutable(pat: &hir::Pat<'_>) -> bool {
     match pat.kind {
         PatKind::Wild | PatKind::Binding(_, _, _, None) => true,
-        PatKind::Binding(_, _, _, Some(inner)) | PatKind::Ref(inner, ..) | PatKind::Box(inner) => is_irrefutable(inner),
+        PatKind::Binding(_, _, _, Some(inner)) | PatKind::Ref(inner, ..) => is_irrefutable(inner),
         PatKind::Tuple(elements, _) => elements.iter().all(is_irrefutable),
         _ => false,
     }

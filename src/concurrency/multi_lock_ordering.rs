@@ -3,9 +3,9 @@ use rustc_hir as hir;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 use rustc_middle::ty;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
 
 use crate::diagnostics::LintSuggestion;
 use crate::diagnostics::emit_tiger_style_lint;
@@ -78,7 +78,9 @@ fn lock_field_count(cx: &LateContext<'_>, variant_data: &hir::VariantData<'_>) -
     variant_data
         .fields()
         .iter()
-        .filter(|field| ty_lock_kind(cx, cx.tcx.type_of(field.def_id).instantiate_identity()).is_some())
+        .filter(|field| {
+            ty_lock_kind(cx, cx.tcx.type_of(field.def_id).instantiate_identity().skip_normalization()).is_some()
+        })
         .count()
 }
 
@@ -102,7 +104,7 @@ fn item_order_comment_fact(cx: &LateContext<'_>, item: &hir::Item<'_>) -> bool {
     // Doc attributes (`///`, `/** */`, `#[doc = "..."]`) document the item.
     if attrs
         .iter()
-        .filter_map(hir::Attribute::doc_str)
+        .filter_map(|attr| rustc_ast::attr::AttributeExt::doc_str_and_fragment_kind(attr).map(|tuple| tuple.0))
         .any(|doc| doc.as_str().lines().any(text_documents_lock_order))
     {
         return true;

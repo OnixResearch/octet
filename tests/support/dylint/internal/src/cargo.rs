@@ -81,6 +81,11 @@ pub fn run(description: &str) -> Builder {
 }
 
 #[must_use]
+pub fn rustc(description: &str) -> Builder {
+    Builder::new("rustc", "Compiling", description)
+}
+
+#[must_use]
 pub fn test(description: &str) -> Builder {
     Builder::new("test", "Testing", description)
 }
@@ -157,6 +162,15 @@ impl Builder {
 /// Get metadata based on the current directory.
 pub fn current_metadata() -> Result<Metadata> {
     MetadataCommand::new().no_deps().exec().map_err(Into::into)
+}
+
+/// Get metadata at `dir`.
+pub fn metadata(dir: impl Into<PathBuf>) -> Result<Metadata> {
+    MetadataCommand::new()
+        .current_dir(dir)
+        .no_deps()
+        .exec()
+        .map_err(Into::into)
 }
 
 pub fn package_with_root(metadata: &Metadata, package_root: &Path) -> Result<Package> {

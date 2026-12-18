@@ -3,9 +3,9 @@ use rustc_hir::ExprKind;
 use rustc_hir::PatKind;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
+use rustc_lint::declare_tool_lint;
+use rustc_lint::impl_lint_pass;
 use rustc_middle::ty;
-use rustc_session::declare_tool_lint;
-use rustc_session::impl_lint_pass;
 
 use crate::diagnostics::emit_tiger_style_lint;
 
@@ -24,10 +24,10 @@ pub struct ForeignEnumCatchAll;
 impl_lint_pass!(ForeignEnumCatchAll => [FOREIGN_ENUM_CATCH_ALL]);
 
 fn enum_type<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx hir::Expr<'tcx>) -> Option<rustc_middle::ty::AdtDef<'tcx>> {
-    let ty::Adt(adt, _) = cx.typeck_results().expr_ty(expr).peel_refs().kind() else {
+    let ty::Adt(adt, _) = crate::rustc_compat::ty_kind(cx.typeck_results().expr_ty(expr).peel_refs()) else {
         return None;
     };
-    adt.is_enum().then_some(*adt)
+    adt.is_enum().then_some(adt)
 }
 
 impl<'tcx> LateLintPass<'tcx> for ForeignEnumCatchAll {

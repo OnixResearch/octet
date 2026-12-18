@@ -1,12 +1,19 @@
+use std::sync::Arc;
+use std::sync::Mutex;
+
+use rustc_ast as ast;
+use rustc_ast::HasAttrs;
 use rustc_hir as hir;
 use rustc_hir::ExprKind;
+use rustc_lint::EarlyContext;
+use rustc_lint::EarlyLintPass;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
+use rustc_lint::declare_tool_lint;
+use rustc_lint::impl_lint_pass;
 use rustc_middle::ty::Ty;
 use rustc_middle::ty::{self};
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
 use rustc_span::Span;
 
 use crate::diagnostics::emit_tiger_style_lint;
@@ -23,7 +30,73 @@ declare_tool_lint! {
     "narrowing integer cast without bounds check"
 }
 
-declare_lint_pass!(UncheckedNarrowing => [UNCHECKED_NARROWING]);
+pub type SharedTruncationAllowSpans = Arc<Mutex<Vec<Span>>>;
+
+pub fn new_shared_truncation_allow_spans() -> SharedTruncationAllowSpans {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+/// Early pass that records AST node spans carrying
+/// `#[allow(clippy::cast_possible_truncation)]` or
+/// `#[expect(clippy::cast_possible_truncation)]` before rustc's HIR attribute
+/// lowering discards lint attributes for unregistered foreign tools (`clippy`).
+pub struct UncheckedNarrowingAllowCollector {
+    allowed_spans: SharedTruncationAllowSpans,
+}
+
+impl UncheckedNarrowingAllowCollector {
+    pub fn new(allowed_spans: SharedTruncationAllowSpans) -> Self {
+        Self { allowed_spans }
+    }
+
+    fn record_if_allowed(&self, attrs: &[ast::Attribute], span: Span) {
+        if attrs.iter().any(ast_is_truncation_allow_attr)
+            && let Ok(mut spans) = self.allowed_spans.lock()
+        {
+            spans.push(span);
+        }
+    }
+}
+
+impl_lint_pass!(UncheckedNarrowingAllowCollector => []);
+
+impl EarlyLintPass for UncheckedNarrowingAllowCollector {
+    fn check_item(&mut self, _cx: &EarlyContext<'_>, item: &ast::Item) {
+        self.record_if_allowed(&item.attrs, item.span);
+    }
+
+    fn check_impl_item(&mut self, _cx: &EarlyContext<'_>, item: &ast::AssocItem) {
+        self.record_if_allowed(&item.attrs, item.span);
+    }
+
+    fn check_trait_item(&mut self, _cx: &EarlyContext<'_>, item: &ast::AssocItem) {
+        self.record_if_allowed(&item.attrs, item.span);
+    }
+
+    fn check_stmt(&mut self, _cx: &EarlyContext<'_>, stmt: &ast::Stmt) {
+        self.record_if_allowed(stmt.attrs(), stmt.span);
+    }
+
+    fn check_local(&mut self, _cx: &EarlyContext<'_>, local: &ast::Local) {
+        self.record_if_allowed(&local.attrs, local.span);
+    }
+
+    fn check_expr(&mut self, _cx: &EarlyContext<'_>, expr: &ast::Expr) {
+        self.record_if_allowed(&expr.attrs, expr.span);
+    }
+}
+
+pub struct UncheckedNarrowing {
+    allowed_spans: SharedTruncationAllowSpans,
+}
+
+impl UncheckedNarrowing {
+    pub fn new(allowed_spans: SharedTruncationAllowSpans) -> Self {
+        Self { allowed_spans }
+    }
+}
+
+impl_lint_pass!(UncheckedNarrowing => [UNCHECKED_NARROWING]);
 
 /// Width assumed for `usize`/`isize` sources. Findings must not depend on the
 /// compilation target, so pointer-sized sources use the widest pointer width
@@ -162,7 +235,7 @@ impl BoundFacts {
     /// Unsigned sources are never below `<target>::MIN`; signed sources also
     /// need a proven lower bound or negative values wrap.
     fn proves_safe_narrowing(self, source_ty: Ty<'_>) -> bool {
-        self.upper && (self.lower || !source_ty.is_signed())
+        self.upper && (self.lower || !matches!(source_ty.kind(), ty::Int(_)))
     }
 }
 
@@ -408,7 +481,8 @@ fn prior_same_block_assert_facts<'tcx>(
                         continue;
                     }
 
-                    // `assert!(cond)` lowers to `if !cond { panic }`, so code after it sees `!cond` false.
+                    // `assert!(cond)` lowers to `if !cond { panic }`, so code after it sees `!cond`
+                    // false.
                     facts = facts.union(condition_facts(cx, cond, false, inner, source_ty, target_ty));
                 }
 
@@ -422,9 +496,45 @@ fn prior_same_block_assert_facts<'tcx>(
     facts
 }
 
+/// Check whether an AST attribute is `#[allow(clippy::cast_possible_truncation)]`
+/// or `#[expect(clippy::cast_possible_truncation)]`.
+fn ast_is_truncation_allow_attr(attr: &ast::Attribute) -> bool {
+    if !(attr.has_name(rustc_span::sym::allow) || attr.has_name(rustc_span::sym::expect)) {
+        return false;
+    }
+
+    attr.meta_item_list().is_some_and(|items| {
+        items.iter().any(|item| {
+            item.meta_item().is_some_and(|meta| {
+                matches!(
+                    meta.path.segments.as_slice(),
+                    [tool, lint] if tool.ident.name.as_str() == "clippy"
+                        && lint.ident.name.as_str() == "cast_possible_truncation"
+                )
+            })
+        })
+    })
+}
+
 /// Check whether `attr` is `#[allow(clippy::cast_possible_truncation)]` or
 /// `#[expect(clippy::cast_possible_truncation)]`.
-fn is_truncation_allow_attr(attr: &hir::Attribute) -> bool {
+#[cfg(octet_has_lint_check_attr)]
+fn is_truncation_allow_attr(attr: &rustc_attr_ir::Attribute) -> bool {
+    let rustc_attr_ir::Attribute::Parsed(rustc_attr_ir::AttributeKind::LintCheck(checks)) = attr else {
+        return false;
+    };
+
+    checks.iter().any(|check| {
+        matches!(check.kind, rustc_attr_ir::lint::LintCheckKind::Allow | rustc_attr_ir::lint::LintCheckKind::Expect)
+            && check.lint_name_normalized.tool.is_some_and(|tool| tool.as_str() == "clippy")
+            && check.lint_name_normalized.name.as_str() == "cast_possible_truncation"
+    })
+}
+
+/// Check whether `attr` is `#[allow(clippy::cast_possible_truncation)]` or
+/// `#[expect(clippy::cast_possible_truncation)]`.
+#[cfg(not(octet_has_lint_check_attr))]
+fn is_truncation_allow_attr(attr: &rustc_attr_ir::Attribute) -> bool {
     if !(attr.has_name(rustc_span::sym::allow) || attr.has_name(rustc_span::sym::expect)) {
         return false;
     }
@@ -444,9 +554,25 @@ fn is_truncation_allow_attr(attr: &hir::Attribute) -> bool {
 
 /// Check if the cast is inside an item, method, statement, or expression marked
 /// `#[allow(clippy::cast_possible_truncation)]` (or `#[expect(...)]`).
-fn has_truncation_allow(cx: &LateContext<'_>, expr: &hir::Expr<'_>) -> bool {
+fn has_truncation_allow(
+    cx: &LateContext<'_>,
+    expr: &hir::Expr<'_>,
+    allowed_spans: &SharedTruncationAllowSpans,
+) -> bool {
+    let recorded = allowed_spans.lock().ok();
+    let span_is_allowed = |hir_id: hir::HirId| {
+        let Some(spans) = recorded.as_deref() else {
+            return false;
+        };
+        let node_span = cx.tcx.hir_span(hir_id);
+        let body_span = cx.tcx.hir_span_with_body(hir_id);
+        spans.iter().any(|&span| span == node_span || span == body_span)
+    };
+    if cx.tcx.hir_attrs(expr.hir_id).iter().any(is_truncation_allow_attr) || span_is_allowed(expr.hir_id) {
+        return true;
+    }
     for (hir_id, node) in cx.tcx.hir_parent_iter(expr.hir_id) {
-        if cx.tcx.hir_attrs(hir_id).iter().any(is_truncation_allow_attr) {
+        if cx.tcx.hir_attrs(hir_id).iter().any(is_truncation_allow_attr) || span_is_allowed(hir_id) {
             return true;
         }
         if matches!(node, hir::Node::Item(_)) {
@@ -486,7 +612,7 @@ impl<'tcx> LateLintPass<'tcx> for UncheckedNarrowing {
         }
 
         // Skip if inside #[allow(clippy::cast_possible_truncation)]
-        if has_truncation_allow(cx, expr) {
+        if has_truncation_allow(cx, expr, &self.allowed_spans) {
             return;
         }
 

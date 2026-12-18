@@ -10,6 +10,8 @@ use rustc_hir_typeck::expr_use_visitor::PlaceWithHirId;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 use rustc_middle::hir::nested_filter::OnlyBodies;
 use rustc_middle::mir::FakeReadCause;
 use rustc_middle::ty;
@@ -17,8 +19,6 @@ use rustc_middle::ty::adjustment::Adjust;
 use rustc_middle::ty::adjustment::AutoBorrow;
 use rustc_middle::ty::adjustment::AutoBorrowMutability;
 use rustc_middle::ty::adjustment::DerefAdjustKind;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
 use rustc_span::Symbol;
 
 use crate::diagnostics::LintSuggestion;

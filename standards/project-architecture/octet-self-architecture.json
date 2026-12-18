@@ -318,9 +318,10 @@
       "kind": "pure-value",
       "package": "toml",
       "permitted_caller_roles": [
-        "composition-root"
+        "composition-root",
+        "inbound-adapter"
       ],
-      "rationale": "the cargo runner parses bounded Cargo configuration values"
+      "rationale": "the cargo runner and rustc lint adapter parse bounded Cargo and dylint.toml configuration values"
     },
     {
       "edge_kinds": [

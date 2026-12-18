@@ -6,7 +6,6 @@ license = "AGPL-3.0-or-later"
 publish = false
 description = "Bounded four-version semantic merge relation prototype for Octet"
 repository = "https://github.com/OnixResearch/octet"
-homepage = "https://github.com/OnixResearch/octet"
 readme = "../../README.md"
 
 [lib]

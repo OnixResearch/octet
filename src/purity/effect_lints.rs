@@ -7,12 +7,12 @@ use rustc_hir::intravisit::Visitor;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
+use rustc_lint::declare_tool_lint;
+use rustc_lint::impl_lint_pass;
 use rustc_middle::hir::nested_filter::All;
 use rustc_middle::ty;
 use rustc_middle::ty::Ty;
 use rustc_middle::ty::TyCtxt;
-use rustc_session::declare_tool_lint;
-use rustc_session::impl_lint_pass;
 use rustc_span::Span;
 
 use crate::diagnostics::emit_tiger_style_lint;
@@ -572,12 +572,13 @@ fn global_state_declaration_span(cx: &LateContext<'_>, item: &hir::Item<'_>) -> 
             if span_is_from_thread_local_macro(cx, item.span) {
                 return None;
             }
-            let ty = cx.tcx.type_of(item.owner_id).instantiate_identity();
+            let ty = cx.tcx.type_of(item.owner_id).instantiate_identity().skip_normalization();
             let interior_mutable = !ty.is_freeze(cx.tcx, ty::TypingEnv::fully_monomorphized());
             (mutability.is_mut() || interior_mutable).then(|| item.span.source_callsite())
         }
         hir::ItemKind::Const(ident, ..) => {
-            let ty::Adt(adt, _) = cx.tcx.type_of(item.owner_id).instantiate_identity().kind() else {
+            let ty::Adt(adt, _) = cx.tcx.type_of(item.owner_id).instantiate_identity().skip_normalization().kind()
+            else {
                 return None;
             };
             let is_thread_local_key =
@@ -672,15 +673,19 @@ fn type_resource_handle_name<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>) -> Opti
                         return Some(name);
                     }
                 }
-                ty::Alias(ty::AliasTyKind::Opaque, alias) if !visited_opaques.contains(&alias.def_id) => {
-                    visited_opaques.push(alias.def_id);
-                    pending.extend(
-                        cx.tcx
-                            .explicit_item_bounds(alias.def_id)
-                            .iter_identity_copied()
-                            .filter_map(|(clause, _)| clause.as_projection_clause())
-                            .filter_map(|projection| projection.skip_binder().term.as_type()),
-                    );
+                ty::Alias(_, alias) => {
+                    if let ty::AliasTyKind::Opaque { def_id } = alias.kind
+                        && !visited_opaques.contains(&def_id)
+                    {
+                        visited_opaques.push(def_id);
+                        pending.extend(
+                            cx.tcx
+                                .explicit_item_bounds(def_id)
+                                .iter_identity_copied()
+                                .filter_map(|bound| bound.skip_normalization().0.as_projection_clause())
+                                .filter_map(|projection| projection.skip_binder().term.as_type()),
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -696,12 +701,12 @@ fn declared_return_ty<'tcx>(cx: &LateContext<'tcx>, decl: &hir::FnDecl<'_>, def_
         return None;
     }
     if cx.tcx.def_kind(def_id) == DefKind::Closure {
-        let ty::Closure(_, args) = cx.tcx.type_of(def_id).instantiate_identity().kind() else {
+        let ty::Closure(_, args) = cx.tcx.type_of(def_id).instantiate_identity().skip_normalization().kind() else {
             return None;
         };
         return Some(args.as_closure().sig().output().skip_binder());
     }
-    Some(cx.tcx.fn_sig(def_id).instantiate_identity().output().skip_binder())
+    Some(cx.tcx.fn_sig(def_id).instantiate_identity().skip_normalization().output().skip_binder())
 }
 
 fn returned_resource_handle(cx: &LateContext<'_>, decl: &hir::FnDecl<'_>, def_id: LocalDefId) -> Option<&'static str> {
@@ -1128,8 +1133,8 @@ struct NonConstCallFinder<'a, 'tcx> {
 impl<'tcx> Visitor<'tcx> for NonConstCallFinder<'_, 'tcx> {
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
         let callee_is_const = match expr.kind {
-            hir::ExprKind::Call(callee, _) => match self.typeck_results.expr_ty(callee).kind() {
-                ty::FnDef(callee_def_id, _) => self.tcx.is_const_fn(*callee_def_id),
+            hir::ExprKind::Call(callee, _) => match crate::rustc_compat::ty_kind(self.typeck_results.expr_ty(callee)) {
+                ty::FnDef(callee_def_id, _) => self.tcx.is_const_fn(callee_def_id),
                 _ => false,
             },
             hir::ExprKind::MethodCall(..) => self

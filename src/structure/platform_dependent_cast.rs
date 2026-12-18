@@ -5,9 +5,9 @@ use rustc_hir::intravisit::Visitor;
 use rustc_hir::intravisit::walk_expr;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 use rustc_middle::ty;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
 use rustc_span::sym;
 
 use crate::diagnostics::LintSuggestion;

@@ -1,7 +1,7 @@
 use rustc_hir as hir;
 use rustc_lint::LateLintPass;
 
-rustc_session::declare_tool_lint! {
+rustc_lint::declare_tool_lint! {
     /// Rejects direct `bool` parameters on public crate-owned callables and
     /// multiple direct `bool` parameters on private callables.
     ///
@@ -18,7 +18,7 @@ rustc_session::declare_tool_lint! {
     "raw boolean parameters obscure the domain meaning of arguments"
 }
 
-rustc_session::declare_lint_pass!(RawBoolParameter => [RAW_BOOL_PARAMETER]);
+rustc_lint::declare_lint_pass!(RawBoolParameter => [RAW_BOOL_PARAMETER]);
 
 /// Direct boolean parameters a non-public callable may take before positional
 /// flags become ambiguous. One private predicate flag remains practical.

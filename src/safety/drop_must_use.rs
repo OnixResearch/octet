@@ -1,11 +1,11 @@
+use rustc_attr_ir::AttributeKind;
+use rustc_attr_ir::find_attr;
 use rustc_hir as hir;
-use rustc_hir::attrs::AttributeKind;
-use rustc_hir::find_attr;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 use rustc_middle::ty;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
 use rustc_span::sym;
 
 use crate::diagnostics::emit_tiger_style_lint;

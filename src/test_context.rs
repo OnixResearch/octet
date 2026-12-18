@@ -1,6 +1,7 @@
+use rustc_attr_ir::Attribute as HirAttribute;
+use rustc_attr_ir::AttributeKind;
+use rustc_attr_ir::find_attr;
 use rustc_hir as hir;
-use rustc_hir::attrs::AttributeKind;
-use rustc_hir::find_attr;
 use rustc_lint::LateContext;
 use rustc_lint::LintContext;
 use rustc_session::Session;
@@ -49,7 +50,7 @@ impl TruthDomain {
     }
 }
 
-pub(crate) fn hir_attrs_indicate_test(sess: &Session, attrs: &[hir::Attribute]) -> bool {
+pub(crate) fn hir_attrs_indicate_test(sess: &Session, attrs: &[HirAttribute]) -> bool {
     attrs.iter().any(|attr| hir_attr_indicates_test(sess, attr))
 }
 
@@ -60,7 +61,13 @@ pub(crate) fn hir_attrs_indicate_test(sess: &Session, attrs: &[hir::Attribute]) 
 /// expansion; find such functions with [`ast_harness_test_fns`].
 pub(crate) fn ast_attrs_indicate_test(sess: &Session, attrs: &[rustc_ast::Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        (attr.has_name(sym::cfg) || attr.has_name(sym::cfg_trace))
+        let is_cfg_or_trace = attr.has_name(sym::cfg)
+            || matches!(
+                &attr.kind,
+                rustc_ast::AttrKind::Synthetic(synthetic)
+                    if matches!(**synthetic, rustc_ast::SyntheticAttr::CfgTrace(_))
+            );
+        is_cfg_or_trace
             && sess
                 .source_map()
                 .span_to_snippet(attr.span)
@@ -95,13 +102,22 @@ struct HarnessTestFns {
 impl HarnessTestFns {
     /// Records functions that share a name with a test marker in the same item list.
     fn record<'a>(&mut self, items: impl Iterator<Item = &'a rustc_ast::Item> + Clone) {
+        let has_test_marker = |attrs: &[rustc_ast::Attribute]| {
+            attrs.iter().any(|attr| {
+                #[cfg(octet_has_ast_generated_attr)]
+                let is_generated_marker =
+                    matches!(&attr.kind, rustc_ast::AttrKind::Generated(rustc_ast::GeneratedAttr::RustcTestMarker(_)));
+                #[cfg(not(octet_has_ast_generated_attr))]
+                let is_generated_marker = false;
+                attr.has_name(sym::rustc_test_marker) || is_generated_marker
+            })
+        };
         let markers = items
             .clone()
             .filter_map(|item| match &item.kind {
-                rustc_ast::ItemKind::Const(constant)
-                    if item.attrs.iter().any(|attr| attr.has_name(sym::rustc_test_marker)) =>
-                {
-                    Some(constant.ident.name)
+                rustc_ast::ItemKind::Const(constant) if has_test_marker(&item.attrs) => Some(constant.ident.name),
+                rustc_ast::ItemKind::Static(static_item) if has_test_marker(&item.attrs) => {
+                    Some(static_item.ident.name)
                 }
                 _ => None,
             })
@@ -202,7 +218,7 @@ struct HarnessMarkerSession {
 #[derive(Default)]
 struct HarnessMarkerCache {
     session: Option<HarnessMarkerSession>,
-    modules: std::collections::HashMap<rustc_span::def_id::LocalModDefId, HarnessMarkers>,
+    modules: std::collections::HashMap<rustc_span::def_id::LocalModId, HarnessMarkers>,
 }
 
 // Lints run the test-context walk for most expressions. Rescanning every item of
@@ -213,13 +229,14 @@ std::thread_local! {
         std::cell::RefCell::new(HarnessMarkerCache::default());
 }
 
-fn module_harness_markers(cx: &LateContext<'_>, module: rustc_span::def_id::LocalModDefId) -> HarnessMarkers {
+fn module_harness_markers(cx: &LateContext<'_>, module: rustc_span::def_id::LocalModId) -> HarnessMarkers {
     cx.tcx
         .hir_module_free_items(module)
         .filter_map(|id| {
             let candidate = cx.tcx.hir_item(id);
-            let hir::ItemKind::Const(marker_ident, ..) = candidate.kind else {
-                return None;
+            let marker_ident = match candidate.kind {
+                hir::ItemKind::Const(marker_ident, ..) | hir::ItemKind::Static(_, marker_ident, ..) => marker_ident,
+                _ => return None,
             };
             find_attr!(cx.tcx.hir_attrs(candidate.hir_id()), AttributeKind::RustcTestMarker(..))
                 .then(|| (cx.tcx.local_parent(candidate.owner_id.def_id), marker_ident.name))
@@ -310,16 +327,14 @@ fn attribute_close(body: &str) -> Option<usize> {
     None
 }
 
-fn hir_attr_indicates_test(sess: &Session, attr: &hir::Attribute) -> bool {
-    if !attr.has_name(sym::cfg) {
-        return false;
-    }
-
-    let Ok(source) = sess.source_map().span_to_snippet(attr.span()) else {
+fn hir_attr_indicates_test(sess: &Session, attr: &HirAttribute) -> bool {
+    let HirAttribute::Parsed(AttributeKind::CfgTrace(entries)) = attr else {
         return false;
     };
 
-    cfg_attr_source_requires_test(&source)
+    entries.iter().any(|(_, span)| {
+        sess.source_map().span_to_snippet(*span).is_ok_and(|source| cfg_attr_source_requires_test(&source))
+    })
 }
 
 fn cfg_attr_source_requires_test(source: &str) -> bool {

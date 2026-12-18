@@ -10,7 +10,7 @@
     };
     flake-utils.url = "github:numtide/flake-utils";
     dylint-src = {
-      url = "github:trailofbits/dylint/0e0a71eefe6f01563d11acc6e1d7af1d505934a9";
+      url = "github:trailofbits/dylint/5c86a60bf7387a3ec755837029c591815169ecd1";
       flake = false;
     };
     valence = {
@@ -58,8 +58,14 @@
       ...
     }:
     let
+      # Supported non-nightly stable Rust release verified with RUSTC_BOOTSTRAP=1
+      # + rustc-dev at build time and clean stable compilation for consumers.
+      stableRustVersion = "1.100.1";
+
       # Consumer-check helper — usable from any downstream flake.
       # Runs Octet lints against consumer code via nix flake check.
+      # Set `toolchainChannel = "stable"` to lint with stable Rust instead of
+      # the default pinned nightly toolchain.
       mkConsumerCheck =
         {
           system,
@@ -67,6 +73,7 @@
           packages ? [ ],
           cargoExtraArgs ? null,
           cargoLock ? null,
+          toolchainChannel ? "nightly",
           nativeBuildInputs ? [ ],
           buildInputs ? [ ],
         }:
@@ -75,10 +82,30 @@
             inherit system;
             overlays = [ (import rust-overlay) (final: prev: { cargo-llvm-cov = prev.cargo-llvm-cov.overrideAttrs (_: { doCheck = false; }); }) ];
           };
-          tsRustToolchain = pkgs.rust-bin.fromRustupToolchainFile "${self}/rust-toolchain.toml";
+          useStable =
+            if toolchainChannel == "stable" then
+              true
+            else if toolchainChannel == "nightly" then
+              false
+            else
+              throw "mkConsumerCheck: unsupported toolchainChannel `${toolchainChannel}` (expected \"nightly\" or \"stable\")";
+          tsRustToolchain =
+            if useStable then
+              pkgs.rust-bin.stable.${stableRustVersion}.default.override {
+                extensions = [
+                  "rust-src"
+                  "rustc-dev"
+                  "llvm-tools-preview"
+                ];
+              }
+            else
+              pkgs.rust-bin.fromRustupToolchainFile "${self}/rust-toolchain.toml";
           tsHostTriple = pkgs.stdenv.hostPlatform.rust.rustcTarget;
           tsToolchainChannel =
-            (builtins.fromTOML (builtins.readFile "${self}/rust-toolchain.toml")).toolchain.channel;
+            if useStable then
+              stableRustVersion
+            else
+              (builtins.fromTOML (builtins.readFile "${self}/rust-toolchain.toml")).toolchain.channel;
           tsRustupToolchain =
             if pkgs.lib.hasSuffix tsHostTriple tsToolchainChannel then
               tsToolchainChannel
@@ -110,8 +137,21 @@
             tsRustupShim
           ];
 
-          octetPkg = self.packages.${system}.default;
-          driverPkg = self.packages.${system}.dylint-driver;
+          octetPkg =
+            if useStable then
+              self.packages.${system}.octet-stable
+            else
+              self.packages.${system}.default;
+          driverPkg =
+            if useStable then
+              self.packages.${system}.dylint-driver-stable
+            else
+              self.packages.${system}.dylint-driver;
+          cargoOctetPkg =
+            if useStable then
+              self.packages.${system}.cargo-octet-stable
+            else
+              self.packages.${system}.cargo-octet;
           sharedLibSuffix = if pkgs.stdenv.hostPlatform.isDarwin then ".dylib" else ".so";
           dllPrefix = if pkgs.stdenv.hostPlatform.isDarwin then "lib" else "lib";
           # Dylint parses the library filename as lib<name>@<toolchain>.<ext>
@@ -156,7 +196,7 @@
               mkdir -p "$CARGO_HOME"
               cp "${consumerVendorDir}/config.toml" "$CARGO_HOME/config.toml"
             ''}
-            ${self.packages.${system}.cargo-octet}/bin/cargo-octet check ${packageArgs}${cargoCheckTail}
+            ${cargoOctetPkg}/bin/cargo-octet check ${packageArgs}${cargoCheckTail}
             mkdir -p "$out"
           '';
 
@@ -1531,82 +1571,290 @@
           ln -s "${octet}/lib/${octetLibraryName}" "$out/lib/${octetUiLibraryName}"
         '';
 
-        # Dylint driver binary — used by mkConsumerCheck to run lints.
-        # Patches the upstream driver source to add a binary target, then
-        # builds offline with vendored deps.
-        dylintDriverSrc = pkgs.runCommand "dylint-driver-src" { } ''
-                    cp -r ${dylint-src} $out
-                    chmod -R u+w $out
-                    cat > $out/driver/src/main.rs <<'MAIN'
-          #![feature(rustc_private)]
-          fn main() {
-              let args: Vec<_> = std::env::args_os().collect();
-              dylint_driver::dylint_driver(&args).unwrap_or_else(|e| {
-                  eprintln!("dylint-driver: {e:#}");
-                  std::process::exit(1);
-              });
-          }
-          MAIN
+        # Multi-toolchain Dylint driver binary — built from the repo's
+        # capability-probed `tests/support/ui-driver` + `tests/support/dylint`
+        # so it compiles offline on both stable (`RUSTC_BOOTSTRAP=1` +
+        # `rustc-dev`) and nightly toolchains.
+        mkDylintDriver =
+          {
+            toolchain,
+            rustupToolchainName,
+            libPath,
+            rustupHome,
+            shimPath,
+            rustcBootstrap ? false,
+          }:
+          let
+            unwrapped = pkgs.stdenv.mkDerivation {
+              pname = "dylint-driver";
+              version = "6.7.0";
+              src = uiDriverSrc;
+              nativeBuildInputs = nativeBuildInputs ++ [
+                pkgs.git
+                pkgs.python3
+                toolchain
+              ];
+              buildInputs =
+                buildInputs
+                ++ (with pkgs; [
+                  curl
+                  libgit2
+                ]);
+              LD_LIBRARY_PATH = libPath;
+              RUSTUP_TOOLCHAIN = rustupToolchainName;
+              LIBGIT2_SYS_USE_PKG_CONFIG = "1";
+              dontConfigure = true;
+
+              buildPhase = ''
+                runHook preBuild
+                export PATH="${shimPath}:$PATH"
+                ${pkgs.lib.optionalString rustcBootstrap "export RUSTC_BOOTSTRAP=1"}
+                export CARGO_HOME="$PWD/.cargo-home"
+                mkdir -p "$CARGO_HOME"
+                cp "${uiDriverVendorDir}/config.toml" "$CARGO_HOME/config.toml"
+                cargo build --manifest-path ui-driver/Cargo.toml --release --offline --locked
+                runHook postBuild
+              '';
+
+              installPhase = ''
+                runHook preInstall
+                mkdir -p "$out/bin"
+                driver_bin=""
+                for candidate in \
+                  target/release/octet-ui-driver \
+                  target/release/octet_ui_driver \
+                  ui-driver/target/release/octet-ui-driver \
+                  ui-driver/target/release/octet_ui_driver
+                do
+                  if [ -f "$candidate" ]; then
+                    driver_bin="$candidate"
+                    break
+                  fi
+                done
+                if [ -z "$driver_bin" ]; then
+                  echo "dylint driver binary not found" >&2
+                  exit 1
+                fi
+                cp "$driver_bin" "$out/bin/dylint-driver"
+                runHook postInstall
+              '';
+            };
+          in
+          pkgs.symlinkJoin {
+            name = "dylint-driver-${unwrapped.version}";
+            paths = [ unwrapped ];
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            postBuild = ''
+              wrapProgram "$out/bin/dylint-driver" \
+                --prefix LD_LIBRARY_PATH : "${libPath}" \
+                --set RUSTUP_HOME "${rustupHome}" \
+                --set RUSTUP_TOOLCHAIN "${rustupToolchainName}"
+            '';
+          };
+
+        dylintDriver = mkDylintDriver {
+          toolchain = rustToolchain;
+          rustupToolchainName = rustupToolchain;
+          libPath = rustToolchainLibPath;
+          rustupHome = dylintRustupHome;
+          shimPath = dylintShimPath;
+        };
+
+        # Stable Rust toolchain (1.100.1 + rustc-dev) — uses RUSTC_BOOTSTRAP=1
+        # only when compiling the `octet` cdylib and `dylint-driver`; consumer
+        # code runs under plain stable Rust without RUSTC_BOOTSTRAP.
+        stableRustToolchain = pkgs.rust-bin.stable.${stableRustVersion}.default.override {
+          extensions = [
+            "rust-src"
+            "rustc-dev"
+            "llvm-tools-preview"
+          ];
+        };
+        stableRustupToolchain = "${stableRustVersion}-${hostTriple}";
+        stableCraneLib = (crane.mkLib pkgs).overrideToolchain stableRustToolchain;
+        stableRustToolchainLibPath = pkgs.lib.makeLibraryPath [ stableRustToolchain ];
+        stableRustupShim = pkgs.writeShellScriptBin "rustup" ''
+          toolchain="''${RUSTUP_TOOLCHAIN:-${stableRustupToolchain}}"
+          case "$1" in
+            which) which "$2" ;;
+            show)
+              if [ "$2" = "active-toolchain" ]; then
+                echo "$toolchain (default)"
+              else
+                echo "$toolchain"
+              fi
+              ;;
+            *) echo "rustup shim: unsupported: $*" >&2; exit 1 ;;
+          esac
         '';
-
-        dylintDriverVendorDir = craneLib.vendorCargoDeps {
-          cargoLock = "${dylint-src}/driver/Cargo.lock";
-        };
-
-        dylintDriverUnwrapped = pkgs.stdenv.mkDerivation {
-          pname = "dylint-driver";
-          version = "5.0.0";
-          src = dylintDriverSrc;
-          nativeBuildInputs = checkNativeBuildInputs ++ [ rustToolchain ];
-          buildInputs =
+        stableCargoShim = pkgs.writeShellScriptBin "cargo" ''
+          export RUSTUP_TOOLCHAIN="''${RUSTUP_TOOLCHAIN:-${stableRustupToolchain}}"
+          exec ${stableRustToolchain}/bin/cargo "$@"
+        '';
+        stableDylintShimPath = pkgs.lib.makeBinPath [
+          stableCargoShim
+          stableRustupShim
+          stableRustToolchain
+        ];
+        stableDylintRustupHome = pkgs.linkFarm "octet-dylint-rustup-home-stable" [
+          {
+            name = "toolchains/${stableRustupToolchain}";
+            path = stableRustToolchain;
+          }
+        ];
+        stableCargoArtifacts = stableCraneLib.buildDepsOnly {
+          inherit
+            src
+            nativeBuildInputs
             buildInputs
-            ++ (with pkgs; [
-              curl
-              libgit2
-            ]);
-          LD_LIBRARY_PATH = rustToolchainLibPath;
-          # Setting RUSTUP_TOOLCHAIN to "nightly-<triple>" (without date)
-          # makes the build.rs skip cloning the clippy repo for extra symbols
-          # while still parsing as a valid toolchain string.
-          RUSTUP_TOOLCHAIN = "nightly-${hostTriple}";
-          LIBGIT2_SYS_USE_PKG_CONFIG = "1";
-          dontConfigure = true;
-
-          buildPhase = ''
-            runHook preBuild
-            export PATH="${dylintShimPath}:$PATH"
-            export CARGO_HOME="$PWD/.cargo-home"
-            mkdir -p "$CARGO_HOME"
-            cp "${dylintDriverVendorDir}/config.toml" "$CARGO_HOME/config.toml"
-            cd driver
-            cargo build --release --offline
-            runHook postBuild
+            cargoVendorDir
+            ;
+          extraDummyScript = ''
+            rm -rf "$out/vendor/cargo"
+            ln -s ${./vendor/cargo} "$out/vendor/cargo"
           '';
-
-          installPhase = ''
-            runHook preInstall
-            mkdir -p "$out/bin"
-            driver_bin=$(find .. -name 'dylint_driver' -type f -executable | head -1)
-            if [ -z "$driver_bin" ]; then
-              echo "dylint_driver binary not found" >&2
-              exit 1
-            fi
-            cp "$driver_bin" "$out/bin/dylint-driver"
-            runHook postInstall
-          '';
+          RUSTC_BOOTSTRAP = "1";
+          RUSTUP_TOOLCHAIN = stableRustupToolchain;
         };
-
-        dylintDriver = pkgs.symlinkJoin {
-          name = "dylint-driver-${dylintDriverUnwrapped.version}";
-          paths = [ dylintDriverUnwrapped ];
+        octetStable = stableCraneLib.buildPackage {
+          inherit
+            src
+            nativeBuildInputs
+            buildInputs
+            cargoVendorDir
+            ;
+          cargoArtifacts = stableCargoArtifacts;
+          pname = "octet-stable";
+          version = octetVersion;
+          cargoExtraArgs = "-p octet --lib";
+          RUSTC_BOOTSTRAP = "1";
+          doCheck = false;
+        };
+        octetUiLibraryNameStable = "${sharedLibraryPrefix}octet@${stableRustupToolchain}${sharedLibrarySuffix}";
+        octetUiLibraryStable = pkgs.runCommand "octet-ui-library-stable" { } ''
+          mkdir -p "$out/lib"
+          ln -s "${octetStable}/lib/${octetLibraryName}" "$out/lib/${octetUiLibraryNameStable}"
+        '';
+        dylintDriverStable = mkDylintDriver {
+          toolchain = stableRustToolchain;
+          rustupToolchainName = stableRustupToolchain;
+          libPath = stableRustToolchainLibPath;
+          rustupHome = stableDylintRustupHome;
+          shimPath = stableDylintShimPath;
+          rustcBootstrap = true;
+        };
+        cargoOctetStableRuntimePath = pkgs.symlinkJoin {
+          name = "cargo-octet-stable-runtime-path";
+          paths = [
+            stableCargoShim
+            stableRustupShim
+            stableRustToolchain
+            pkgs.stdenv.cc
+            pkgs.clang
+            pkgs.mold
+            pkgs.ast-grep
+            pkgs.cargo-llvm-cov
+            pkgs.cargo-mutants
+            octetVerus
+            octetProductionVerus
+          ];
+        };
+        cargoOctetStableUnwrapped = stableCraneLib.buildPackage {
+          inherit
+            src
+            nativeBuildInputs
+            buildInputs
+            cargoVendorDir
+            ;
+          cargoArtifacts = stableCargoArtifacts;
+          pname = "cargo-octet-stable";
+          version = octetVersion;
+          cargoExtraArgs = "-p cargo-octet";
+          doCheck = false;
+        };
+        cargoOctetStable = pkgs.symlinkJoin {
+          name = "cargo-octet-stable-${octetVersion}";
+          paths = [ cargoOctetStableUnwrapped ];
           nativeBuildInputs = [ pkgs.makeWrapper ];
           postBuild = ''
-            wrapProgram "$out/bin/dylint-driver" \
-              --prefix LD_LIBRARY_PATH : "${rustToolchainLibPath}" \
-              --set RUSTUP_HOME "${dylintRustupHome}" \
-              --set RUSTUP_TOOLCHAIN "${rustupToolchain}"
+            for bin in cargo-octet cargo-slotcar cargo-tigerstyle; do
+              wrapProgram "$out/bin/$bin" \
+                --prefix PATH : "${cargoOctetStableRuntimePath}/bin" \
+                --prefix LD_LIBRARY_PATH : "${stableRustToolchainLibPath}" \
+                --set OCTET_TOOLCHAIN "${stableRustupToolchain}" \
+                --set OCTET_DRIVER_PATH "${dylintDriverStable}/bin/dylint-driver" \
+                --set OCTET_LINT_LIB "${octetUiLibraryStable}/lib/${octetUiLibraryNameStable}" \
+                --set OCTET_COVERAGE_CARGO "${stableCargoShim}/bin/cargo" \
+                --set OCTET_COVERAGE_PATH "${cargoOctetStableRuntimePath}/bin" \
+                --set OCTET_COVERAGE_CARGO_CONFIG "${cargoVendorDir}/config.toml" \
+                --set OCTET_COVERAGE_LD_LIBRARY_PATH "${stableRustToolchainLibPath}" \
+                --set OCTET_MUTATION_CARGO "${stableCargoShim}/bin/cargo" \
+                --set OCTET_MUTATION_PATH "${cargoOctetStableRuntimePath}/bin" \
+                --set OCTET_MUTATION_CARGO_CONFIG "${cargoVendorDir}/config.toml" \
+                --set OCTET_MUTATION_LD_LIBRARY_PATH "${stableRustToolchainLibPath}" \
+                --set OCTET_HEGEL_CARGO "${stableCargoShim}/bin/cargo" \
+                --set OCTET_HEGEL_PATH "${cargoOctetStableRuntimePath}/bin" \
+                --set OCTET_HEGEL_CARGO_CONFIG "${cargoVendorDir}/config.toml" \
+                --set OCTET_HEGEL_LD_LIBRARY_PATH "${stableRustToolchainLibPath}"
+            done
           '';
         };
+        stableConsumerSmokeCheck =
+          pkgs.runCommand "octet-stable-consumer-smoke"
+            {
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              unset RUSTC_BOOTSTRAP
+              work="$PWD/consumer"
+              mkdir -p "$work/src"
+              cat > "$work/Cargo.toml" <<'EOF'
+              [package]
+              name = "stable-consumer-smoke"
+              version = "0.1.0"
+              edition = "2024"
+
+              [workspace.metadata.octet]
+              default_scope = ["-p", "stable-consumer-smoke"]
+              cargo_check_args = ["--lib", "--locked"]
+              EOF
+              cat > "$work/Cargo.lock" <<'EOF'
+              version = 4
+
+              [[package]]
+              name = "stable-consumer-smoke"
+              version = "0.1.0"
+              EOF
+              cat > "$work/dylint.toml" <<'EOF'
+              [octet]
+
+              [octet.lint_levels]
+              unchecked_division = "deny"
+              EOF
+              cat > "$work/src/lib.rs" <<'EOF'
+              pub fn average(total: u64, count: u64) -> u64 {
+                  total / count
+              }
+              EOF
+
+              cd "$work"
+              export HOME="$PWD/.home"
+              mkdir -p "$HOME"
+              set +e
+              ${cargoOctetStable}/bin/cargo-octet check --output-format json > "$work/fail.jsonl" 2> "$work/fail.err"
+              fail_status="$?"
+              set -e
+              test "$fail_status" -eq 1
+              grep -F "unchecked_division" "$work/fail.jsonl" > /dev/null
+
+              cat > "$work/src/lib.rs" <<'EOF'
+              pub fn average(total: u64, count: u64) -> Option<u64> {
+                  total.checked_div(count)
+              }
+              EOF
+              ${cargoOctetStable}/bin/cargo-octet check --output-format json > "$work/pass.jsonl" 2> "$work/pass.err"
+              mkdir -p "$out"
+            '';
 
         cargoOctet = pkgs.symlinkJoin {
           name = "cargo-octet-${octetVersion}";
@@ -3465,9 +3713,11 @@
           nickel-1-17-0 = nickel;
           default = octet;
           octet = octet;
+          octet-stable = octetStable;
           slotcar = octet;
           tigerstyle = octet;
           cargo-octet = cargoOctet;
+          cargo-octet-stable = cargoOctetStable;
           cargo-llvm-cov-provider = pkgs.cargo-llvm-cov;
           cargo-mutants-provider = pkgs.cargo-mutants;
           mirai-source-provider = miraiSourceProvider;
@@ -3476,6 +3726,7 @@
           fingerprint-docs-downstream-smoke = fingerprintDocsDownstreamSmoke;
           cairn = publicDependencies.cairn;
           dylint-driver = dylintDriver;
+          dylint-driver-stable = dylintDriverStable;
           octet-standards = octetStandards;
           slotcar-standards = octetStandards;
           tigerstyle-standards = octetStandards;
@@ -3503,6 +3754,10 @@
         apps = {
           cargo-octet = flake-utils.lib.mkApp {
             drv = cargoOctet;
+            exePath = "/bin/cargo-octet";
+          };
+          cargo-octet-stable = flake-utils.lib.mkApp {
+            drv = cargoOctetStable;
             exePath = "/bin/cargo-octet";
           };
 
@@ -5192,6 +5447,7 @@
             slotcar-standards-nix-closure-manifest = self.checks.${system}.octet-standards-nix-closure-manifest;
             policy-artifact-consumer-fixture = policyArtifactConsumerFixtureCheck;
             policy-artifact-consumer-noncompliant-fixture = policyArtifactConsumerNoncompliantFixtureCheck;
+            stable-consumer-smoke = stableConsumerSmokeCheck;
 
             # Expected-green gate for CI. The full `nix flake check` also runs
             # rails that wait on owner review (reviewed object-corpus sources,
@@ -5276,6 +5532,28 @@
           OCTET_HEGEL_LD_LIBRARY_PATH = rustToolchainLibPath;
           shellHook = ''
             export PATH="${dylintShimPath}:$PATH"
+          '';
+        };
+
+        devShells.stable = stableCraneLib.devShell {
+          inherit buildInputs;
+
+          packages = [
+            stableCargoShim
+            stableRustupShim
+            pkgs.cargo-nextest
+            pkgs.jq
+            nickel
+            octetStandards
+          ];
+
+          inputsFrom = [ octetStable ];
+
+          LD_LIBRARY_PATH = stableRustToolchainLibPath;
+          RUSTC_BOOTSTRAP = "1";
+          RUSTUP_TOOLCHAIN = stableRustupToolchain;
+          shellHook = ''
+            export PATH="${stableDylintShimPath}:$PATH"
           '';
         };
       }

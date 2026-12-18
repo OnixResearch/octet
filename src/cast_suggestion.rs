@@ -55,9 +55,9 @@ fn try_from_rewrite(path: ConversionFailurePath, target_name: &str, inner: &str)
 fn enclosing_return_ty<'tcx>(cx: &LateContext<'tcx>) -> Option<ty::Ty<'tcx>> {
     let owner = cx.tcx.hir_body_owner_def_id(cx.enclosing_body?);
     match cx.tcx.def_kind(owner) {
-        DefKind::Fn | DefKind::AssocFn => {
-            Some(cx.tcx.instantiate_bound_regions_with_erased(cx.tcx.fn_sig(owner).instantiate_identity().output()))
-        }
+        DefKind::Fn | DefKind::AssocFn => Some(cx.tcx.instantiate_bound_regions_with_erased(
+            cx.tcx.fn_sig(owner).instantiate_identity().skip_normalization().output(),
+        )),
         DefKind::Closure => match cx.typeck_results().node_type(cx.tcx.local_def_id_to_hir_id(owner)).kind() {
             ty::Closure(_, args) => {
                 Some(cx.tcx.instantiate_bound_regions_with_erased(args.as_closure().sig().output()))
@@ -81,7 +81,8 @@ fn try_from_error_ty<'tcx>(
         .associated_items(try_from)
         .filter_by_name_unhygienic_and_kind(Symbol::intern("Error"), ty::AssocTag::Type)
         .next()?;
-    let projection = ty::Ty::new_projection(cx.tcx, error.def_id, [target_ty, source_ty]);
+    let projection =
+        ty::Unnormalized::new(ty::Ty::new_projection(cx.tcx, ty::IsRigid::No, error.def_id, [target_ty, source_ty]));
     cx.tcx.try_normalize_erasing_regions(cx.typing_env(), projection).ok()
 }
 

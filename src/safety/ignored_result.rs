@@ -6,9 +6,9 @@ use rustc_hir::StmtKind;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 use rustc_middle::ty;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
 use rustc_span::Symbol;
 use rustc_span::sym;
 
@@ -234,7 +234,8 @@ fn ignored_result_expr_suggestion(cx: &LateContext<'_>, expr: &hir::Expr<'_>) ->
 
 fn ignored_result_suggestion(cx: &LateContext<'_>, local: &hir::LetStmt<'_>) -> Option<LintSuggestion> {
     let init = local.init?;
-    // `local.span` includes the trailing `;`; replace only `let _ = <init>` so the statement keeps it.
+    // `local.span` includes the trailing `;`; replace only `let _ = <init>` so the statement keeps
+    // it.
     if !local.span.contains(init.span) {
         return None;
     }

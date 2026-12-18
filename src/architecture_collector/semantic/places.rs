@@ -146,7 +146,7 @@ fn inspect_rvalue<'tcx>(
                 span_id: Some(ctx.span_id.to_owned()),
             });
         }
-        rustc_middle::mir::Rvalue::Use(rustc_middle::mir::Operand::Move(moved))
+        rustc_middle::mir::Rvalue::Use(rustc_middle::mir::Operand::Move(moved), _)
         | rustc_middle::mir::Rvalue::Cast(_, rustc_middle::mir::Operand::Move(moved), _)
             if !moved.projection.is_empty() =>
         {
@@ -292,6 +292,9 @@ pub(super) fn projection_label(place: &rustc_middle::mir::Place<'_>) -> String {
             rustc_middle::mir::ProjectionElem::Downcast(_, variant) => format!("@{}", variant.as_usize()),
             rustc_middle::mir::ProjectionElem::OpaqueCast(_) => "opaque".to_owned(),
             rustc_middle::mir::ProjectionElem::UnwrapUnsafeBinder(_) => "binder".to_owned(),
+            rustc_middle::mir::ProjectionElem::PhantomDeref => "phantom_deref".to_owned(),
+            #[cfg(octet_has_mir_projection_wrap)]
+            rustc_middle::mir::ProjectionElem::Wrap(_) => "wrap".to_owned(),
         };
         parts.push(part);
     }

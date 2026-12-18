@@ -242,8 +242,13 @@ business-domain validity, or performance.
 
 ### Why Dylint or nightly?
 
-Several checks use compiler internals. Pin the Octet revision and use its Nix
-runner to keep the compiler and Dylint library compatible.
+Several checks use compiler internals (`rustc_private`). Octet probes compiler
+capabilities at build time (`build.rs` + `src/rustc_compat.rs`) so the lint
+library and driver build on both current stable Rust (`1.100.1+` via `rustc-dev`
+and `RUSTC_BOOTSTRAP=1` at build time only) and `nightly-2026-12-18`. Use
+`nix run .#cargo-octet -- check` (default nightly) or
+`nix run .#cargo-octet-stable -- check` (stable) to keep the compiler and Dylint
+library matched.
 
 ### What data leaves my repository?
 

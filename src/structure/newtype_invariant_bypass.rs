@@ -7,7 +7,7 @@ const FROM_TRAIT_NAME: &str = "From";
 const FROM_TRAIT_ARG_COUNT: usize = 2;
 // Detects source shapes that let callers bypass a registered refined newtype's
 // constructor and validation boundary.
-rustc_session::declare_tool_lint! {
+rustc_lint::declare_tool_lint! {
     pub tigerstyle::NEWTYPE_INVARIANT_BYPASS,
     Allow,
     "registered refined newtype exposes an invariant bypass"
@@ -17,7 +17,7 @@ pub struct NewtypeInvariantBypass {
     catalog: octet_lint_metadata::nominal_domain::NominalDomainCatalog,
 }
 
-rustc_session::impl_lint_pass!(NewtypeInvariantBypass => [NEWTYPE_INVARIANT_BYPASS]);
+rustc_lint::impl_lint_pass!(NewtypeInvariantBypass => [NEWTYPE_INVARIANT_BYPASS]);
 
 impl NewtypeInvariantBypass {
     #[must_use]
@@ -138,7 +138,7 @@ fn from_input_representation(
     if !impl_trait_is_from(impl_block) {
         return None;
     }
-    let trait_ref = cx.tcx.impl_trait_ref(item.owner_id.def_id).instantiate_identity();
+    let trait_ref = cx.tcx.impl_trait_ref(item.owner_id.def_id).instantiate_identity().skip_normalization();
     if trait_ref.args.len() < FROM_TRAIT_ARG_COUNT {
         return None;
     }
@@ -158,7 +158,7 @@ fn deref_target_representation(
         if impl_item.ident.name != rustc_span::sym::Target {
             continue;
         }
-        let resolved = cx.tcx.type_of(impl_item.owner_id.def_id).instantiate_identity();
+        let resolved = cx.tcx.type_of(impl_item.owner_id.def_id).instantiate_identity().skip_normalization();
         return raw_representation_or_view(cx, resolved);
     }
     None
@@ -253,7 +253,7 @@ impl<'tcx> LateLintPass<'tcx> for NewtypeInvariantBypass {
                     return;
                 };
                 for field in fields.fields() {
-                    let resolved = cx.tcx.type_of(field.def_id).instantiate_identity();
+                    let resolved = cx.tcx.type_of(field.def_id).instantiate_identity().skip_normalization();
                     if cx.tcx.visibility(field.def_id).is_public()
                         && direct_raw_representation(cx, resolved) == Some(policy.raw_representation)
                     {

@@ -1,7 +1,7 @@
 use rustc_errors::Applicability;
 use rustc_hir as hir;
 use rustc_lint::LateLintPass;
-use rustc_session::declare_tool_lint;
+use rustc_lint::declare_tool_lint;
 
 use crate::diagnostics::LintSuggestion;
 use crate::diagnostics::emit_tiger_style_lint_with_suggestion;
@@ -18,7 +18,7 @@ declare_tool_lint! {
 
 pub struct NumericUnits;
 
-rustc_session::impl_lint_pass!(NumericUnits => [NUMERIC_UNITS]);
+rustc_lint::impl_lint_pass!(NumericUnits => [NUMERIC_UNITS]);
 
 /// Words that imply a measurable quantity, matched as whole identifier words.
 const QUANTITY_WORDS: &[&str] = &[
@@ -98,7 +98,7 @@ impl<'tcx> LateLintPass<'tcx> for NumericUnits {
             return;
         }
         let name = field.ident.name.as_str();
-        let resolved = cx.tcx.type_of(field.def_id).instantiate_identity();
+        let resolved = cx.tcx.type_of(field.def_id).instantiate_identity().skip_normalization();
         if should_report_quantity(name, resolved_type_is_raw_primitive(resolved)) {
             report_late_quantity(cx, name, field.ident.span);
         }
@@ -116,7 +116,7 @@ impl<'tcx> LateLintPass<'tcx> for NumericUnits {
         if matches!(kind, rustc_hir::intravisit::FnKind::Closure) || span.from_expansion() {
             return;
         }
-        let signature = cx.tcx.fn_sig(def_id).instantiate_identity().skip_binder();
+        let signature = cx.tcx.fn_sig(def_id).instantiate_identity().skip_normalization().skip_binder();
         for (parameter, resolved) in body.params.iter().zip(signature.inputs()) {
             let hir::PatKind::Binding(_, _, ident, _) = parameter.pat.kind else {
                 continue;

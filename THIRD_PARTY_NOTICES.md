@@ -10,7 +10,7 @@ it is not an exhaustive license inventory of Cargo or Nix dependency closures.
 - Paths: `tests/support/dylint/driver/`, `tests/support/dylint/internal/`,
   including the internal template and `template.tar`.
 - Upstream: <https://github.com/trailofbits/dylint>.
-- Reviewed baseline: `0e0a71eefe6f01563d11acc6e1d7af1d505934a9`.
+- Reviewed baseline: `5c86a60bf7387a3ec755837029c591815169ecd1`.
 - Copyright (c) 2021-2022 Trail of Bits. Upstream package metadata also
   credits Samuel E. Moelius III; those author fields are retained.
 - Upstream offers `MIT OR Apache-2.0`. The bundled copy is redistributed

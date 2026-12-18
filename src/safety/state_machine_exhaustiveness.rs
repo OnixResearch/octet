@@ -9,9 +9,9 @@ use rustc_hir::intravisit::Visitor;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
+use rustc_lint::declare_tool_lint;
+use rustc_lint::impl_lint_pass;
 use rustc_middle::ty;
-use rustc_session::declare_tool_lint;
-use rustc_session::impl_lint_pass;
 use rustc_span::Span;
 
 use crate::diagnostics::emit_tiger_style_lint;
@@ -278,10 +278,10 @@ fn tuple_enum_types<'tcx>(
 }
 
 fn enum_adt(ty: ty::Ty<'_>) -> Option<rustc_middle::ty::AdtDef<'_>> {
-    let ty::Adt(adt, _) = ty.kind() else {
+    let ty::Adt(adt, _) = crate::rustc_compat::ty_kind(ty) else {
         return None;
     };
-    adt.is_enum().then_some(*adt)
+    adt.is_enum().then_some(adt)
 }
 
 fn variant_names(adt: rustc_middle::ty::AdtDef<'_>) -> Vec<String> {

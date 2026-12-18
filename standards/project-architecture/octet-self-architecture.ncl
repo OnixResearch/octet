@@ -199,9 +199,9 @@ let contracts = import "./octet-self-architecture.contracts.ncl" in
     {
       package = "toml",
       kind = "pure-value",
-      permitted_caller_roles = ["composition-root"],
+      permitted_caller_roles = ["composition-root", "inbound-adapter"],
       edge_kinds = ["normal"],
-      rationale = "the cargo runner parses bounded Cargo configuration values",
+      rationale = "the cargo runner and rustc lint adapter parse bounded Cargo and dylint.toml configuration values",
     },
     {
       package = "wasmparser",

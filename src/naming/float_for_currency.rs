@@ -4,9 +4,9 @@ use rustc_hir::ItemKind;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 use rustc_middle::ty;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
 
 use crate::diagnostics::LintSuggestion;
 use crate::diagnostics::emit_tiger_style_lint;
@@ -104,7 +104,7 @@ impl<'tcx> LateLintPass<'tcx> for FloatForCurrency {
             }
 
             // Check if the field type is f32 or f64
-            let field_ty = cx.tcx.type_of(field.def_id).instantiate_identity();
+            let field_ty = cx.tcx.type_of(field.def_id).instantiate_identity().skip_normalization();
             if is_float_ty(field_ty) {
                 let message = format!("floating point type for currency field `{name}`");
                 if let Some(suggestion) = currency_field_suggestion(cx, field, name) {

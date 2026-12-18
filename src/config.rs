@@ -692,7 +692,7 @@ pub fn load(
     durability_catalog: &octet_lint_metadata::durability::DurabilityCatalog,
 ) -> Config {
     let sections = DYLINT_TOML_SECTIONS.map(|name| {
-        let section = dylint_linting::config_toml(name)
+        let section = crate::dylint_abi::config_toml(name)
             .unwrap_or_else(|error| panic!("Could not read config section `[{name}]`: {error}"));
         (name, section)
     });

@@ -75,39 +75,6 @@ pub fn is_rustc<T: AsRef<OsStr> + ?Sized>(arg: &T) -> bool {
     Path::new(arg).file_stem() == Some(OsStr::new("rustc"))
 }
 
-#[cfg(test)]
-mod rustup_test {
-
-    use crate::rustup::{is_rustc, parse_active_toolchain};
-
-    #[test]
-    fn rustc_is_rustc() {
-        assert!(is_rustc("rustc"));
-    }
-
-    #[test]
-    fn test_parse_active_toolchain() {
-        let outputs = [
-            "nightly-aarch64-apple-darwin\ractive because: it's the default toolchain",
-            "nightly-x86_64-pc-windows-msvc (default)\r\nactive toolchain",
-            "1.85.0-rv64gc-unknown-linux-gnu\nactive because: overridden by '/home/user/rust-with-riscv/rust-toolchain'",
-            // allow full width space (\u3000)
-            "自定义　rust\nactive because: overridden by '/root/app/rust-toolchain.toml'",
-            "私の　rust\r\nactive because: overridden by 'C:\\Users\\watashi\\rust-練習\\rust-toolchain.toml'",
-        ];
-        let expects = [
-            "nightly-aarch64-apple-darwin",
-            "nightly-x86_64-pc-windows-msvc",
-            "1.85.0-rv64gc-unknown-linux-gnu",
-            "自定义　rust",
-            "私の　rust",
-        ];
-        for (output, expect) in outputs.iter().zip(expects.iter()) {
-            assert_eq!(parse_active_toolchain(output).unwrap(), *expect);
-        }
-    }
-}
-
 // smoelius: I do not know what the right/best way to parse a toolchain is. `parse_toolchain` does
 // so by looking for the architecture.
 #[must_use]
@@ -128,6 +95,7 @@ pub fn parse_toolchain(toolchain: &str) -> Option<(String, String)> {
 const ARCHITECTURES: &[&str] = &[
     "aarch64",
     "aarch64_be",
+    "aarch64v8r",
     "amdgcn",
     "arm",
     "arm64_32",
@@ -180,6 +148,7 @@ const ARCHITECTURES: &[&str] = &[
     "riscv32imac",
     "riscv32imafc",
     "riscv32imc",
+    "riscv32imfc",
     "riscv64",
     "riscv64a23",
     "riscv64gc",
@@ -191,13 +160,16 @@ const ARCHITECTURES: &[&str] = &[
     "sparcv9",
     "thumbv4t",
     "thumbv5te",
+    "thumbv6",
     "thumbv6m",
     "thumbv7a",
     "thumbv7em",
     "thumbv7m",
     "thumbv7neon",
+    "thumbv7r",
     "thumbv8m.base",
     "thumbv8m.main",
+    "thumbv8r",
     "wasm32",
     "wasm32v1",
     "wasm64",
@@ -206,11 +178,56 @@ const ARCHITECTURES: &[&str] = &[
     "xtensa",
 ];
 
+pub fn parse_channel_as_nightly(channel: &str) -> Option<[u32; 3]> {
+    channel.strip_prefix("nightly-").and_then(parse_date)
+}
+
+fn parse_date(date_str: &str) -> Option<[u32; 3]> {
+    date_str
+        .split('-')
+        .map(str::parse::<u32>)
+        .map(Result::ok)
+        .collect::<Option<Vec<_>>>()
+        .map(<[u32; 3]>::try_from)
+        .and_then(Result::ok)
+}
+
 #[allow(clippy::unwrap_used)]
 #[cfg(test)]
-mod test {
-    use super::{ARCHITECTURES, Command};
-    use assert_cmd::prelude::*;
+mod tests {
+    use super::{ARCHITECTURES, Command, is_rustc, parse_active_toolchain};
+    use assert_cmd::output::OutputOkExt;
+
+    #[test]
+    fn rustc_is_rustc() {
+        assert!(is_rustc("rustc"));
+    }
+
+    #[cfg_attr(
+        dylint_lib = "unreadable_cooked_string_literal",
+        allow(unreadable_cooked_string_literal)
+    )]
+    #[test]
+    fn test_parse_active_toolchain() {
+        let outputs = [
+            "nightly-aarch64-apple-darwin\ractive because: it's the default toolchain",
+            "nightly-x86_64-pc-windows-msvc (default)\r\nactive toolchain",
+            "1.85.0-rv64gc-unknown-linux-gnu\nactive because: overridden by '/home/user/rust-with-riscv/rust-toolchain'",
+            // allow full width space (\u3000)
+            "自定义　rust\nactive because: overridden by '/root/app/rust-toolchain.toml'",
+            "私の　rust\r\nactive because: overridden by 'C:\\Users\\watashi\\rust-練習\\rust-toolchain.toml'",
+        ];
+        let expects = [
+            "nightly-aarch64-apple-darwin",
+            "nightly-x86_64-pc-windows-msvc",
+            "1.85.0-rv64gc-unknown-linux-gnu",
+            "自定义　rust",
+            "私の　rust",
+        ];
+        for (output, expect) in outputs.iter().zip(expects.iter()) {
+            assert_eq!(parse_active_toolchain(output).unwrap(), *expect);
+        }
+    }
 
     #[test]
     fn architectures_are_current() {

@@ -4,9 +4,9 @@ use rustc_hir::PatKind;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
+use rustc_lint::declare_tool_lint;
+use rustc_lint::impl_lint_pass;
 use rustc_middle::ty;
-use rustc_session::declare_tool_lint;
-use rustc_session::impl_lint_pass;
 
 use crate::diagnostics::emit_tiger_style_lint;
 use crate::markers::attrs_carry_marker;
@@ -39,10 +39,10 @@ impl FragileExhaustiveEnumMatch {
 impl_lint_pass!(FragileExhaustiveEnumMatch => [FRAGILE_EXHAUSTIVE_ENUM_MATCH]);
 
 fn enum_type<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx hir::Expr<'tcx>) -> Option<rustc_middle::ty::AdtDef<'tcx>> {
-    let ty::Adt(adt, _) = cx.typeck_results().expr_ty(expr).peel_refs().kind() else {
+    let ty::Adt(adt, _) = crate::rustc_compat::ty_kind(cx.typeck_results().expr_ty(expr).peel_refs()) else {
         return None;
     };
-    adt.is_enum().then_some(*adt)
+    adt.is_enum().then_some(adt)
 }
 
 fn enum_has_marker(cx: &LateContext<'_>, adt: rustc_middle::ty::AdtDef<'_>, marker: &str) -> bool {

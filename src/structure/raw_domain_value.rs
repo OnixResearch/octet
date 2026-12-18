@@ -7,7 +7,7 @@ const MAX_SYMBOL_SEGMENTS: usize = 4;
 
 // Detects registered core fields and API values that still use primitive
 // storage. Compatibility scopes stay outside this lint's reportable set.
-rustc_session::declare_tool_lint! {
+rustc_lint::declare_tool_lint! {
     pub tigerstyle::RAW_DOMAIN_VALUE,
     Allow,
     "registered core domain value uses a primitive representation"
@@ -17,7 +17,7 @@ pub struct RawDomainValue {
     catalog: octet_lint_metadata::nominal_domain::NominalDomainCatalog,
 }
 
-rustc_session::impl_lint_pass!(RawDomainValue => [RAW_DOMAIN_VALUE]);
+rustc_lint::impl_lint_pass!(RawDomainValue => [RAW_DOMAIN_VALUE]);
 
 impl RawDomainValue {
     #[must_use]
@@ -63,8 +63,8 @@ fn primitive_occurrences<'tcx>(
     default_kind: octet_lint_metadata::nominal_domain::DescriptorKind,
 ) -> Vec<PrimitiveOccurrence> {
     // A borrowed value still exposes its raw storage.
-    if let rustc_middle::ty::Ref(_, referent, _) = resolved.kind() {
-        return primitive_occurrences(cx, *referent, default_kind);
+    if let rustc_middle::ty::Ref(_, referent, _) = crate::rustc_compat::ty_kind(resolved) {
+        return primitive_occurrences(cx, referent, default_kind);
     }
 
     // Owned storage and its borrowed view (`str`, `Path`) expose the same raw value.
@@ -193,7 +193,7 @@ impl<'tcx> LateLintPass<'tcx> for RawDomainValue {
         if field.span.from_expansion() {
             return;
         }
-        let resolved = cx.tcx.type_of(field.def_id).instantiate_identity();
+        let resolved = cx.tcx.type_of(field.def_id).instantiate_identity().skip_normalization();
         let occurrences = primitive_occurrences(cx, resolved, field_descriptor_kind(cx, field));
         if occurrences.is_empty() {
             return;

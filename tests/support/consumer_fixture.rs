@@ -623,6 +623,7 @@ pub(crate) fn build_standalone_cargo_octet() -> StandaloneCargoOctet {
     for relative in [
         "Cargo.toml",
         "Cargo.lock",
+        "build.rs",
         "rust-toolchain.toml",
         "src",
         "cargo-octet",

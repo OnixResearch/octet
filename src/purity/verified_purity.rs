@@ -5,7 +5,7 @@ use rustc_ast::ItemKind;
 use rustc_lint::EarlyContext;
 use rustc_lint::EarlyLintPass;
 use rustc_lint::LintContext;
-use rustc_session::declare_tool_lint;
+use rustc_lint::declare_tool_lint;
 use rustc_span::Span;
 
 use crate::diagnostics::emit_tiger_style_lint;
@@ -47,7 +47,7 @@ pub struct VerifiedPurity {
     module_stack: Vec<rustc_ast::NodeId>,
 }
 
-rustc_session::impl_lint_pass!(VerifiedPurity => [VERIFIED_PURITY]);
+rustc_lint::impl_lint_pass!(VerifiedPurity => [VERIFIED_PURITY]);
 
 fn is_in_verified_module(cx: &EarlyContext<'_>, span: Span) -> bool {
     let source_map = cx.sess().source_map();
@@ -100,9 +100,9 @@ fn for_each_import<'a>(
         path.extend(tree.prefix.segments.iter().map(|segment| segment.ident.name));
         match &tree.kind {
             rustc_ast::UseTreeKind::Nested { items, .. } => {
-                pending.extend(items.iter().rev().map(|(nested, _)| (path.clone(), nested)));
+                pending.extend(items.iter().rev().map(|nested| (path.clone(), &nested.inner)));
             }
-            rustc_ast::UseTreeKind::Simple(_) | rustc_ast::UseTreeKind::Glob => visit(path, tree),
+            rustc_ast::UseTreeKind::Simple(_) | rustc_ast::UseTreeKind::Glob(_) => visit(path, tree),
         }
     }
 }
@@ -118,7 +118,7 @@ fn check_use_tree(cx: &EarlyContext<'_>, tree: &rustc_ast::UseTree) {
         // A trailing separator lets module imports such as `use std::fs;` match `std::fs::`.
         let path_str = format!("{}::", joined_path(&path));
         if let Some(msg) = impure_message(&path_str) {
-            emit_tiger_style_lint(cx, VERIFIED_PURITY, leaf.span, msg, "verified_purity");
+            emit_tiger_style_lint(cx, VERIFIED_PURITY, leaf.span(), msg, "verified_purity");
         }
     });
 }
@@ -130,7 +130,7 @@ fn is_std_time(path: &[rustc_span::Symbol]) -> bool {
 /// How one import binds the `std::time` module itself, if it does.
 fn time_import(mut path: Vec<rustc_span::Symbol>, leaf: &rustc_ast::UseTree) -> Option<TimeImport> {
     match &leaf.kind {
-        rustc_ast::UseTreeKind::Glob => is_std_time(&path).then_some(TimeImport::Glob),
+        rustc_ast::UseTreeKind::Glob(_) => is_std_time(&path).then_some(TimeImport::Glob),
         rustc_ast::UseTreeKind::Simple(rename) => {
             if path.last() == Some(&rustc_span::kw::SelfLower) {
                 path.pop();
@@ -332,7 +332,7 @@ impl EarlyLintPass for VerifiedPurity {
         // Free functions, inherent and trait methods, and trait declarations
         // all arrive here, so every `async fn` form is covered.
         if let rustc_ast::visit::FnKind::Fn(_, _, func) = kind
-            && func.sig.header.coroutine_kind.is_some()
+            && func.sig.header.coroutine_marker.is_some()
             && self.is_checked(cx, span)
         {
             emit_tiger_style_lint(cx, VERIFIED_PURITY, span, "async function in verified module", "verified_purity");
@@ -345,7 +345,7 @@ impl EarlyLintPass for VerifiedPurity {
         }
 
         match &expr.kind {
-            ExprKind::Gen(_, _, rustc_ast::GenBlockKind::Async | rustc_ast::GenBlockKind::AsyncGen, _) => {
+            ExprKind::Gen(_, _, rustc_ast::CoroutineKind::Async | rustc_ast::CoroutineKind::AsyncGen, _) => {
                 emit_tiger_style_lint(
                     cx,
                     VERIFIED_PURITY,
@@ -354,7 +354,7 @@ impl EarlyLintPass for VerifiedPurity {
                     "verified_purity",
                 );
             }
-            ExprKind::Closure(closure) if closure.coroutine_kind.is_some() => {
+            ExprKind::Closure(closure) if closure.coroutine_marker.is_some() => {
                 emit_tiger_style_lint(
                     cx,
                     VERIFIED_PURITY,

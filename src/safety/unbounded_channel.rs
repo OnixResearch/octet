@@ -7,8 +7,8 @@ use rustc_hir::def_id::DefId;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 use rustc_span::Symbol;
 
 use crate::diagnostics::LintSuggestion;
@@ -128,6 +128,41 @@ fn module_exports_bounded(cx: &LateContext<'_>, module: DefId, scope: DefId, cou
 /// Module path of a `use <crate>::...::<ctor> [as <alias>]` import of `did` that
 /// starts at an extern crate root, so it names the same module from any scope,
 /// and whose module exports the bounded sibling.
+fn extern_import_module_path_in_tree<'hir>(
+    cx: &LateContext<'_>,
+    tree: &hir::UseTree<'hir>,
+    prefix: &[&'hir hir::PathSegment<'hir>],
+    did: DefId,
+    scope: DefId,
+    counterpart: &BoundedCounterpart,
+) -> Option<String> {
+    let mut segments = prefix.to_vec();
+    segments.extend(tree.prefix.segments.iter());
+    match tree.kind {
+        hir::UseKind::Single(_) => {
+            if tree.prefix.res.value_ns != Some(Res::Def(DefKind::Fn, did)) {
+                return None;
+            }
+            let (_, modules) = segments.split_last()?;
+            let crate_root = modules.first()?;
+            if !matches!(crate_root.res, Res::Def(DefKind::Mod, root) if root.is_crate_root() && !root.is_local()) {
+                return None;
+            }
+            let Res::Def(DefKind::Mod, module) = modules.last()?.res else {
+                return None;
+            };
+            if !module_exports_bounded(cx, module, scope, counterpart) {
+                return None;
+            }
+            Some(modules.iter().map(|segment| segment.ident.as_str()).collect::<Vec<_>>().join("::"))
+        }
+        hir::UseKind::Glob => None,
+        hir::UseKind::Nested { items } => items
+            .iter()
+            .find_map(|(child, _, _)| extern_import_module_path_in_tree(cx, child, &segments, did, scope, counterpart)),
+    }
+}
+
 fn extern_import_module_path(
     cx: &LateContext<'_>,
     did: DefId,
@@ -135,24 +170,10 @@ fn extern_import_module_path(
     counterpart: &BoundedCounterpart,
 ) -> Option<String> {
     cx.tcx.hir_free_items().find_map(|item_id| {
-        let hir::ItemKind::Use(path, hir::UseKind::Single(_)) = cx.tcx.hir_item(item_id).kind else {
+        let hir::ItemKind::Use(tree) = cx.tcx.hir_item(item_id).kind else {
             return None;
         };
-        if path.res.value_ns != Some(Res::Def(DefKind::Fn, did)) {
-            return None;
-        }
-        let (_, modules) = path.segments.split_last()?;
-        let crate_root = modules.first()?;
-        if !matches!(crate_root.res, Res::Def(DefKind::Mod, root) if root.is_crate_root() && !root.is_local()) {
-            return None;
-        }
-        let Res::Def(DefKind::Mod, module) = modules.last()?.res else {
-            return None;
-        };
-        if !module_exports_bounded(cx, module, scope, counterpart) {
-            return None;
-        }
-        Some(modules.iter().map(|segment| segment.ident.as_str()).collect::<Vec<_>>().join("::"))
+        extern_import_module_path_in_tree(cx, &tree, &[], did, scope, counterpart)
     })
 }
 

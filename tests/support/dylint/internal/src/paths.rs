@@ -1,7 +1,8 @@
 // smoelius: Please keep these entries sorted by path.
 
-// smoelius: Please try to use the last two path entries for a constant's name. (Note that there are
-// some exceptions below.)
+// smoelius: For `std` and `core` paths, please try to use the path's last two entries for a
+// constant's name. For paths from other crates, please try to use the crate's name and the path's
+// last entry for a constant's name. (Note that there are some exceptions below.)
 
 pub const CAMINO_UTF8_PATH_JOIN: [&str; 3] = ["camino", "Utf8Path", "join"];
 pub const CAMINO_UTF8_PATH_NEW: [&str; 3] = ["camino", "Utf8Path", "new"];
@@ -9,6 +10,8 @@ pub const CAMINO_UTF8_PATH_BUF: [&str; 2] = ["camino", "Utf8PathBuf"];
 
 pub const CELL_REF_CELL: [&str; 3] = ["core", "cell", "RefCell"];
 pub const REF_CELL_BORROW_MUT: [&str; 4] = ["core", "cell", "RefCell", "borrow_mut"];
+
+pub const IO_ERROR: [&str; 4] = ["core", "io", "error", "Error"];
 
 pub const SERDE_CORE_SERIALIZE_FIELD_STRUCT: [&str; 4] =
     ["serde_core", "ser", "SerializeStruct", "serialize_field"];
@@ -66,8 +69,6 @@ pub const FS_SET_PERMISSIONS: [&str; 3] = ["std", "fs", "set_permissions"];
 pub const FS_SOFT_LINK: [&str; 3] = ["std", "fs", "soft_link"];
 pub const FS_WRITE: [&str; 3] = ["std", "fs", "write"];
 
-pub const IO_ERROR: [&str; 4] = ["std", "io", "error", "Error"];
-
 pub const PATH_JOIN: [&str; 4] = ["std", "path", "Path", "join"];
 pub const PATH_NEW: [&str; 4] = ["std", "path", "Path", "new"];
 pub const PATH_PATH_BUF: [&str; 3] = ["std", "path", "PathBuf"];
@@ -76,6 +77,8 @@ pub const COMMAND_NEW: [&str; 4] = ["std", "process", "Command", "new"];
 pub const COMMAND_ARG: [&str; 4] = ["std", "process", "Command", "arg"];
 pub const COMMAND_ARGS: [&str; 4] = ["std", "process", "Command", "args"];
 
+pub const TEMPFILE_TEMP_DIR: [&str; 3] = ["tempfile", "dir", "TempDir"];
+
 pub const TEST_DESC_AND_FN: [&str; 3] = ["test", "types", "TestDescAndFn"];
 
-pub const WALKDIR_DIR_ENTRY: [&str; 3] = ["walkdir", "dent", "DirEntry"];
+pub const WALKDIR_DIR_ENTRY: [&str; 3] = ["walkdir", "walk", "DirEntry"];

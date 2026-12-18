@@ -5,7 +5,6 @@ edition = "2024"
 license = "AGPL-3.0-or-later"
 description = "First-class downstream consumer integration for Octet"
 repository = "https://github.com/OnixResearch/octet"
-homepage = "https://github.com/OnixResearch/octet"
 readme = "../README.md"
 default-run = "cargo-octet"
 

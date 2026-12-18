@@ -1,10 +1,10 @@
+use rustc_attr_ir::AttributeKind;
+use rustc_attr_ir::find_attr;
 use rustc_hir as hir;
-use rustc_hir::attrs::AttributeKind;
-use rustc_hir::find_attr;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
-use rustc_session::declare_tool_lint;
-use rustc_session::impl_lint_pass;
+use rustc_lint::declare_tool_lint;
+use rustc_lint::impl_lint_pass;
 use rustc_span::Span;
 
 use crate::diagnostics::emit_tiger_style_lint;
@@ -50,6 +50,13 @@ fn module_report_span(cx: &LateContext<'_>, module: &hir::Mod<'_>, hir_id: hir::
     }
 }
 
+fn use_tree_leaf_count(tree: &hir::UseTree<'_>) -> usize {
+    match tree.kind {
+        hir::UseKind::Single(_) | hir::UseKind::Glob => 1,
+        hir::UseKind::Nested { items } => items.iter().map(|(child, _, _)| use_tree_leaf_count(child)).sum(),
+    }
+}
+
 /// Counts the module's own public free items, for inline and file-backed modules alike.
 /// Items inside nested modules, impl members, and struct fields are not counted, nor are
 /// the public `#[rustc_main]` entry point and `#[rustc_test_marker]` consts that the test
@@ -59,16 +66,16 @@ fn public_item_count(cx: &LateContext<'_>, module: &hir::Mod<'_>) -> usize {
         .item_ids
         .iter()
         .filter(|item_id| {
-            // `use a::{B, C}` lowers to `use a::B; use a::C;` plus a `use a::{}` stem carrying the same
-            // visibility.
-            !matches!(cx.tcx.hir_item(**item_id).kind, hir::ItemKind::Use(_, hir::UseKind::ListStem))
-                && !find_attr!(
-                    cx.tcx.hir_attrs(item_id.hir_id()),
-                    AttributeKind::RustcMain | AttributeKind::RustcTestMarker(..)
-                )
-                && cx.tcx.visibility(item_id.owner_id.def_id).is_public()
+            !find_attr!(
+                cx.tcx.hir_attrs(item_id.hir_id()),
+                AttributeKind::RustcMain | AttributeKind::RustcTestMarker(..)
+            ) && cx.tcx.visibility(item_id.owner_id.def_id).is_public()
         })
-        .count()
+        .map(|item_id| match cx.tcx.hir_item(*item_id).kind {
+            hir::ItemKind::Use(tree) => use_tree_leaf_count(&tree),
+            _ => 1,
+        })
+        .sum()
 }
 
 impl<'tcx> LateLintPass<'tcx> for TypeAccumulation {
@@ -82,7 +89,7 @@ impl<'tcx> LateLintPass<'tcx> for TypeAccumulation {
 
         // Inherent impls are grouped by their resolved self type, as rustc groups them, so
         // spellings such as `T` and `self::T` share a count and same-named types do not.
-        let self_ty = cx.tcx.type_of(item.owner_id).instantiate_identity();
+        let self_ty = cx.tcx.type_of(item.owner_id).instantiate_identity().skip_normalization();
         let treat_params = rustc_middle::ty::fast_reject::TreatParams::InstantiateWithInfer;
         let Some(key) = rustc_middle::ty::fast_reject::simplify_type(cx.tcx, self_ty, treat_params) else {
             return;
@@ -108,7 +115,13 @@ impl<'tcx> LateLintPass<'tcx> for TypeAccumulation {
         }
     }
 
-    fn check_mod(&mut self, cx: &LateContext<'tcx>, module: &'tcx hir::Mod<'tcx>, hir_id: hir::HirId) {
+    fn check_mod(
+        &mut self,
+        cx: &LateContext<'tcx>,
+        module: &'tcx hir::Mod<'tcx>,
+        mod_id: rustc_span::def_id::LocalModId,
+    ) {
+        let hir_id = cx.tcx.local_def_id_to_hir_id(mod_id.to_local_def_id());
         let span = module_report_span(cx, module, hir_id);
         if in_skipped_context(cx, hir_id, span) {
             return;

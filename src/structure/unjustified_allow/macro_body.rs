@@ -275,7 +275,7 @@ mod tests {
     use rustc_ast::AttrStyle;
     use rustc_ast::token::CommentKind;
     use rustc_ast::token::Delimiter;
-    use rustc_ast::token::IdentIsRaw;
+    use rustc_ast::token::IdentKind;
     use rustc_ast::token::Lit;
     use rustc_ast::token::LitKind;
     use rustc_ast::token::TokenKind;
@@ -295,7 +295,7 @@ mod tests {
     }
 
     fn ident(name: &str) -> TokenTree {
-        token(TokenKind::Ident(Symbol::intern(name), IdentIsRaw::No))
+        token(TokenKind::Ident(Symbol::intern(name), IdentKind::Normal))
     }
 
     fn group(delimiter: Delimiter, trees: Vec<TokenTree>) -> TokenTree {

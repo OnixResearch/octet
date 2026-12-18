@@ -6,7 +6,6 @@ license = "AGPL-3.0-or-later"
 publish = false
 description = "Pure compiler architecture evidence model and normalizer for Octet"
 repository = "https://github.com/OnixResearch/octet"
-homepage = "https://github.com/OnixResearch/octet"
 readme = "../../README.md"
 
 [lib]

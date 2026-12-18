@@ -480,8 +480,9 @@ fn evaluate_and_emit_run(inputs: &PostCheckInputs<'_>, build_output: SpawnBuildO
         cargo_lint_assessment: &cargo_lint_assessment,
     };
     let integrated_closure_artifacts = run_integrated_closure_step(&closure_ctx, &mut project_architecture_artifacts)?;
-    // Every Cargo subprocess (including the integrated closure above) has finished; guard the lockfile
-    // before the bundle, summary, and exit code are settled so they all report the same final result.
+    // Every Cargo subprocess (including the integrated closure above) has finished; guard the
+    // lockfile before the bundle, summary, and exit code are settled so they all report the same
+    // final result.
     let lockfile_error = if inputs.ctx.skip_lockfile_guard {
         None
     } else {
@@ -2386,6 +2387,7 @@ fn main() {
         .current_dir(&build_root)
         .env("CARGO_TARGET_DIR", &target_dir)
         .env("RUSTUP_TOOLCHAIN", toolchain)
+        .env("RUSTC_BOOTSTRAP", "1")
         .env("LIBGIT2_SYS_USE_PKG_CONFIG", "1")
         .status()
         .map_err(|error| format!("run cargo build for dylint driver bootstrap: {error}"))?;
@@ -2425,6 +2427,7 @@ fn build_lint_lib(toolchain: &str) -> Result<ManagedPath, String> {
         .current_dir(&source_root)
         .env("CARGO_TARGET_DIR", &target_dir)
         .env("RUSTUP_TOOLCHAIN", toolchain)
+        .env("RUSTC_BOOTSTRAP", "1")
         .status()
         .map_err(|error| format!("run cargo build for Octet lint library: {error}"))?;
     if !status.success() {
@@ -3478,8 +3481,8 @@ mod tests {
         let toolchain = std::env::var("RUSTUP_TOOLCHAIN").unwrap_or_else(|_| "stable".to_owned());
 
         // Virtual workspace with excluded local path dependency `dep`:
-        // `package_dirs` retains `dep` for compiler-span provenance, whereas `member_package_dirs` only has
-        // `app`.
+        // `package_dirs` retains `dep` for compiler-span provenance, whereas `member_package_dirs`
+        // only has `app`.
         fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\"]\nresolver = \"2\"\n")
             .expect("write virtual workspace");
         let virtual_paths = DiagnosticPaths::from_cargo_metadata(root, &toolchain, &[], &["--offline".to_owned()])

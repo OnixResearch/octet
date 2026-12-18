@@ -4,9 +4,9 @@ use rustc_hir::intravisit::Visitor;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 use rustc_middle::ty;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
 use rustc_span::Span;
 use rustc_span::Symbol;
 
@@ -124,7 +124,8 @@ impl<'tcx> Visitor<'tcx> for ExplicitExitVisitor {
                 self.nested_targets.push(expr.hir_id);
                 intravisit::walk_expr(self, expr);
             }
-            // A labelled block's `break` resolves to the inner `hir::Block`, not the block expression.
+            // A labelled block's `break` resolves to the inner `hir::Block`, not the block
+            // expression.
             hir::ExprKind::Block(block, Some(_)) => {
                 self.nested_targets.push(block.hir_id);
                 intravisit::walk_expr(self, expr);

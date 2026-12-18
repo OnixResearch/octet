@@ -117,17 +117,17 @@
     "dylint-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1774225669,
-        "narHash": "sha256-3OkN9IX1ommW6JZlgOOalz8Zx8tQGNgjaM7LVMYFZVg=",
+        "lastModified": 1797430754,
+        "narHash": "sha256-YSnkqAH0OIy3/hhSJsE4/qvyISC6DxqHvrtz4PbMyYE=",
         "owner": "trailofbits",
         "repo": "dylint",
-        "rev": "0e0a71eefe6f01563d11acc6e1d7af1d505934a9",
+        "rev": "5c86a60bf7387a3ec755837029c591815169ecd1",
         "type": "github"
       },
       "original": {
         "owner": "trailofbits",
         "repo": "dylint",
-        "rev": "0e0a71eefe6f01563d11acc6e1d7af1d505934a9",
+        "rev": "5c86a60bf7387a3ec755837029c591815169ecd1",
         "type": "github"
       }
     },
@@ -500,11 +500,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1783747106,
-        "narHash": "sha256-KlepQu/O5m11lAjcJ4ER5bc6bIzyX2UMPDARzMzQfIw=",
+        "lastModified": 1797580610,
+        "narHash": "sha256-yTvztENzFoHl44aZNdsOdNxVQ5RQfOhcO7C7+hGAviA=",
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "rev": "e598b37857b895b81020a65a802ef55f5bbed72f",
+        "rev": "7fa794cf6ea35b7d64455be9972fdd967d5748d5",
         "type": "github"
       },
       "original": {

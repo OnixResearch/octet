@@ -2,9 +2,9 @@ use rustc_hir as hir;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
+use rustc_lint::declare_tool_lint;
+use rustc_lint::impl_lint_pass;
 use rustc_middle::ty;
-use rustc_session::declare_tool_lint;
-use rustc_session::impl_lint_pass;
 
 use crate::diagnostics::emit_tiger_style_lint;
 use crate::test_context;
@@ -73,7 +73,7 @@ fn constructed_type<'tcx>(cx: &LateContext<'tcx>, expr: &hir::Expr<'_>, callee: 
         && let hir::def::Res::Def(hir::def::DefKind::AssocFn, did) = cx.typeck_results().qpath_res(qpath, callee.hir_id)
     {
         if let Some(impl_did) = cx.tcx.associated_item(did).impl_container(cx.tcx) {
-            return cx.tcx.type_of(impl_did).instantiate_identity();
+            return cx.tcx.type_of(impl_did).instantiate_identity().skip_normalization();
         }
         // Trait associated functions take `Self` as their first generic argument.
         if let Some(self_ty) = cx.typeck_results().node_args(callee.hir_id).types().next() {

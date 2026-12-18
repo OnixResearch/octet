@@ -1,9 +1,9 @@
 use rustc_hir as hir;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 use rustc_middle::ty;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
 
 use crate::diagnostics::emit_tiger_style_lint;
 
@@ -93,7 +93,7 @@ impl<'tcx> LateLintPass<'tcx> for AmbiguousParams {
             return;
         }
 
-        let has_self = signature.decl.implicit_self != hir::ImplicitSelfKind::None;
+        let has_self = signature.decl.implicit_self() != hir::ImplicitSelfKind::None;
         report_signature(cx, impl_item.owner_id.def_id, impl_item.span, has_self);
     }
 
@@ -101,7 +101,7 @@ impl<'tcx> LateLintPass<'tcx> for AmbiguousParams {
         let hir::TraitItemKind::Fn(signature, _) = &trait_item.kind else {
             return;
         };
-        let has_self = signature.decl.implicit_self != hir::ImplicitSelfKind::None;
+        let has_self = signature.decl.implicit_self() != hir::ImplicitSelfKind::None;
         report_signature(cx, trait_item.owner_id.def_id, trait_item.span, has_self);
     }
 }

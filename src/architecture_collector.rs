@@ -25,24 +25,24 @@ use octet_architecture_ir::TypeKind;
 use octet_architecture_ir::UnknownCompilerFact;
 use octet_architecture_ir::UnknownFactKind;
 use octet_architecture_ir::ValueProvenanceStatus;
+use rustc_attr_ir::AttributeKind;
+use rustc_attr_ir::LangItem;
+use rustc_attr_ir::find_attr;
 use rustc_hir as hir;
-use rustc_hir::LangItem;
-use rustc_hir::attrs::AttributeKind;
 use rustc_hir::def::CtorKind;
 use rustc_hir::def::DefKind;
 use rustc_hir::def::Res;
 use rustc_hir::def_id::DefId;
 use rustc_hir::def_id::LocalDefId;
-use rustc_hir::find_attr;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
+use rustc_lint::impl_lint_pass;
 use rustc_middle::mir;
 use rustc_middle::ty;
 use rustc_middle::ty::Ty;
 use rustc_middle::ty::adjustment::Adjust;
 use rustc_middle::ty::adjustment::DerefAdjustKind;
-use rustc_session::impl_lint_pass;
 use rustc_span::Span;
 use rustc_span::Spanned;
 use rustc_span::hygiene::AstPass;
@@ -261,7 +261,6 @@ pub(crate) fn active_collector(sess: &rustc_session::Session) -> Result<Option<A
         .strip_prefix(&workspace_root)
         .map_err(|_| "selected compiler source root is outside the workspace".to_owned())?;
     let mut features = sess
-        .psess
         .config
         .iter()
         .filter_map(|(name, value)| {
@@ -271,7 +270,7 @@ pub(crate) fn active_collector(sess: &rustc_session::Session) -> Result<Option<A
     features.sort();
     features.dedup();
     let test_configuration =
-        sess.opts.test || sess.psess.config.iter().any(|(name, value)| name.as_str() == "test" && value.is_none());
+        sess.opts.test || sess.config.iter().any(|(name, value)| name.as_str() == "test" && value.is_none());
     let selected = octet_architecture_ir::select_compilation_unit(
         &context.selected_units,
         &octet_architecture_ir::CompilerUnitObservation {
@@ -466,7 +465,7 @@ impl ArchitectureCollector {
             item_id: item_id.to_owned(),
             qualified_path: qualified_path.to_owned(),
             output_type_id,
-            is_unsafe: signature.safety.is_unsafe(),
+            is_unsafe: signature.safety().is_unsafe(),
             span_id: span_id.to_owned(),
         };
         assign_fact_identity(&mut fact);
@@ -492,7 +491,7 @@ impl ArchitectureCollector {
         if !selected {
             return;
         }
-        let type_id = self.collect_type(cx, cx.tcx.type_of(def_id).instantiate_identity());
+        let type_id = self.collect_type(cx, cx.tcx.type_of(def_id).instantiate_identity().skip_normalization());
         self.selected_type_items.insert(qualified_path.to_owned(), (def_id, type_id, span_id.to_owned()));
     }
 
@@ -500,7 +499,7 @@ impl ArchitectureCollector {
     // provenance does, and keep a by-reference flag so a borrow stays distinct from a move;
     // the output keeps its reference because a borrow constructs nothing.
     fn collect_signature(&mut self, cx: &LateContext<'_>, def_id: LocalDefId, owner_item_id: &str, signature_id: &str) {
-        let signature = cx.tcx.fn_sig(def_id).instantiate_identity().skip_binder();
+        let signature = cx.tcx.fn_sig(def_id).instantiate_identity().skip_normalization().skip_binder();
         let input_type_ids =
             signature.inputs().iter().map(|current| self.collect_type(cx, current.peel_refs())).collect();
         let input_by_reference = signature.inputs().iter().map(|current| current.is_ref()).collect();
@@ -698,7 +697,7 @@ impl ArchitectureCollector {
         cx: &LateContext<'tcx>,
         expr: &hir::Expr<'_>,
         def_id: DefId,
-        args: ty::GenericArgsRef<'tcx>,
+        args: crate::rustc_compat::GenericArgsRef<'tcx>,
     ) {
         let dispatch = dispatch_kind(cx, def_id, Some(args));
         let primitive_definition = overloaded_primitive_definition(cx, def_id, args);
@@ -1004,21 +1003,23 @@ impl ArchitectureCollector {
                 .map(|field| match field.vis {
                     ty::Visibility::Public => "public".to_owned(),
                     ty::Visibility::Restricted(module_def_id) => {
-                        format!("restricted:{}", qualified_definition(cx, module_def_id))
+                        format!("restricted:{}", qualified_definition(cx, module_def_id.to_def_id()))
                     }
                 })
                 .collect::<Vec<_>>();
             field_visibilities.sort();
             let mut field_type_definitions = adt_def
                 .all_fields()
-                .filter_map(|field| type_definition_path(cx, cx.tcx.type_of(field.did).instantiate_identity()))
+                .filter_map(|field| {
+                    type_definition_path(cx, cx.tcx.type_of(field.did).instantiate_identity().skip_normalization())
+                })
                 .collect::<Vec<_>>();
             field_type_definitions.sort();
             field_type_definitions.dedup();
             let mut implemented_traits = BTreeSet::new();
             for impl_def_ids in cx.tcx.all_local_trait_impls(()).values() {
                 for impl_def_id in impl_def_ids {
-                    let trait_ref = cx.tcx.impl_trait_ref(*impl_def_id).instantiate_identity();
+                    let trait_ref = cx.tcx.impl_trait_ref(*impl_def_id).instantiate_identity().skip_normalization();
                     let ty::Adt(self_adt, _) = trait_ref.self_ty().kind() else {
                         continue;
                     };
@@ -1257,7 +1258,7 @@ impl ArchitectureCollector {
     fn collect_active_configuration(&mut self, cx: &LateContext<'_>) {
         // Built-in attributes are parsed in this compiler cohort; name matching
         // only sees unparsed attributes. Query this session's active crate attrs.
-        if find_attr!(cx.tcx, crate, AttributeKind::NoStd(_)) {
+        if find_attr!(cx.tcx, crate, AttributeKind::NoStd) {
             let mut no_std = CompilerArchitectureFact::Configuration {
                 fact_id: String::new(),
                 predicate: format!("crate:no-std={}", self.selected.unit.package_name),
@@ -1287,7 +1288,6 @@ impl ArchitectureCollector {
         self.push_fact(target);
         let mut active_cfgs = cx
             .sess()
-            .psess
             .config
             .iter()
             .map(|(name, value)| match value {
@@ -1462,7 +1462,7 @@ impl<'tcx> LateLintPass<'tcx> for ArchitectureCollector {
         let item_id = self.collect_item(cx, item.owner_id.def_id, kind, item.span, signature);
         self.collect_role_fact(cx, item.span);
         match &item.kind {
-            hir::ItemKind::Trait(..) => {
+            hir::ItemKind::Trait { .. } => {
                 let mut fact = CompilerArchitectureFact::Trait {
                     fact_id: String::new(),
                     trait_id: item_id,
@@ -1474,7 +1474,7 @@ impl<'tcx> LateLintPass<'tcx> for ArchitectureCollector {
                 self.push_fact(fact);
             }
             hir::ItemKind::Impl(..) => {
-                let self_type = cx.tcx.type_of(item.owner_id.def_id).instantiate_identity();
+                let self_type = cx.tcx.type_of(item.owner_id.def_id).instantiate_identity().skip_normalization();
                 let self_type_id = self.collect_type(cx, self_type);
                 let trait_definition = match &item.kind {
                     hir::ItemKind::Impl(impl_block) => impl_block
@@ -1683,7 +1683,7 @@ fn constructed_types<'tcx>(cx: &LateContext<'tcx>, expr: &hir::Expr<'_>, def_id:
         }
         _ => {
             if let ty::Adt(adt, _) = actual.kind() {
-                let declared = cx.tcx.type_of(adt.did()).instantiate_identity();
+                let declared = cx.tcx.type_of(adt.did()).instantiate_identity().skip_normalization();
                 let received = declared.walk().filter_map(parameter_index).collect();
                 declared_constructions(cx, declared, actual, &received, &mut found);
             }
@@ -1696,9 +1696,19 @@ fn received_parameters<'tcx>(cx: &LateContext<'tcx>, callee: DefId, inputs: &[Ty
     let mut received =
         inputs.iter().flat_map(|input| input.walk()).filter_map(parameter_index).collect::<BTreeSet<_>>();
     if let Some(closure_output) = cx.tcx.lang_items().fn_once_output() {
-        for clause in cx.tcx.predicates_of(callee).instantiate_identity(cx.tcx).predicates {
+        for clause in cx
+            .tcx
+            .clauses_of(callee)
+            .instantiate_identity(cx.tcx)
+            .clauses
+            .into_iter()
+            .map(ty::Unnormalized::skip_normalization)
+        {
             if let Some(projection) = clause.as_projection_clause().map(ty::Binder::skip_binder)
-                && projection.projection_term.def_id == closure_output
+                && matches!(
+                    projection.projection_term.kind,
+                    ty::AliasTermKind::ProjectionTy { def_id } if def_id == closure_output
+                )
                 && let Some(output) = projection.term.as_type()
             {
                 received.extend(output.walk().filter_map(parameter_index));
@@ -1722,14 +1732,16 @@ fn declared_constructions<'tcx>(
     received: &BTreeSet<u32>,
     found: &mut Vec<Ty<'tcx>>,
 ) {
-    match (declared.kind(), actual.kind()) {
+    match (crate::rustc_compat::ty_kind(declared), crate::rustc_compat::ty_kind(actual)) {
         // A received type parameter falls through to the final arm: it is passed through.
         (ty::Param(parameter), _) if !received.contains(&parameter.index) => owned_constructions(cx, actual, found),
-        (ty::Alias(ty::Opaque, declared_alias), ty::Alias(ty::Opaque, actual_alias))
-            if declared_alias.def_id == actual_alias.def_id =>
+        (ty::Alias(_, declared_alias), ty::Alias(_, actual_alias))
+            if matches!(
+                (declared_alias.kind, actual_alias.kind),
+                (ty::AliasTyKind::Opaque { def_id: d }, ty::AliasTyKind::Opaque { def_id: a }) if d == a
+            ) =>
         {
-            if let (Some(declared), Some(actual)) =
-                (future_output(cx, *declared_alias), future_output(cx, *actual_alias))
+            if let (Some(declared), Some(actual)) = (future_output(cx, declared_alias), future_output(cx, actual_alias))
             {
                 declared_constructions(cx, declared, actual, received, found);
             }
@@ -1750,7 +1762,7 @@ fn declared_constructions<'tcx>(
             if declared_adt.did() == actual_adt.did() =>
         {
             record_construction(actual, found);
-            let payload = owned_payload_arguments(cx, *actual_adt);
+            let payload = owned_payload_arguments(cx, actual_adt);
             for (declared, actual) in declared_args.types().zip(actual_args.types()).take(payload) {
                 declared_constructions(cx, declared, actual, received, found);
             }
@@ -1761,7 +1773,7 @@ fn declared_constructions<'tcx>(
             }
         }
         (ty::Array(declared, _), ty::Array(actual, _)) | (ty::Slice(declared), ty::Slice(actual)) => {
-            declared_constructions(cx, *declared, *actual, received, found);
+            declared_constructions(cx, declared, actual, received, found);
         }
         _ => {}
     }
@@ -1769,19 +1781,19 @@ fn declared_constructions<'tcx>(
 
 // Everything the callee produced: an unreceived type parameter or a call without a signature.
 fn owned_constructions<'tcx>(cx: &LateContext<'tcx>, actual: Ty<'tcx>, found: &mut Vec<Ty<'tcx>>) {
-    match actual.kind() {
+    match crate::rustc_compat::ty_kind(actual) {
         ty::Adt(adt, args) => {
             record_construction(actual, found);
-            for current in args.types().take(owned_payload_arguments(cx, *adt)) {
+            for current in args.types().take(owned_payload_arguments(cx, adt)) {
                 owned_constructions(cx, current, found);
             }
         }
         ty::Tuple(items) => {
-            for current in *items {
+            for current in items {
                 owned_constructions(cx, current, found);
             }
         }
-        ty::Array(item, _) | ty::Slice(item) => owned_constructions(cx, *item, found),
+        ty::Array(item, _) | ty::Slice(item) => owned_constructions(cx, item, found),
         _ => {}
     }
 }
@@ -1809,11 +1821,15 @@ fn owned_payload_arguments(cx: &LateContext<'_>, adt: ty::AdtDef<'_>) -> usize {
 fn future_output<'tcx>(cx: &LateContext<'tcx>, alias: ty::AliasTy<'tcx>) -> Option<Ty<'tcx>> {
     let output = cx.tcx.lang_items().future_output()?;
     cx.tcx
-        .explicit_item_bounds(alias.def_id)
+        .explicit_item_bounds(alias_def_id(alias))
         .iter_instantiated_copied(cx.tcx, alias.args)
-        .find_map(|(clause, _)| {
+        .find_map(|bound| {
+            let (clause, _) = bound.skip_normalization();
             let projection = clause.as_projection_clause()?.skip_binder();
-            if projection.projection_term.def_id == output {
+            if matches!(
+                projection.projection_term.kind,
+                ty::AliasTermKind::ProjectionTy { def_id } if def_id == output
+            ) {
                 projection.term.as_type()
             } else {
                 None
@@ -1895,7 +1911,8 @@ fn analyze_selected_mir_body<'tcx>(
             assign_place_origins(&mut state, *destination, origins);
         }
         increment_value_flow_step(steps, max_steps)?;
-        match &block_data.terminator().kind {
+        let terminator = crate::rustc_compat::block_terminator(block_data);
+        match &terminator.kind {
             mir::TerminatorKind::Call {
                 func,
                 args,
@@ -1945,7 +1962,7 @@ fn analyze_selected_mir_body<'tcx>(
         }
         // Visit every reachable block at least once, even before any tracked
         // value exists; afterwards revisit a block only when its entry grows.
-        for successor in block_data.terminator().successors() {
+        for successor in terminator.successors() {
             match entry_states.entry(successor) {
                 Entry::Vacant(vacant) => {
                     vacant.insert(state.clone());
@@ -2076,12 +2093,13 @@ fn rvalue_origins<'tcx>(
     tracked_types: &BTreeSet<String>,
 ) -> ValueOrigins {
     match rvalue {
-        mir::Rvalue::Use(operand)
+        mir::Rvalue::Use(operand, _)
         | mir::Rvalue::Cast(_, operand, _)
         | mir::Rvalue::UnaryOp(_, operand)
         | mir::Rvalue::Repeat(operand, _)
         | mir::Rvalue::WrapUnsafeBinder(operand, _) => operand_origins(operand, state),
         mir::Rvalue::Ref(_, _, place)
+        | mir::Rvalue::Reborrow(_, _, place)
         | mir::Rvalue::RawPtr(_, place)
         | mir::Rvalue::CopyForDeref(place)
         | mir::Rvalue::Discriminant(place) => place_origins(place, state),
@@ -2189,10 +2207,19 @@ fn implemented_trait_path<'tcx>(cx: &LateContext<'tcx>, trait_ref: ty::TraitRef<
     with_type_arguments(cx, qualified_definition(cx, trait_ref.def_id), trait_ref.args.types().skip(1))
 }
 
+fn alias_def_id(alias: ty::AliasTy<'_>) -> DefId {
+    match alias.kind {
+        ty::AliasTyKind::Projection { def_id }
+        | ty::AliasTyKind::Inherent { def_id }
+        | ty::AliasTyKind::Opaque { def_id }
+        | ty::AliasTyKind::Free { def_id } => def_id,
+    }
+}
+
 fn qualified_type<'tcx>(cx: &LateContext<'tcx>, resolved: Ty<'tcx>) -> String {
-    match resolved.kind() {
+    match crate::rustc_compat::ty_kind(resolved) {
         ty::Adt(definition, args) => with_type_arguments(cx, qualified_definition(cx, definition.did()), args.types()),
-        ty::Ref(_, referent, mutability) => format!("&{}{}", mutability.prefix_str(), qualified_type(cx, *referent)),
+        ty::Ref(_, referent, mutability) => format!("&{}{}", mutability.prefix_str(), qualified_type(cx, referent)),
         _ => resolved.to_string(),
     }
 }
@@ -2211,9 +2238,9 @@ fn with_type_arguments<'tcx>(
 }
 
 fn type_definition_path<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>) -> Option<String> {
-    match ty.peel_refs().kind() {
+    match crate::rustc_compat::ty_kind(ty.peel_refs()) {
         ty::Adt(definition, _) => Some(qualified_definition(cx, definition.did())),
-        ty::Alias(_, alias) => Some(qualified_definition(cx, alias.def_id)),
+        ty::Alias(_, alias) => Some(qualified_definition(cx, alias_def_id(alias))),
         _ => None,
     }
 }
@@ -2229,9 +2256,9 @@ fn body_carries_tracked_values<'tcx>(
     known: &mut HashMap<DefId, bool>,
 ) -> bool {
     let mut tracked = |ty: Ty<'tcx>| {
-        let definition = match ty.peel_refs().kind() {
+        let definition = match crate::rustc_compat::ty_kind(ty.peel_refs()) {
             ty::Adt(definition, _) => definition.did(),
-            ty::Alias(_, alias) => alias.def_id,
+            ty::Alias(_, alias) => alias_def_id(alias),
             _ => return false,
         };
         *known
@@ -2239,7 +2266,7 @@ fn body_carries_tracked_values<'tcx>(
             .or_insert_with(|| tracked_types.contains(&qualified_definition(cx, definition)))
     };
     body.local_decls.iter().any(|decl| tracked(decl.ty))
-        || body.basic_blocks.iter().any(|block| match &block.terminator().kind {
+        || body.basic_blocks.iter().any(|block| match &crate::rustc_compat::block_terminator(block).kind {
             mir::TerminatorKind::Call { args, .. } | mir::TerminatorKind::TailCall { args, .. } => {
                 args.iter().any(|argument| tracked(argument.node.ty(&body.local_decls, cx.tcx)))
             }
@@ -2343,7 +2370,7 @@ fn item_kind(kind: &hir::ItemKind<'_>) -> (ItemKind, bool) {
         hir::ItemKind::Struct(..) => (ItemKind::Struct, false),
         hir::ItemKind::Enum(..) => (ItemKind::Enum, false),
         hir::ItemKind::Union(..) => (ItemKind::Union, false),
-        hir::ItemKind::Trait(..) => (ItemKind::Trait, false),
+        hir::ItemKind::Trait { .. } => (ItemKind::Trait, false),
         hir::ItemKind::TyAlias(..) => (ItemKind::TypeAlias, false),
         hir::ItemKind::Impl(..) => (ItemKind::Implementation, false),
         hir::ItemKind::Const(..) => (ItemKind::Constant, false),
@@ -2394,22 +2421,25 @@ fn item_identity(
 
 // Whether a type names a definition from the crate being compiled.
 fn mentions_local_definition(resolved: Ty<'_>) -> bool {
-    resolved.walk().filter_map(ty::GenericArg::as_type).any(|current| match current.kind() {
-        ty::Adt(definition, _) => definition.did().is_local(),
-        ty::Foreign(def_id)
-        | ty::FnDef(def_id, _)
-        | ty::Closure(def_id, _)
-        | ty::CoroutineClosure(def_id, _)
-        | ty::Coroutine(def_id, _)
-        | ty::CoroutineWitness(def_id, _) => def_id.is_local(),
-        ty::Alias(_, alias) => alias.def_id.is_local(),
-        ty::Dynamic(predicates, _) => predicates.principal_def_id().is_some_and(DefId::is_local),
-        _ => false,
-    })
+    resolved
+        .walk()
+        .filter_map(ty::GenericArg::as_type)
+        .any(|current| match crate::rustc_compat::ty_kind(current) {
+            ty::Adt(definition, _) => definition.did().is_local(),
+            ty::Foreign(def_id)
+            | ty::FnDef(def_id, _)
+            | ty::Closure(def_id, _)
+            | ty::CoroutineClosure(def_id, _)
+            | ty::Coroutine(def_id, _)
+            | ty::CoroutineWitness(def_id, _) => def_id.is_local(),
+            ty::Alias(_, alias) => alias_def_id(alias).is_local(),
+            ty::Dynamic(predicates, _) => predicates.principal_def_id().is_some_and(DefId::is_local),
+            _ => false,
+        })
 }
 
 fn signature_shape_identity(cx: &LateContext<'_>, def_id: LocalDefId) -> String {
-    let signature = cx.tcx.fn_sig(def_id).instantiate_identity().skip_binder();
+    let signature = cx.tcx.fn_sig(def_id).instantiate_identity().skip_normalization().skip_binder();
     let inputs = signature.inputs().iter().map(ToString::to_string).collect::<Vec<_>>();
     let output = signature.output().to_string();
     octet_architecture_ir::canonical_identity(SIGNATURE_ID_DOMAIN, &(inputs, output))
@@ -2418,7 +2448,7 @@ fn signature_shape_identity(cx: &LateContext<'_>, def_id: LocalDefId) -> String 
 
 // r[impl octet.compiler_architecture_ir.body_owner_kinds]
 fn definition_has_item_visibility(kind: DefKind) -> bool {
-    !matches!(kind, DefKind::AnonConst | DefKind::InlineConst | DefKind::Closure | DefKind::SyntheticCoroutineBody)
+    !matches!(kind, DefKind::AnonConst | DefKind::Closure | DefKind::SyntheticCoroutineBody)
 }
 
 fn def_kind_to_item_kind(kind: DefKind) -> ItemKind {
@@ -2430,9 +2460,7 @@ fn def_kind_to_item_kind(kind: DefKind) -> ItemKind {
         DefKind::Trait => ItemKind::Trait,
         DefKind::TyAlias | DefKind::AssocTy => ItemKind::TypeAlias,
         DefKind::Fn | DefKind::AssocFn => ItemKind::Function,
-        DefKind::Const { .. } | DefKind::AssocConst { .. } | DefKind::AnonConst | DefKind::InlineConst => {
-            ItemKind::Constant
-        }
+        DefKind::Const { .. } | DefKind::AssocConst { .. } | DefKind::AnonConst => ItemKind::Constant,
         DefKind::Static { .. } => ItemKind::Static,
         DefKind::ForeignMod | DefKind::ForeignTy => ItemKind::Foreign,
         _ => ItemKind::Other,
@@ -2445,7 +2473,7 @@ fn type_metadata(
     local_package: &str,
     selected_units: &[CollectorCompilationUnit],
 ) -> (Option<String>, String, TypeKind) {
-    match resolved.kind() {
+    match crate::rustc_compat::ty_kind(resolved) {
         ty::Adt(definition, _) => (
             Some(qualified_definition(cx, definition.did())),
             definition_origin(cx, definition.did(), local_package, selected_units),
@@ -2456,8 +2484,8 @@ fn type_metadata(
         ty::Ref(..) => (None, "core".to_owned(), TypeKind::Reference),
         ty::RawPtr(..) => (None, "core".to_owned(), TypeKind::Pointer),
         ty::FnDef(def_id, _) => (
-            Some(qualified_definition(cx, *def_id)),
-            definition_origin(cx, *def_id, local_package, selected_units),
+            Some(qualified_definition(cx, def_id)),
+            definition_origin(cx, def_id, local_package, selected_units),
             TypeKind::Function,
         ),
         ty::Alias(..) => (None, "opaque".to_owned(), TypeKind::Opaque),
@@ -2505,7 +2533,11 @@ fn workspace_library_package<'a>(selected_units: &'a [CollectorCompilationUnit],
 // Classify a trait item from its resolved `Self` argument, not the written
 // receiver: method autoderef through `Box`, `Arc`, or `Rc`, and qualified
 // paths such as `Trait::method(object)`, still select a trait-object `Self`.
-fn dispatch_kind<'tcx>(cx: &LateContext<'tcx>, def_id: DefId, args: Option<ty::GenericArgsRef<'tcx>>) -> DispatchKind {
+fn dispatch_kind<'tcx>(
+    cx: &LateContext<'tcx>,
+    def_id: DefId,
+    args: Option<crate::rustc_compat::GenericArgsRef<'tcx>>,
+) -> DispatchKind {
     if definition_is_foreign(cx, def_id) {
         return DispatchKind::Foreign;
     }
@@ -2537,8 +2569,8 @@ fn dispatches_through_trait_object<'tcx>(cx: &LateContext<'tcx>, trait_def_id: D
     // Each step strips one constructor from a finite type, so the walk ends.
     let mut current = self_ty;
     loop {
-        current = match current.kind() {
-            ty::Ref(_, pointee, _) => *pointee,
+        current = match crate::rustc_compat::ty_kind(current) {
+            ty::Ref(_, pointee, _) => pointee,
             ty::Adt(adt, args)
                 if adt.is_box()
                     || cx.tcx.is_lang_item(adt.did(), LangItem::Pin)
@@ -2600,11 +2632,12 @@ fn const_evaluated_context(cx: &LateContext<'_>, hir_id: hir::HirId) -> bool {
 fn overloaded_primitive_definition<'tcx>(
     cx: &LateContext<'tcx>,
     def_id: DefId,
-    args: ty::GenericArgsRef<'tcx>,
+    args: crate::rustc_compat::GenericArgsRef<'tcx>,
 ) -> Option<String> {
     let instance = ty::Instance::try_resolve(cx.tcx, cx.typing_env(), def_id, args).ok().flatten()?;
     let implementation = cx.tcx.impl_of_assoc(instance.def_id())?;
-    let self_definition = type_definition_path(cx, cx.tcx.type_of(implementation).instantiate_identity())?;
+    let self_definition =
+        type_definition_path(cx, cx.tcx.type_of(implementation).instantiate_identity().skip_normalization())?;
     Some(format!("{self_definition}::{}", cx.tcx.item_name(def_id)))
 }
 
@@ -2743,20 +2776,10 @@ mod tests {
     // r[verify octet.compiler_architecture_ir.body_owner_kinds]
     #[test]
     fn expression_body_owners_do_not_request_item_visibility() {
-        for kind in [
-            DefKind::AnonConst,
-            DefKind::InlineConst,
-            DefKind::Closure,
-            DefKind::SyntheticCoroutineBody,
-        ] {
+        for kind in [DefKind::AnonConst, DefKind::Closure, DefKind::SyntheticCoroutineBody] {
             assert!(!definition_has_item_visibility(kind));
         }
-        for kind in [
-            DefKind::Fn,
-            DefKind::AssocFn,
-            DefKind::Const { is_type_const: false },
-            DefKind::AssocConst { is_type_const: false },
-        ] {
+        for kind in [DefKind::Fn, DefKind::AssocFn, DefKind::Const, DefKind::AssocConst] {
             assert!(definition_has_item_visibility(kind));
         }
     }
@@ -2764,12 +2787,7 @@ mod tests {
     // r[verify octet.compiler_architecture_ir.body_owner_kinds]
     #[test]
     fn body_owner_classification_does_not_invent_function_signatures() {
-        for kind in [
-            DefKind::Const { is_type_const: false },
-            DefKind::AssocConst { is_type_const: false },
-            DefKind::AnonConst,
-            DefKind::InlineConst,
-        ] {
+        for kind in [DefKind::Const, DefKind::AssocConst, DefKind::AnonConst] {
             assert_eq!(def_kind_to_item_kind(kind), ItemKind::Constant);
         }
         for kind in [DefKind::Fn, DefKind::AssocFn] {

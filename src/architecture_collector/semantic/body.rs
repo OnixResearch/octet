@@ -15,7 +15,7 @@ pub(super) fn inspect_mir(
         .unwrap_or_else(|| collector.local_item_identity(cx, def_id));
     let span_id = collector.collect_span(cx, cx.tcx.def_span(def_id));
     let mir_body = cx.tcx.optimized_mir(def_id.to_def_id());
-    let typing_env = rustc_middle::ty::TypingEnv::post_analysis(cx.tcx, def_id.to_def_id());
+    let typing_env = crate::rustc_compat::typing_env_post_analysis(cx.tcx, def_id.to_def_id());
     let flags = UnsupportedFlags {
         is_async: cx.tcx.def_kind(def_id) == rustc_hir::def::DefKind::SyntheticCoroutineBody
             || cx.tcx.coroutine_kind(def_id.to_def_id()).is_some(),
@@ -57,7 +57,13 @@ pub(super) fn inspect_mir(
             super::places::record_statement(collector, &mir_ref, stmt, acc.state, acc.sinks);
         }
         consume_step(remaining_steps, &mut acc.step_count)?;
-        record_terminator(collector, &mir_ref, block_data.is_cleanup, block_data.terminator(), &mut acc);
+        record_terminator(
+            collector,
+            &mir_ref,
+            block_data.is_cleanup,
+            crate::rustc_compat::block_terminator(block_data),
+            &mut acc,
+        );
     }
 
     let has_unwind_edges = acc.has_unwind_edges;

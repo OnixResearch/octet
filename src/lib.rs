@@ -2,15 +2,20 @@
 
 extern crate rustc_abi;
 extern crate rustc_ast;
+extern crate rustc_attr_ir;
+#[allow(unused_extern_crates)]
+extern crate rustc_driver;
 extern crate rustc_errors;
 extern crate rustc_hir;
 extern crate rustc_hir_typeck;
 extern crate rustc_infer;
 extern crate rustc_lexer;
 extern crate rustc_lint;
+extern crate rustc_lint_defs;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+extern crate rustc_structures;
 extern crate rustc_trait_selection;
 
 mod architecture_collector;
@@ -19,10 +24,12 @@ mod concurrency;
 pub mod config;
 mod diagnostics;
 mod durability;
+mod dylint_abi;
 mod markers;
 mod naming;
 mod performance;
 mod purity;
+mod rustc_compat;
 mod safety;
 mod source;
 mod structure;
@@ -30,7 +37,9 @@ mod test_context;
 
 use config::Config;
 
-dylint_linting::dylint_library!();
+// Ensure `dylint_version` is linked into the cdylib and rebuilds if dylint-link env changes.
+const _: Option<&str> = option_env!("DYLINT_LINK_ENABLE_COPY_LIBRARY");
+pub use dylint_abi::dylint_version;
 
 /// Extra rustc flags the Dylint driver reads from the environment.
 const DYLINT_RUSTFLAGS_ENV: &str = "DYLINT_RUSTFLAGS";
@@ -155,7 +164,7 @@ fn profile_floor_weakenings(
         .iter()
         .filter(|(_name, level)| *level == rustc_lint::Level::ForceWarn)
         .filter_map(|(option_name, _level)| {
-            let covered = lint_store.find_lints(option_name)?;
+            let covered = rustc_compat::find_lints(lint_store, option_name)?;
             let weakened = floor
                 .iter()
                 .filter(|(_lint_name, lint_id)| covered.contains(lint_id))
@@ -178,12 +187,12 @@ fn register_no_todo_bundle(lint_store: &mut rustc_lint::LintStore, cfg: &Config)
         return;
     }
 
-    lint_store.register_late_pass(move |_| {
+    lint_store.register_late_lint_pass(Box::new(move |_| {
         Box::new(safety::no_todo::NoTodo::new(safety::no_todo::NoTodoLintSelection {
             todo: emit_no_todo,
             unjustified_allow: emit_unjustified_allow,
         }))
-    });
+    }));
 }
 
 fn register_domain_groups(lint_store: &mut rustc_lint::LintStore, cfg: &Config) {
@@ -216,109 +225,109 @@ lint_inventory! {
     // Early passes (post-expansion, syntax-only).
     // compound_assertion detects the expanded `if !(a && b) { panic(..) }` pattern.
     "compound_assertion", safety::compound_assertion::COMPOUND_ASSERTION => |lint_store, _cfg| {
-        lint_store.register_early_pass(|| Box::new(safety::compound_assertion::CompoundAssertion::default()));
+        lint_store.register_early_lint_pass(Box::new(|| Box::new(safety::compound_assertion::CompoundAssertion::default())));
     },
     "function_length", structure::function_length::FUNCTION_LENGTH => |lint_store, cfg| {
         let fl_max = cfg.function_length_max;
-        lint_store.register_early_pass(move || Box::new(structure::function_length::FunctionLength::new(fl_max)));
+        lint_store.register_early_lint_pass(Box::new(move || Box::new(structure::function_length::FunctionLength::new(fl_max))));
     },
     "acronym_style", naming::acronym_style::ACRONYM_STYLE => |lint_store, cfg| {
         let allowlist = cfg.acronym_allowlist.clone();
-        lint_store.register_early_pass(move || Box::new(naming::acronym_style::AcronymStyle::new(allowlist.clone())));
+        lint_store.register_early_lint_pass(Box::new(move || Box::new(naming::acronym_style::AcronymStyle::new(allowlist.clone()))));
     },
     "numeric_units", naming::numeric_units::NUMERIC_UNITS => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(naming::numeric_units::NumericUnits));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(naming::numeric_units::NumericUnits)));
     },
     "magic_number", structure::magic_number::MAGIC_NUMBER => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(structure::magic_number::MagicNumber));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(structure::magic_number::MagicNumber)));
     },
     "excessive_file_length", structure::excessive_file_length::EXCESSIVE_FILE_LENGTH => |lint_store, cfg| {
         let max_lines = cfg.excessive_file_length_max;
-        lint_store.register_early_pass(move || Box::new(structure::excessive_file_length::ExcessiveFileLength::new(max_lines)));
+        lint_store.register_early_lint_pass(Box::new(move || Box::new(structure::excessive_file_length::ExcessiveFileLength::new(max_lines))));
     },
     "module_file_count", structure::module_file_count::MODULE_FILE_COUNT => |lint_store, cfg| {
         let max_files = cfg.module_file_count_max;
-        lint_store.register_early_pass(move || Box::new(structure::module_file_count::ModuleFileCount::new(max_files)));
+        lint_store.register_early_lint_pass(Box::new(move || Box::new(structure::module_file_count::ModuleFileCount::new(max_files))));
     },
     "underscore_in_module_filename", naming::underscore_in_module_filename::UNDERSCORE_IN_MODULE_FILENAME => |lint_store, cfg| {
         let exceptions = cfg.indexable_lint_exceptions();
-        lint_store.register_early_pass(move || Box::new(naming::underscore_in_module_filename::UnderscoreInModuleFilename::new(exceptions)));
+        lint_store.register_early_lint_pass(Box::new(move || Box::new(naming::underscore_in_module_filename::UnderscoreInModuleFilename::new(exceptions))));
     },
     "non_trait_imports", naming::non_trait_imports::NON_TRAIT_IMPORTS => |lint_store, cfg| {
         let exceptions = cfg.indexable_lint_exceptions();
-        lint_store.register_late_pass(move |_| Box::new(naming::non_trait_imports::NonTraitImports::new(exceptions)));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(naming::non_trait_imports::NonTraitImports::new(exceptions))));
     },
     "renamed_imports", naming::renamed_imports::RENAMED_IMPORTS => |lint_store, cfg| {
         let exceptions = cfg.indexable_lint_exceptions();
-        lint_store.register_late_pass(move |_| Box::new(naming::renamed_imports::RenamedImports::new(exceptions)));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(naming::renamed_imports::RenamedImports::new(exceptions))));
     },
     "path_segment_repetition", naming::path_segment_repetition::PATH_SEGMENT_REPETITION => |lint_store, cfg| {
         let exceptions = cfg.indexable_lint_exceptions();
-        lint_store.register_late_pass(move |_| Box::new(naming::path_segment_repetition::PathSegmentRepetition::new(exceptions)));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(naming::path_segment_repetition::PathSegmentRepetition::new(exceptions))));
     },
     "unbounded_loop", safety::unbounded_loop::UNBOUNDED_LOOP => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::unbounded_loop::UnboundedLoop));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::unbounded_loop::UnboundedLoop)));
     },
     "compound_condition", structure::compound_condition::COMPOUND_CONDITION => |lint_store, _cfg| {
-        lint_store.register_early_pass(|| Box::new(structure::compound_condition::CompoundCondition::default()));
+        lint_store.register_early_lint_pass(Box::new(|| Box::new(structure::compound_condition::CompoundCondition::default())));
     },
     "verified_purity", purity::verified_purity::VERIFIED_PURITY => |lint_store, _cfg| {
-        lint_store.register_early_pass(|| Box::new(purity::verified_purity::VerifiedPurity::default()));
+        lint_store.register_early_lint_pass(Box::new(|| Box::new(purity::verified_purity::VerifiedPurity::default())));
     },
     "unjustified_allow", structure::unjustified_allow::UNJUSTIFIED_ALLOW => |lint_store, cfg| {
         let pass = structure::unjustified_allow::UnjustifiedAllow::for_profile_floor(cfg.profile_floor_lints());
-        lint_store.register_early_pass(move || Box::new(pass.clone()));
+        lint_store.register_early_lint_pass(Box::new(move || Box::new(pass.clone())));
     },
     "nested_conditionals", structure::nested_conditionals::NESTED_CONDITIONALS => |lint_store, cfg| {
         let nc_max = cfg.nesting_max_depth;
-        lint_store.register_early_pass(move || Box::new(structure::nested_conditionals::NestedConditionals::new(nc_max)));
+        lint_store.register_early_lint_pass(Box::new(move || Box::new(structure::nested_conditionals::NestedConditionals::new(nc_max))));
     },
     "assertion_density", safety::assertion_density::ASSERTION_DENSITY => |lint_store, cfg| {
         let ad_lines = cfg.assertion_density_min_lines;
         let ad_asserts = cfg.assertion_density_min_assertions;
-        lint_store.register_early_pass(move || Box::new(safety::assertion_density::AssertionDensity::new(ad_lines, ad_asserts)));
+        lint_store.register_early_lint_pass(Box::new(move || Box::new(safety::assertion_density::AssertionDensity::new(ad_lines, ad_asserts))));
     },
     "multi_lock_ordering", concurrency::multi_lock_ordering::MULTI_LOCK_ORDERING => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(concurrency::multi_lock_ordering::MultiLockOrdering));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(concurrency::multi_lock_ordering::MultiLockOrdering)));
     },
     "ignored_join_handle", concurrency::ignored_join_handle::IGNORED_JOIN_HANDLE => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(concurrency::ignored_join_handle::IgnoredJoinHandle));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(concurrency::ignored_join_handle::IgnoredJoinHandle)));
     },
 
     // Late passes (post-type-resolution, need type info).
     "explicit_defaults", safety::explicit_defaults::EXPLICIT_DEFAULTS => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::explicit_defaults::ExplicitDefaults));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::explicit_defaults::ExplicitDefaults)));
     },
     "unbounded_channel", safety::unbounded_channel::UNBOUNDED_CHANNEL => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::unbounded_channel::UnboundedChannel));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::unbounded_channel::UnboundedChannel)));
     },
     "unbounded_collection_growth", safety::unbounded_collection_growth::UNBOUNDED_COLLECTION_GROWTH => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::unbounded_collection_growth::UnboundedCollectionGrowth));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::unbounded_collection_growth::UnboundedCollectionGrowth)));
     },
     "sentinel_fallback", safety::sentinel_fallback::SENTINEL_FALLBACK => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::sentinel_fallback::SentinelFallback));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::sentinel_fallback::SentinelFallback)));
     },
     "usize_in_public_api", structure::usize_in_public_api::USIZE_IN_PUBLIC_API => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(structure::usize_in_public_api::UsizeInPublicApi));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(structure::usize_in_public_api::UsizeInPublicApi)));
     },
     "borrowed_argument_types", structure::borrowed_argument_types::BORROWED_ARGUMENT_TYPES => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(structure::borrowed_argument_types::BorrowedArgumentTypes));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(structure::borrowed_argument_types::BorrowedArgumentTypes)));
     },
     "deref_polymorphism", structure::deref_polymorphism::DEREF_POLYMORPHISM => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(structure::deref_polymorphism::DerefPolymorphism));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(structure::deref_polymorphism::DerefPolymorphism)));
     },
     "clone_then_borrow", performance::clone_then_borrow::CLONE_THEN_BORROW => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(performance::clone_then_borrow::CloneThenBorrow));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(performance::clone_then_borrow::CloneThenBorrow)));
     },
     "allocation_in_loop", performance::allocation_in_loop::ALLOCATION_IN_LOOP => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(performance::allocation_in_loop::AllocationInLoop));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(performance::allocation_in_loop::AllocationInLoop)));
     },
     "too_many_parameters", structure::too_many_parameters::TOO_MANY_PARAMETERS => |lint_store, cfg| {
         let max_parameters = cfg.max_parameters;
-        lint_store.register_late_pass(move |_| Box::new(structure::too_many_parameters::TooManyParameters::new(max_parameters)));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(structure::too_many_parameters::TooManyParameters::new(max_parameters))));
     },
     "raw_bool_parameter", structure::raw_bool_parameter::RAW_BOOL_PARAMETER => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(structure::raw_bool_parameter::RawBoolParameter));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(structure::raw_bool_parameter::RawBoolParameter)));
     },
     "raw_bool_parameter_suppression", structure::raw_bool_parameter_suppression::RAW_BOOL_PARAMETER_SUPPRESSION => |lint_store, cfg| {
         let enforcement = if cfg.lint_level("raw_bool_parameter_suppression") == Some(config::LintLevel::Deny) {
@@ -326,190 +335,201 @@ lint_inventory! {
         } else {
             structure::raw_bool_parameter_suppression::Enforcement::Advisory
         };
-        lint_store.register_late_pass(move |_| {
+        lint_store.register_late_lint_pass(Box::new(move |_| {
             Box::new(structure::raw_bool_parameter_suppression::RawBoolParameterSuppression::new(enforcement))
-        });
+        }));
     },
     "fat_trait", structure::fat_trait::FAT_TRAIT => |lint_store, cfg| {
         let max_methods = cfg.trait_method_max;
-        lint_store.register_late_pass(move |_| Box::new(structure::fat_trait::FatTrait::new(max_methods)));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(structure::fat_trait::FatTrait::new(max_methods))));
     },
     "concrete_construction_in_core", structure::concrete_construction_in_core::CONCRETE_CONSTRUCTION_IN_CORE => |lint_store, cfg| {
         let core_source_scopes = cfg.core_source_scopes.clone();
         let core_value_provider_types = cfg.core_value_provider_types.clone();
-        lint_store.register_late_pass(move |_| Box::new(structure::concrete_construction_in_core::ConcreteConstructionInCore::new(core_source_scopes.clone(), core_value_provider_types.clone())));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(structure::concrete_construction_in_core::ConcreteConstructionInCore::new(core_source_scopes.clone(), core_value_provider_types.clone()))));
     },
     "type_accumulation", structure::type_accumulation::TYPE_ACCUMULATION => |lint_store, cfg| {
         let impl_blocks_max = cfg.impl_blocks_max;
         let module_pub_items_max = cfg.module_pub_items_max;
-        lint_store.register_late_pass(move |_| Box::new(structure::type_accumulation::TypeAccumulation::new(impl_blocks_max, module_pub_items_max)));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(structure::type_accumulation::TypeAccumulation::new(impl_blocks_max, module_pub_items_max))));
     },
     "negated_predicate", naming::negated_predicate::NEGATED_PREDICATE => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(naming::negated_predicate::NegatedPredicate));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(naming::negated_predicate::NegatedPredicate)));
     },
     "bool_naming", naming::bool_naming::BOOL_NAMING => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(naming::bool_naming::BoolNaming));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(naming::bool_naming::BoolNaming)));
     },
     "ignored_result", safety::ignored_result::IGNORED_RESULT => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::ignored_result::IgnoredResult));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::ignored_result::IgnoredResult)));
     },
     "drop_must_use", safety::drop_must_use::DROP_MUST_USE => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::drop_must_use::DropMustUse));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::drop_must_use::DropMustUse)));
     },
     "fallible_int_fallback", safety::fallible_int_fallback::FALLIBLE_INT_FALLBACK => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::fallible_int_fallback::FallibleIntFallback));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::fallible_int_fallback::FallibleIntFallback)));
     },
     "unchecked_narrowing", safety::unchecked_narrowing::UNCHECKED_NARROWING => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::unchecked_narrowing::UncheckedNarrowing));
+        let allowed_spans = safety::unchecked_narrowing::new_shared_truncation_allow_spans();
+        let early_spans = std::sync::Arc::clone(&allowed_spans);
+        lint_store.register_early_lint_pass(Box::new(move || {
+            Box::new(safety::unchecked_narrowing::UncheckedNarrowingAllowCollector::new(
+                std::sync::Arc::clone(&early_spans),
+            ))
+        }));
+        lint_store.register_late_lint_pass(Box::new(move |_| {
+            Box::new(safety::unchecked_narrowing::UncheckedNarrowing::new(
+                std::sync::Arc::clone(&allowed_spans),
+            ))
+        }));
     },
     "unchecked_division", safety::unchecked_division::UNCHECKED_DIVISION => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::unchecked_division::UncheckedDivision));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::unchecked_division::UncheckedDivision)));
     },
     "contradictory_time", purity::contradictory_time::CONTRADICTORY_TIME => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(purity::contradictory_time::ContradictoryTime));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(purity::contradictory_time::ContradictoryTime)));
     },
     "ambient_clock", purity::ambient_clock::AMBIENT_CLOCK => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(purity::ambient_clock::AmbientClock));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(purity::ambient_clock::AmbientClock)));
     },
     "ambient_env", purity::effect_lints::AMBIENT_ENV => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(purity::effect_lints::AmbientEnv));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(purity::effect_lints::AmbientEnv)));
     },
     "ambient_random", purity::effect_lints::AMBIENT_RANDOM => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(purity::effect_lints::AmbientRandom));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(purity::effect_lints::AmbientRandom)));
     },
     "global_state_in_core", purity::effect_lints::GLOBAL_STATE_IN_CORE => |lint_store, cfg| {
         let core_source_scopes = cfg.core_source_scopes.clone();
-        lint_store.register_late_pass(move |_| Box::new(purity::effect_lints::GlobalStateInCore::new(core_source_scopes.clone())));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(purity::effect_lints::GlobalStateInCore::new(core_source_scopes.clone()))));
     },
     "impure_call_in_core", purity::effect_lints::IMPURE_CALL_IN_CORE => |lint_store, cfg| {
         let core_source_scopes = cfg.core_source_scopes.clone();
-        lint_store.register_late_pass(move |_| Box::new(purity::effect_lints::ImpureCallInCore::new(core_source_scopes.clone())));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(purity::effect_lints::ImpureCallInCore::new(core_source_scopes.clone()))));
     },
     "interior_mutability_in_core", purity::effect_lints::INTERIOR_MUTABILITY_IN_CORE => |lint_store, cfg| {
         let core_source_scopes = cfg.core_source_scopes.clone();
-        lint_store.register_late_pass(move |_| Box::new(purity::effect_lints::InteriorMutabilityInCore::new(core_source_scopes.clone())));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(purity::effect_lints::InteriorMutabilityInCore::new(core_source_scopes.clone()))));
     },
     "logging_in_core", purity::effect_lints::LOGGING_IN_CORE => |lint_store, cfg| {
         let core_source_scopes = cfg.core_source_scopes.clone();
-        lint_store.register_late_pass(move |_| Box::new(purity::effect_lints::LoggingInCore::new(core_source_scopes.clone())));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(purity::effect_lints::LoggingInCore::new(core_source_scopes.clone()))));
     },
     "missing_const_fn", purity::effect_lints::MISSING_CONST_FN => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(purity::effect_lints::MissingConstFn));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(purity::effect_lints::MissingConstFn)));
     },
     "mutating_input_in_pure", purity::effect_lints::MUTATING_INPUT_IN_PURE => |lint_store, cfg| {
         let core_source_scopes = cfg.core_source_scopes.clone();
-        lint_store.register_late_pass(move |_| Box::new(purity::effect_lints::MutatingInputInPure::new(core_source_scopes.clone())));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(purity::effect_lints::MutatingInputInPure::new(core_source_scopes.clone()))));
     },
     "nondeterministic_output", purity::effect_lints::NONDETERMINISTIC_OUTPUT => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(purity::effect_lints::NondeterministicOutput));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(purity::effect_lints::NondeterministicOutput)));
     },
     "pure_attr_contract", purity::effect_lints::PURE_ATTR_CONTRACT => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(purity::effect_lints::PureAttrContract));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(purity::effect_lints::PureAttrContract)));
     },
     "resource_return_from_core", purity::effect_lints::RESOURCE_RETURN_FROM_CORE => |lint_store, cfg| {
         let core_source_scopes = cfg.core_source_scopes.clone();
-        lint_store.register_late_pass(move |_| Box::new(purity::effect_lints::ResourceReturnFromCore::new(core_source_scopes.clone())));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(purity::effect_lints::ResourceReturnFromCore::new(core_source_scopes.clone()))));
     },
     "spawn_in_core", purity::effect_lints::SPAWN_IN_CORE => |lint_store, cfg| {
         let core_source_scopes = cfg.core_source_scopes.clone();
-        lint_store.register_late_pass(move |_| Box::new(purity::effect_lints::SpawnInCore::new(core_source_scopes.clone())));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(purity::effect_lints::SpawnInCore::new(core_source_scopes.clone()))));
     },
     "zero_alloc_attr_contract", purity::effect_lints::ZERO_ALLOC_ATTR_CONTRACT => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(purity::effect_lints::ZeroAllocAttrContract));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(purity::effect_lints::ZeroAllocAttrContract)));
     },
     "catch_all_on_enum", safety::catch_all_on_enum::CATCH_ALL_ON_ENUM => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::catch_all_on_enum::CatchAllOnEnum));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::catch_all_on_enum::CatchAllOnEnum)));
     },
     "foreign_enum_catch_all", safety::foreign_enum_catch_all::FOREIGN_ENUM_CATCH_ALL => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::foreign_enum_catch_all::ForeignEnumCatchAll));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::foreign_enum_catch_all::ForeignEnumCatchAll)));
     },
     "fragile_exhaustive_enum_match", safety::fragile_exhaustive_enum_match::FRAGILE_EXHAUSTIVE_ENUM_MATCH => |lint_store, cfg| {
         let sealed_enum_marker = cfg.sealed_enum_marker.clone();
         let state_machine_enum_marker = cfg.state_machine_enum_marker.clone();
-        lint_store.register_late_pass(move |_| Box::new(safety::fragile_exhaustive_enum_match::FragileExhaustiveEnumMatch::new(
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(safety::fragile_exhaustive_enum_match::FragileExhaustiveEnumMatch::new(
             sealed_enum_marker.clone(),
             state_machine_enum_marker.clone(),
-        )));
+        ))));
     },
     "state_machine_exhaustiveness", safety::state_machine_exhaustiveness::STATE_MACHINE_EXHAUSTIVENESS => |lint_store, cfg| {
         let state_machine_core_marker = cfg.state_machine_core_marker.clone();
         let state_machine_enum_marker = cfg.state_machine_enum_marker.clone();
         let state_machine_core_scopes = cfg.state_machine_core_scopes.clone();
         let state_machine_generated_adapter_scopes = cfg.state_machine_generated_adapter_scopes.clone();
-        lint_store.register_late_pass(move |_| Box::new(safety::state_machine_exhaustiveness::StateMachineExhaustiveness::new(
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(safety::state_machine_exhaustiveness::StateMachineExhaustiveness::new(
             state_machine_core_marker.clone(),
             state_machine_enum_marker.clone(),
             state_machine_core_scopes.clone(),
             state_machine_generated_adapter_scopes.clone(),
-        )));
+        ))));
     },
     "platform_dependent_cast", structure::platform_dependent_cast::PLATFORM_DEPENDENT_CAST => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(structure::platform_dependent_cast::PlatformDependentCast));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(structure::platform_dependent_cast::PlatformDependentCast)));
     },
     "float_for_currency", naming::float_for_currency::FLOAT_FOR_CURRENCY => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(naming::float_for_currency::FloatForCurrency));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(naming::float_for_currency::FloatForCurrency)));
     },
     "ambiguous_params", structure::ambiguous_params::AMBIGUOUS_PARAMS => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(structure::ambiguous_params::AmbiguousParams));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(structure::ambiguous_params::AmbiguousParams)));
     },
     "primitive_domain_alias", structure::primitive_domain_alias::PRIMITIVE_DOMAIN_ALIAS => |lint_store, cfg, nominal_domain_catalog| {
         let catalog = nominal_domain_catalog.clone();
         let mode = cfg.nominal_domain_mode();
-        lint_store.register_late_pass(move |_| {
+        lint_store.register_late_lint_pass(Box::new(move |_| {
             Box::new(structure::primitive_domain_alias::PrimitiveDomainAlias::new(catalog.clone(), mode))
-        });
+        }));
     },
     "raw_domain_value", structure::raw_domain_value::RAW_DOMAIN_VALUE => |lint_store, _cfg, nominal_domain_catalog| {
         let catalog = nominal_domain_catalog.clone();
-        lint_store.register_late_pass(move |_| {
+        lint_store.register_late_lint_pass(Box::new(move |_| {
             Box::new(structure::raw_domain_value::RawDomainValue::new(catalog.clone()))
-        });
+        }));
     },
     "newtype_invariant_bypass", structure::newtype_invariant_bypass::NEWTYPE_INVARIANT_BYPASS => |lint_store, _cfg, nominal_domain_catalog| {
         let catalog = nominal_domain_catalog.clone();
-        lint_store.register_late_pass(move |_| {
+        lint_store.register_late_lint_pass(Box::new(move |_| {
             Box::new(structure::newtype_invariant_bypass::NewtypeInvariantBypass::new(catalog.clone()))
-        });
+        }));
     },
     "raw_arithmetic_overflow", safety::raw_arithmetic_overflow::RAW_ARITHMETIC_OVERFLOW => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::raw_arithmetic_overflow::RawArithmeticOverflow));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::raw_arithmetic_overflow::RawArithmeticOverflow)));
     },
     "no_unwrap", safety::no_unwrap::NO_UNWRAP => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::no_unwrap::NoUnwrap));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::no_unwrap::NoUnwrap)));
     },
     "no_panic", safety::no_panic::NO_PANIC => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::no_panic::NoPanic::default()));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::no_panic::NoPanic::default())));
     },
     "public_unsafe_api", safety::public_unsafe_api::PUBLIC_UNSAFE_API => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::public_unsafe_api::PublicUnsafeApi));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::public_unsafe_api::PublicUnsafeApi)));
     },
     "defaulting_trait_method", safety::defaulting_trait_method::DEFAULTING_TRAIT_METHOD => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::defaulting_trait_method::DefaultingTraitMethod));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::defaulting_trait_method::DefaultingTraitMethod)));
     },
     "no_todo", safety::no_todo::NO_TODO => |_lint_store, _cfg| {
     },
     "unjustified_no_todo_allow", safety::no_todo::UNJUSTIFIED_NO_TODO_ALLOW => |_lint_store, _cfg| {
     },
     "no_recursion", safety::no_recursion::NO_RECURSION => |lint_store, _cfg| {
-        lint_store.register_late_pass(|_| Box::new(safety::no_recursion::NoRecursion));
+        lint_store.register_late_lint_pass(Box::new(|_| Box::new(safety::no_recursion::NoRecursion)));
     },
     "discarded_sync_result", durability::discard::DISCARDED_SYNC_RESULT => |lint_store, cfg| {
         let context = durability::Context::from_config(cfg);
-        lint_store.register_late_pass(move |_| Box::new(durability::discard::SyncDiscard::new(context.clone())));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(durability::discard::SyncDiscard::new(context.clone()))));
     },
     "flush_only_durability", durability::flush::FLUSH_ONLY_DURABILITY => |lint_store, cfg| {
         let context = durability::Context::from_config(cfg);
-        lint_store.register_late_pass(move |_| Box::new(durability::flush::FlushOnly::new(context.clone())));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(durability::flush::FlushOnly::new(context.clone()))));
     },
     "retry_sync_after_error", durability::retry::RETRY_SYNC_AFTER_ERROR => |lint_store, cfg| {
         let context = durability::Context::from_config(cfg);
-        lint_store.register_late_pass(move |_| Box::new(durability::retry::RetryAfterError::new(context.clone())));
+        lint_store.register_late_lint_pass(Box::new(move |_| Box::new(durability::retry::RetryAfterError::new(context.clone()))));
     },
 }
 
 #[unsafe(no_mangle)]
 pub extern "Rust" fn register_lints(sess: &rustc_session::Session, lint_store: &mut rustc_lint::LintStore) {
-    dylint_linting::init_config(sess);
+    dylint_abi::init_config(sess);
     let durability_catalog = match octet_lint_metadata::durability::load_durability_catalog() {
         Ok(catalog) => catalog,
         Err(error) => {
@@ -549,7 +569,7 @@ pub extern "Rust" fn register_lints(sess: &rustc_session::Session, lint_store: &
                 sess.dcx().err(error);
                 return;
             }
-            lint_store.register_late_pass(move |_| Box::new(collector.clone()));
+            lint_store.register_late_lint_pass(Box::new(move |_| Box::new(collector.clone())));
         }
         Ok(None) => {}
         Err(error) => {
@@ -566,7 +586,7 @@ pub extern "Rust" fn register_lints(sess: &rustc_session::Session, lint_store: &
     if let Some(guard) = cfg.strict_profile_id().and_then(|profile_id| {
         structure::unjustified_allow::SuppressionGovernanceGuard::for_profile(profile_id, cfg.profile_floor_lints())
     }) {
-        lint_store.register_early_pass(move || Box::new(guard.clone()));
+        lint_store.register_early_lint_pass(Box::new(move || Box::new(guard.clone())));
     }
 }
 
@@ -586,6 +606,7 @@ mod tests {
     use super::register_compatibility_aliases;
     use super::register_domain_groups;
     use super::register_inventory;
+    use super::rustc_compat;
     use crate::config::Config;
     use crate::config::canonical_lint_names;
     use crate::diagnostics;
@@ -1402,101 +1423,112 @@ mod tests {
 
     #[test]
     fn strict_profile_rejects_force_warn_and_lint_caps_below_deny() {
-        let mut cfg = Config::default();
-        let profile = octet_lint_metadata::strict_profile::strict_profile("robust").expect("robust profile");
-        cfg.apply_strict_profile(&profile).expect("robust profile should apply");
-        let store = lint_store_with_groups_and_aliases(&cfg);
-        let weakenings = |cap: Option<rustc_lint::Level>, opts: &[(String, rustc_lint::Level)]| {
-            profile_floor_weakenings(&cfg, cap, opts, &store)
-        };
+        rustc_span::create_default_session_globals_then(|| {
+            let mut cfg = Config::default();
+            let profile = octet_lint_metadata::strict_profile::strict_profile("robust").expect("robust profile");
+            cfg.apply_strict_profile(&profile).expect("robust profile should apply");
+            let store = lint_store_with_groups_and_aliases(&cfg);
+            let weakenings = |cap: Option<rustc_lint::Level>, opts: &[(String, rustc_lint::Level)]| {
+                profile_floor_weakenings(&cfg, cap, opts, &store)
+            };
 
-        // A floor lint named directly, through its canonical tool name, or through its group.
-        for name in [
-            "no_unwrap".to_owned(),
-            diagnostics::canonical_lint_name("no_unwrap"),
-            diagnostics::GROUP_SAFETY.to_owned(),
-        ] {
-            let found = weakenings(None, &force_warn(&name));
-            assert_eq!(found.len(), 1, "`--force-warn {name}` weakens the floor: {found:?}");
-            assert!(found[0].contains("`no_unwrap`") && found[0].contains(&name), "{found:?}");
-        }
-        for cap in [
-            rustc_lint::Level::Allow,
-            rustc_lint::Level::Warn,
-            rustc_lint::Level::ForceWarn,
-        ] {
-            assert_eq!(weakenings(Some(cap), &[]).len(), 1, "`--cap-lints {}` weakens the floor", cap.as_str());
-        }
+            // A floor lint named directly, through its canonical tool name, or through its group.
+            for name in [
+                "no_unwrap".to_owned(),
+                diagnostics::canonical_lint_name("no_unwrap"),
+                diagnostics::GROUP_SAFETY.to_owned(),
+            ] {
+                let found = weakenings(None, &force_warn(&name));
+                assert_eq!(found.len(), 1, "`--force-warn {name}` weakens the floor: {found:?}");
+                assert!(found[0].contains("`no_unwrap`") && found[0].contains(&name), "{found:?}");
+            }
+            for cap in [
+                rustc_lint::Level::Allow,
+                rustc_lint::Level::Warn,
+                rustc_lint::Level::ForceWarn,
+            ] {
+                assert_eq!(weakenings(Some(cap), &[]).len(), 1, "`--cap-lints {}` weakens the floor", cap.as_str());
+            }
 
-        // Non-floor lints, unknown names, `-A`, and caps at or above deny keep the floor.
-        assert!(weakenings(None, &force_warn("function_length")).is_empty());
-        assert!(weakenings(None, &force_warn("not_a_lint")).is_empty());
-        assert!(weakenings(None, &[("no_unwrap".to_owned(), rustc_lint::Level::Allow)]).is_empty());
-        assert!(weakenings(Some(rustc_lint::Level::Deny), &[]).is_empty());
-        assert!(weakenings(Some(rustc_lint::Level::Forbid), &[]).is_empty());
+            // Non-floor lints, unknown names, `-A`, and caps at or above deny keep the floor.
+            assert!(weakenings(None, &force_warn("function_length")).is_empty());
+            assert!(weakenings(None, &force_warn("not_a_lint")).is_empty());
+            assert!(weakenings(None, &[("no_unwrap".to_owned(), rustc_lint::Level::Allow)]).is_empty());
+            assert!(weakenings(Some(rustc_lint::Level::Deny), &[]).is_empty());
+            assert!(weakenings(Some(rustc_lint::Level::Forbid), &[]).is_empty());
 
-        // Without a selected profile there is no floor to weaken.
-        let unprofiled = Config::default();
-        assert!(
-            profile_floor_weakenings(&unprofiled, Some(rustc_lint::Level::Allow), &force_warn("no_unwrap"), &store)
-                .is_empty()
-        );
+            // Without a selected profile there is no floor to weaken.
+            let unprofiled = Config::default();
+            assert!(
+                profile_floor_weakenings(&unprofiled, Some(rustc_lint::Level::Allow), &force_warn("no_unwrap"), &store)
+                    .is_empty()
+            );
+        });
     }
 
     #[test]
     fn all_lints_register_canonical_and_bare_names() {
-        let store = lint_store_with_groups_and_aliases(&Config::default());
+        rustc_span::create_default_session_globals_then(|| {
+            let store = lint_store_with_groups_and_aliases(&Config::default());
 
-        for lint in LINT_INVENTORY {
-            let canonical_name = diagnostics::canonical_lint_name(lint.name);
-            let canonical = store
-                .find_lints(&canonical_name)
-                .unwrap_or_else(|| panic!("missing canonical tool lint `{canonical_name}`"));
-            let bare = store
-                .find_lints(lint.name)
-                .unwrap_or_else(|| panic!("missing bare compatibility alias `{}`", lint.name));
-            assert_eq!(
-                canonical, bare,
-                "bare alias `{}` should resolve to canonical tool lint `{canonical_name}`",
-                lint.name
-            );
-        }
+            for lint in LINT_INVENTORY {
+                let canonical_name = diagnostics::canonical_lint_name(lint.name);
+                let canonical = rustc_compat::find_lints(&store, &canonical_name)
+                    .unwrap_or_else(|| panic!("missing canonical tool lint `{canonical_name}`"));
+                let bare = rustc_compat::find_lints(&store, lint.name)
+                    .unwrap_or_else(|| panic!("missing bare compatibility alias `{}`", lint.name));
+                assert_eq!(
+                    canonical, bare,
+                    "bare alias `{}` should resolve to canonical tool lint `{canonical_name}`",
+                    lint.name
+                );
+            }
+        });
     }
 
     #[test]
     fn domain_groups_register_expected_members() {
-        let cfg = Config::default();
-        let store = lint_store_with_groups_and_aliases(&cfg);
+        rustc_span::create_default_session_globals_then(|| {
+            let cfg = Config::default();
+            let store = lint_store_with_groups_and_aliases(&cfg);
 
-        for &group_name in diagnostics::GROUP_NAMES {
-            let expected = expected_group_ids(group_name, &cfg);
-            let actual = store
-                .find_lints(group_name)
-                .unwrap_or_else(|| panic!("missing canonical domain group `{group_name}`"));
-            assert_eq!(actual, expected.as_slice(), "domain group `{group_name}` membership mismatch");
-        }
+            for &group_name in diagnostics::GROUP_NAMES {
+                let expected = expected_group_ids(group_name, &cfg);
+                let actual = rustc_compat::find_lints(&store, group_name)
+                    .unwrap_or_else(|| panic!("missing canonical domain group `{group_name}`"));
+                assert_eq!(actual, expected.as_slice(), "domain group `{group_name}` membership mismatch");
+            }
+        });
     }
 
     #[test]
     fn disabled_lints_are_omitted_from_groups_and_aliases() {
-        let mut cfg = Config::default();
-        cfg.disabled_lints = vec!["no_unwrap".to_owned(), "no_panic".to_owned()];
+        rustc_span::create_default_session_globals_then(|| {
+            let mut cfg = Config::default();
+            cfg.disabled_lints = vec!["no_unwrap".to_owned(), "no_panic".to_owned()];
 
-        let store = lint_store_with_groups_and_aliases(&cfg);
-        for lint_name in ["no_unwrap", "no_panic"] {
-            let canonical_name = diagnostics::canonical_lint_name(lint_name);
-            assert!(
-                store.find_lints(&canonical_name).is_none(),
-                "disabled canonical tool lint `{canonical_name}` should not register"
+            let store = lint_store_with_groups_and_aliases(&cfg);
+            for lint_name in ["no_unwrap", "no_panic"] {
+                let canonical_name = diagnostics::canonical_lint_name(lint_name);
+                assert!(
+                    rustc_compat::find_lints(&store, &canonical_name).is_none(),
+                    "disabled canonical tool lint `{canonical_name}` should not register"
+                );
+                assert!(
+                    rustc_compat::find_lints(&store, lint_name).is_none(),
+                    "disabled bare alias `{lint_name}` should not register"
+                );
+            }
+
+            let safety = rustc_compat::find_lints(&store, diagnostics::GROUP_SAFETY)
+                .expect("safety group should still register for remaining lints");
+            let expected_safety = expected_group_ids(diagnostics::GROUP_SAFETY, &cfg);
+            assert_eq!(
+                safety,
+                expected_safety.as_slice(),
+                "disabled safety lints should be omitted from the safety group"
             );
-            assert!(store.find_lints(lint_name).is_none(), "disabled bare alias `{lint_name}` should not register");
-        }
-
-        let safety = store
-            .find_lints(diagnostics::GROUP_SAFETY)
-            .expect("safety group should still register for remaining lints");
-        let expected_safety = expected_group_ids(diagnostics::GROUP_SAFETY, &cfg);
-        assert_eq!(safety, expected_safety.as_slice(), "disabled safety lints should be omitted from the safety group");
+        });
     }
 
     #[test]
@@ -1928,35 +1960,37 @@ mod tests {
 
     #[test]
     fn indexable_policy_lints_have_registration_metadata_aliases_groups_and_sources() {
-        let cfg = Config::default();
-        let store = lint_store_with_groups_and_aliases(&cfg);
+        rustc_span::create_default_session_globals_then(|| {
+            let cfg = Config::default();
+            let store = lint_store_with_groups_and_aliases(&cfg);
 
-        for &lint_name in INDEXABLE_POLICY_LINTS {
-            assert!(
-                inventory_names().contains(&lint_name),
-                "indexable lint `{lint_name}` must be registered in LINT_INVENTORY"
-            );
-            let meta = diagnostics::diagnostic_meta(lint_name);
-            assert_eq!(meta.lint_name, lint_name);
-            assert!(
-                diagnostics::GROUP_NAMES.contains(&meta.domain_group),
-                "indexable lint `{lint_name}` must belong to a registered domain group"
-            );
-            assert!(
-                diagnostics::lint_names_for_group(meta.domain_group).contains(&lint_name),
-                "indexable lint `{lint_name}` must appear in its domain group snapshot"
-            );
-            assert!(
-                store.find_lints(&diagnostics::canonical_lint_name(lint_name)).is_some(),
-                "indexable lint `{lint_name}` must resolve through its canonical tool lint name"
-            );
-            assert!(
-                store.find_lints(lint_name).is_some(),
-                "indexable lint `{lint_name}` must resolve through its bare compatibility alias"
-            );
-            let source_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(lint_source_path(lint_name));
-            assert!(source_path.exists(), "indexable lint `{lint_name}` source path must exist");
-        }
+            for &lint_name in INDEXABLE_POLICY_LINTS {
+                assert!(
+                    inventory_names().contains(&lint_name),
+                    "indexable lint `{lint_name}` must be registered in LINT_INVENTORY"
+                );
+                let meta = diagnostics::diagnostic_meta(lint_name);
+                assert_eq!(meta.lint_name, lint_name);
+                assert!(
+                    diagnostics::GROUP_NAMES.contains(&meta.domain_group),
+                    "indexable lint `{lint_name}` must belong to a registered domain group"
+                );
+                assert!(
+                    diagnostics::lint_names_for_group(meta.domain_group).contains(&lint_name),
+                    "indexable lint `{lint_name}` must appear in its domain group snapshot"
+                );
+                assert!(
+                    rustc_compat::find_lints(&store, &diagnostics::canonical_lint_name(lint_name)).is_some(),
+                    "indexable lint `{lint_name}` must resolve through its canonical tool lint name"
+                );
+                assert!(
+                    rustc_compat::find_lints(&store, lint_name).is_some(),
+                    "indexable lint `{lint_name}` must resolve through its bare compatibility alias"
+                );
+                let source_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(lint_source_path(lint_name));
+                assert!(source_path.exists(), "indexable lint `{lint_name}` source path must exist");
+            }
+        });
     }
 
     fn fixed_fixture_names_for_library_tests() -> Vec<String> {

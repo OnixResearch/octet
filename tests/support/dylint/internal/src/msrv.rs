@@ -1,8 +1,8 @@
 //! Centralized MSRV (Minimum Supported Rust Version) constants for Dylint.
 //!
-//! These constants define the minimum Rust version required by Dylint and related
-//! `clippy_utils` revisions. They are exported from a single location to make version
-//! updates easier and more consistent across the codebase.
+//! These constants define the minimum Rust version required by Dylint and related `clippy_utils`
+//! revisions. They are exported from a single location to make version updates easier and more
+//! consistent across the codebase.
 
 // smoelius: I expected `git2-0.17.2` to build with nightly-2022-06-30, which corresponds to
 // `--rust-version 1.64.0`. I'm not sure why it doesn't.
@@ -20,23 +20,27 @@
 // smoelius: Edition 2024 was stabilized with Rust 1.85.
 // smoelius: `zmij v1.0.1` requires Rust 1.88. However, `zmij`'s build script considers
 // nightly-2025-04-22 Rust 1.88. Hence, the MSRV must be bumped to 1.89.
-pub const MSRV: &str = "1.89.0";
+// smoelius: `cargo-platform@0.3.3` requires rustc 1.91.
+// smoelius: Bump MSRV to get: https://github.com/rust-lang/rust/pull/158410
+pub const MSRV: &str = "1.98.0";
 
-/// The channel Clippy was using when it switched to 0.[`MSRV`].
+/// The channel Clippy was using when it switched to two patch versions more than 0.[`MSRV`].
 ///
-/// Note that this is not the channel when Rust switched to [`MSRV`].
-pub const MSRV_CHANNEL: &str = "nightly-2025-05-14";
+/// Note that Clippy versions tend to be two patch versions more than 0.<rust-version>.
+pub const MSRV_CHANNEL: &str = "nightly-2026-08-20";
 
-/// The `clippy_utils` Git OID (commit hash) for [`MSRV`].
-pub const MSRV_CLIPPY_UTILS_REV: &str = "93bd4d893122417b9265563c037f11a158a8e37c";
+/// The `clippy_utils` Git OID (commit hash) when Clippy switched to two patch versions more than
+/// 0.[`MSRV`].
+pub const MSRV_CLIPPY_UTILS_REV: &str = "21baba9c10c5d179915cae82e6247bc2337872fb";
 
 /// The minimum supported Rust version plus one minor version.
-pub const MSRV_PLUS_1: &str = "1.90.0";
+pub const MSRV_PLUS_1: &str = "1.99.0";
 
-/// The channel Clippy was using when it switched to 0.[`MSRV_PLUS_1`].
+/// The channel Clippy was using when it switched to two patch versions more than 0.[`MSRV_PLUS_1`].
 ///
-/// Note that this is not the channel when Rust switched to [`MSRV_PLUS_1`].
-pub const MSRV_PLUS_1_CHANNEL: &str = "nightly-2025-07-10";
+/// Note that Clippy versions tend to be two patch versions more than 0.<rust-version>.
+pub const MSRV_PLUS_1_CHANNEL: &str = "nightly-2026-10-01";
 
-/// The `clippy_utils` Git OID (commit hash) for [`MSRV_PLUS_1`].
-pub const MSRV_PLUS_1_CLIPPY_UTILS_REV: &str = "4e614bf683fb265079f79268408cd69e361efdcc";
+/// The `clippy_utils` Git OID (commit hash) when Clippy switched to two patch versions more than
+/// 0.[`MSRV_PLUS_1`].
+pub const MSRV_PLUS_1_CLIPPY_UTILS_REV: &str = "a7fb0ed8a7b593daa6fb8c3d5e161cd9e0d06fb8";

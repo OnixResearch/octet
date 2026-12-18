@@ -1,9 +1,11 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail};
 use std::{
     ffi::{OsStr, OsString},
+    fmt::Write as _,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
+use tempfile::NamedTempFile;
 
 #[allow(clippy::module_name_repetitions)]
 pub trait CommandExt {
@@ -12,7 +14,7 @@ pub trait CommandExt {
 }
 
 impl CommandExt for Command {
-    #[cfg_attr(dylint_lib = "general", allow(non_local_effect_before_error_return))]
+    #[cfg_attr(dylint_lib = "general", allow(non_local_effect_before_unhandled_error))]
     fn logged_output(&mut self, require_success: bool) -> Result<Output> {
         log::debug!("{:?}", self.get_envs().collect::<Vec<_>>());
         log::debug!("{:?}", self.get_current_dir());
@@ -23,20 +25,17 @@ impl CommandExt for Command {
             .output()
             .with_context(|| format!("Could not get output of `{self:?}`"))?;
 
-        ensure!(
-            !require_success || output.status.success(),
-            "command failed: {:?}\nstdout: {:?}\nstderr: {:?}",
-            self,
-            std::str::from_utf8(&output.stdout).unwrap_or_default(),
-            std::str::from_utf8(&output.stderr).unwrap_or_default()
-        );
+        if require_success && !output.status.success() {
+            let msg = failure_message(self, Some(&output));
+            bail!("{msg}");
+        }
 
         Ok(output)
     }
 
     // smoelius: Why not get the status by calling `self.output()`? Because we don't want stdout and
     // stderr to be captured.
-    #[cfg_attr(dylint_lib = "general", allow(non_local_effect_before_error_return))]
+    #[cfg_attr(dylint_lib = "general", allow(non_local_effect_before_unhandled_error))]
     fn success(&mut self) -> Result<()> {
         log::debug!("{:?}", self.get_envs().collect::<Vec<_>>());
         log::debug!("{:?}", self.get_current_dir());
@@ -46,11 +45,80 @@ impl CommandExt for Command {
             .status()
             .with_context(|| format!("Could not get status of `{self:?}`"))?;
 
-        ensure!(status.success(), "command failed: {self:?}");
+        if !status.success() {
+            let msg = failure_message(self, None);
+            bail!("{msg}");
+        }
 
         Ok(())
     }
 }
+
+fn failure_message(command: &Command, output: Option<&Output>) -> String {
+    let mut msg = format!("`{}` command failed", command.get_program().display());
+    let and_output = output.map_or("", |_| " and output");
+    if crate::env::enabled(crate::env::CI) {
+        msg.push('\n');
+        // smoelius: Use `unwrap` when writing to a string.
+        writeln!(msg, "::group::Full command{and_output}").unwrap();
+        write_command_and_output_fmt(&mut msg, command, output).unwrap();
+        msg.push_str("::endgroup::");
+    } else {
+        msg.push_str("; ");
+        let result = (|| -> Result<PathBuf> {
+            let mut tempfile =
+                NamedTempFile::new().with_context(|| "Could not create named temp file")?;
+            write_command_and_output_io(&mut tempfile, command, output)?;
+            tempfile.keep().map(|(_, path)| path).map_err(Into::into)
+        })();
+        // smoelius: Panic if error propagation fails.
+        match result {
+            Ok(path) => write!(
+                &mut msg,
+                "the full command{and_output} can be found in `{}`",
+                path.display()
+            ),
+            Err(error) => write!(
+                &mut msg,
+                "could not write command{and_output} to tempfile: {error}"
+            ),
+        }
+        .unwrap();
+    }
+    msg
+}
+
+macro_rules! impl_write_command_and_output {
+    ($ident:ident) => {
+        pastey::paste! {
+            fn [< write_command_and_output_ $ident >](
+                mut stream: impl std::$ident::Write,
+                command: &Command,
+                output: Option<&Output>,
+            ) -> Result<()> {
+                writeln!(stream, "{command:?}")
+                    .and_then(|()| {
+                        if let Some(output) = output {
+                            let stdout = String::from_utf8_lossy(&output.stdout);
+                            let stderr = String::from_utf8_lossy(&output.stderr);
+                            writeln!(
+                                stream,
+                                "stdout:\n```\n{}\n```\nstderr:\n```\n{}\n```",
+                                stdout.trim_end_matches('\n'),
+                                stderr.trim_end_matches('\n'),
+                            )
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .with_context(|| "Could not write to stream")
+            }
+        }
+    };
+}
+
+impl_write_command_and_output!(fmt);
+impl_write_command_and_output!(io);
 
 #[allow(unused_variables)]
 pub fn driver(toolchain: &str, driver: &Path) -> Result<Command> {

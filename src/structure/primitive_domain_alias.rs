@@ -7,7 +7,7 @@ const LINT_NAME: &str = "primitive_domain_alias";
 // Detects registered domain aliases that still resolve to primitive storage.
 // Exact policy rows identify enforceable core domains. Name suffixes produce
 // discovery output only while the catalog remains in inventory mode.
-rustc_session::declare_tool_lint! {
+rustc_lint::declare_tool_lint! {
     pub tigerstyle::PRIMITIVE_DOMAIN_ALIAS,
     Allow,
     "registered domain alias resolves to a primitive representation"
@@ -18,7 +18,7 @@ pub struct PrimitiveDomainAlias {
     mode: octet_lint_metadata::nominal_domain::EnforcementMode,
 }
 
-rustc_session::impl_lint_pass!(PrimitiveDomainAlias => [PRIMITIVE_DOMAIN_ALIAS]);
+rustc_lint::impl_lint_pass!(PrimitiveDomainAlias => [PRIMITIVE_DOMAIN_ALIAS]);
 
 impl PrimitiveDomainAlias {
     #[must_use]
@@ -118,7 +118,7 @@ impl<'tcx> LateLintPass<'tcx> for PrimitiveDomainAlias {
             return;
         }
 
-        let resolved = cx.tcx.type_of(item.owner_id.def_id).instantiate_identity();
+        let resolved = cx.tcx.type_of(item.owner_id.def_id).instantiate_identity().skip_normalization();
         let Some(raw_representation) = raw_representation(cx, resolved) else {
             return;
         };
@@ -135,7 +135,9 @@ impl<'tcx> LateLintPass<'tcx> for PrimitiveDomainAlias {
             return;
         }
         if matches!(disposition, octet_lint_metadata::nominal_domain::DomainDisposition::HeuristicCandidate { .. })
-            && !candidate_level_is_reportable(cx.tcx.lint_level_at_node(PRIMITIVE_DOMAIN_ALIAS, item.hir_id()).level)
+            && !candidate_level_is_reportable(
+                cx.tcx.lint_level_spec_at_node(PRIMITIVE_DOMAIN_ALIAS, item.hir_id()).level(),
+            )
         {
             return;
         }

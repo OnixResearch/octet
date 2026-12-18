@@ -6,9 +6,9 @@ use rustc_hir::def::Res;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 use rustc_middle::ty;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
 use rustc_span::Span;
 use rustc_span::Symbol;
 use rustc_span::sym;
@@ -246,7 +246,7 @@ fn path_unwrap_name(cx: &LateContext<'_>, expr: &hir::Expr<'_>) -> Option<&'stat
         _ => return None,
     };
     let impl_did = cx.tcx.inherent_impl_of_assoc(did)?;
-    if !is_option_or_result(cx, cx.tcx.type_of(impl_did).instantiate_identity()) {
+    if !is_option_or_result(cx, cx.tcx.type_of(impl_did).instantiate_identity().skip_normalization()) {
         return None;
     }
     let method_ident = match qpath {

@@ -5,9 +5,9 @@ use rustc_hir::def::Res;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
+use rustc_lint::declare_lint_pass;
+use rustc_lint::declare_tool_lint;
 use rustc_middle::ty;
-use rustc_session::declare_lint_pass;
-use rustc_session::declare_tool_lint;
 use rustc_span::Symbol;
 use rustc_span::sym;
 
@@ -98,7 +98,7 @@ fn direct_integer_extreme_const<'tcx>(
     let Some(impl_did) = assoc.impl_container(cx.tcx) else {
         return false;
     };
-    let impl_self_ty = cx.tcx.type_of(impl_did).instantiate_identity();
+    let impl_self_ty = cx.tcx.type_of(impl_did).instantiate_identity().skip_normalization();
     let fallback_ty = cx.typeck_results().expr_ty(expr);
 
     matches!(impl_self_ty.kind(), ty::Int(_) | ty::Uint(_)) && fallback_ty == result_ty && impl_self_ty == fallback_ty
