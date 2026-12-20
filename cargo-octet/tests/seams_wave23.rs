@@ -714,3 +714,295 @@ pub fn valid_stable_id(s: &str) -> bool {
         String::from_utf8_lossy(&err_out.stderr),
     );
 }
+
+#[test]
+fn cli_seams_ban_raw_domain_validators_emits_structured_quick_fix_in_json_and_sarif() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("consumer-app");
+    write_source(
+        &repo,
+        "src/lib.rs",
+        r#"// Ad-hoc weakened re-implementation of canonical `is_blake3_hex` (allows uppercase).
+pub fn is_blake3_hex(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// Renamed imperative loop re-implementation caught via canonical `algo_hash`.
+pub fn custom_digest_check(s: &str) -> bool {
+    if s.len() != 64 {
+        return false;
+    }
+    for byte in s.bytes() {
+        if !(byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()) {
+            return false;
+        }
+    }
+    true
+}
+
+// Direct delegation to canonical validator must NOT be flagged.
+pub fn delegated_check(s: &str) -> bool {
+    content_identity_core::is_blake3_hex(s)
+}
+"#,
+    );
+
+    // Without `--ban-raw-domain-validators`, default mode exits 0.
+    let default_out = Command::new(CARGO_OCTET_BIN)
+        .args(["octet", "seams", "--output-format", "json", "--fail-on-seams"])
+        .arg(&repo)
+        .output()
+        .expect("run default seams");
+    assert!(
+        default_out.status.success(),
+        "default seams should exit 0; stdout={} stderr={}",
+        String::from_utf8_lossy(&default_out.stdout),
+        String::from_utf8_lossy(&default_out.stderr),
+    );
+
+    // JSON output with `--ban-raw-domain-validators --fail-on-seams`.
+    let json_out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--ban-raw-domain-validators",
+            "--output-format",
+            "json",
+            "--fail-on-seams",
+        ])
+        .arg(&repo)
+        .output()
+        .expect("run ban-raw-domain-validators json");
+    assert_eq!(
+        json_out.status.code(),
+        Some(1),
+        "ban-raw-domain-validators should exit 1; stdout={} stderr={}",
+        String::from_utf8_lossy(&json_out.stdout),
+        String::from_utf8_lossy(&json_out.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("parse JSON");
+    assert_eq!(report["rule_counts"]["octet.seams.raw_domain_validator"], 2, "{report:#}");
+    let diagnostics = report["diagnostics"].as_array().expect("diagnostics");
+    assert_eq!(diagnostics.len(), 2, "{report:#}");
+
+    let first = &diagnostics[0];
+    assert_eq!(first["rule_id"], "octet.seams.raw_domain_validator");
+    assert_eq!(first["path"], "src/lib.rs");
+    assert_eq!(first["symbol"], "is_blake3_hex");
+    assert_eq!(first["start_line"], 2);
+    assert_eq!(first["end_line"], 4);
+    assert_eq!(
+        first["suggested_fix"]["canonical_import"],
+        "use content_identity_core::is_blake3_hex;"
+    );
+    assert_eq!(
+        first["suggested_fix"]["newtype_recommendation"],
+        "Blake3Hex::try_from(digest)"
+    );
+    assert!(
+        first["suggested_fix"]["replacement_snippet"]
+            .as_str()
+            .is_some_and(|snippet| snippet.contains("use content_identity_core::is_blake3_hex;")),
+        "{first:#}"
+    );
+
+    let second = &diagnostics[1];
+    assert_eq!(second["rule_id"], "octet.seams.raw_domain_validator");
+    assert_eq!(second["symbol"], "custom_digest_check");
+    assert_eq!(second["start_line"], 7);
+    assert_eq!(second["end_line"], 17);
+    assert_eq!(
+        second["suggested_fix"]["canonical_import"],
+        "use content_identity_core::is_blake3_hex;"
+    );
+    assert_eq!(
+        second["suggested_fix"]["newtype_recommendation"],
+        "Blake3Hex::try_from(s)"
+    );
+
+    // SARIF output with `--ban-raw-domain-validators --fail-on-seams`.
+    let sarif_out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--ban-raw-domain-validators",
+            "--output-format",
+            "sarif",
+            "--fail-on-seams",
+        ])
+        .arg(&repo)
+        .output()
+        .expect("run ban-raw-domain-validators sarif");
+    assert_eq!(sarif_out.status.code(), Some(1));
+    let sarif: serde_json::Value = serde_json::from_slice(&sarif_out.stdout).expect("parse SARIF");
+    assert_eq!(sarif["version"], "2.1.0");
+    let results = sarif["runs"][0]["results"].as_array().expect("SARIF results");
+    let raw_results: Vec<&serde_json::Value> = results
+        .iter()
+        .filter(|result| result["ruleId"] == "octet.seams.raw_domain_validator")
+        .collect();
+    assert_eq!(raw_results.len(), 2, "{sarif:#}");
+    let sarif_first = raw_results[0];
+    assert_eq!(
+        sarif_first["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "consumer-app/src/lib.rs"
+    );
+    assert_eq!(sarif_first["locations"][0]["physicalLocation"]["region"]["startLine"], 2);
+    assert_eq!(sarif_first["locations"][0]["physicalLocation"]["region"]["endLine"], 4);
+    assert_eq!(
+        sarif_first["properties"]["suggested_fix"]["canonical_import"],
+        "use content_identity_core::is_blake3_hex;"
+    );
+    assert_eq!(
+        sarif_first["properties"]["suggested_fix"]["newtype_recommendation"],
+        "Blake3Hex::try_from(digest)"
+    );
+    assert!(
+        sarif_first["fixes"][0]["artifactChanges"][0]["replacements"][0]["insertedContent"]["text"]
+            .as_str()
+            .is_some_and(|snippet| snippet.contains("use content_identity_core::is_blake3_hex;")),
+        "{sarif_first:#}"
+    );
+}
+
+#[test]
+fn cli_seams_mir_json_passthrough_detects_mir_level_equivalence_and_fails_closed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("mir-workspace");
+    write_source(&repo, "src/lib.rs", "pub fn noop() {}\n");
+
+    let mir_manifest = temp.path().join("mir-manifest.json");
+    fs::write(
+        &mir_manifest,
+        serde_json::json!({
+            "schema_version": 1,
+            "functions": [
+                {
+                    "repo": "alpha-repo",
+                    "crate_name": "alpha_core",
+                    "symbol": "validate_hex_a",
+                    "path": "src/alpha.rs",
+                    "line": 10,
+                    "param_types": ["&str"],
+                    "return_type": "bool",
+                    "is_pure": true,
+                    "has_mut_ref": false,
+                    "normalized_mir_ops": [
+                        "len($0)",
+                        "eq(tmp0, 64)",
+                        "bytes_all_lower_hex($0)",
+                        "and(tmp1, tmp2)"
+                    ]
+                },
+                {
+                    "repo": "beta-repo",
+                    "crate_name": "beta_core",
+                    "symbol": "validate_hex_b",
+                    "path": "src/beta.rs",
+                    "line": 24,
+                    "param_types": ["&str"],
+                    "return_type": "bool",
+                    "is_pure": true,
+                    "has_mut_ref": false,
+                    "normalized_mir_ops": [
+                        "len($0)",
+                        "eq(tmp0, 64)",
+                        "bytes_all_lower_hex($0)",
+                        "and(tmp1, tmp2)"
+                    ]
+                },
+                {
+                    "repo": "gamma-repo",
+                    "crate_name": "gamma_io",
+                    "symbol": "impure_check",
+                    "path": "src/gamma.rs",
+                    "line": 5,
+                    "param_types": ["&str"],
+                    "return_type": "bool",
+                    "is_pure": true,
+                    "has_mut_ref": false,
+                    "normalized_mir_ops": [
+                        "std::fs::read_to_string($0)",
+                        "len($0)"
+                    ]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .expect("write MIR JSON manifest");
+
+    // JSON output with `--mir-json <PATH> --fail-on-seams`.
+    let json_out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--mir-json",
+            mir_manifest.to_str().expect("utf8 mir path"),
+            "--output-format",
+            "json",
+            "--fail-on-seams",
+        ])
+        .arg(&repo)
+        .output()
+        .expect("run mir-json seams");
+    assert_eq!(
+        json_out.status.code(),
+        Some(1),
+        "mir-json seams should exit 1; stdout={} stderr={}",
+        String::from_utf8_lossy(&json_out.stdout),
+        String::from_utf8_lossy(&json_out.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("parse MIR seams JSON");
+    assert_eq!(report["rule_counts"]["vein/mir-equiv"], 2, "{report:#}");
+    let diagnostics = report["diagnostics"].as_array().expect("diagnostics");
+    assert!(
+        diagnostics.iter().any(|d| d["rule_id"] == "vein/mir-equiv"
+            && d["symbol"] == "alpha_core::validate_hex_a"
+            && d["counterpart_symbol"] == "beta_core::validate_hex_b"),
+        "{report:#}"
+    );
+    assert!(
+        diagnostics.iter().all(|d| d["symbol"] != "gamma_io::impure_check"),
+        "impure MIR function must be rejected fail-closed: {report:#}"
+    );
+
+    // SARIF output deduplicates the symmetric MIR equivalence pair into 1 result.
+    let sarif_out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--mir-json",
+            mir_manifest.to_str().expect("utf8 mir path"),
+            "--output-format",
+            "sarif",
+            "--fail-on-seams",
+        ])
+        .arg(&repo)
+        .output()
+        .expect("run mir-json sarif");
+    assert_eq!(sarif_out.status.code(), Some(1));
+    let sarif: serde_json::Value = serde_json::from_slice(&sarif_out.stdout).expect("parse MIR SARIF");
+    let mir_results: Vec<&serde_json::Value> = sarif["runs"][0]["results"]
+        .as_array()
+        .expect("SARIF results")
+        .iter()
+        .filter(|result| result["ruleId"] == "vein/mir-equiv")
+        .collect();
+    assert_eq!(mir_results.len(), 1, "{sarif:#}");
+
+    // Invalid MIR JSON fails closed with non-zero exit.
+    let bad_mir = temp.path().join("bad-mir.json");
+    fs::write(&bad_mir, r#"{"schema_version": 999, "functions": []}"#).expect("write bad MIR JSON");
+    let err_out = Command::new(CARGO_OCTET_BIN)
+        .args(["octet", "seams", "--mir-json", bad_mir.to_str().expect("utf8")])
+        .arg(&repo)
+        .output()
+        .expect("run invalid mir-json");
+    assert!(
+        !err_out.status.success(),
+        "invalid mir-json must fail closed; stdout={} stderr={}",
+        String::from_utf8_lossy(&err_out.stdout),
+        String::from_utf8_lossy(&err_out.stderr),
+    );
+}

@@ -13,6 +13,7 @@ pub mod blocks;
 pub mod cairn;
 pub mod cluster;
 pub mod config;
+pub mod derive_convergence;
 pub mod diff_explain;
 pub mod extract;
 pub mod extract_dag;
@@ -31,6 +32,7 @@ pub mod schema_drift;
 pub(crate) mod scope;
 pub mod semantic;
 pub mod semantic_drift;
+pub mod triple_kernel;
 pub mod types;
 pub mod unit_graph;
 pub mod workspace;
@@ -43,6 +45,17 @@ use crate::intern::compute_shingles_tokens;
 use crate::normalize::{FileExtraction, extract_syn_file};
 
 pub use crate::cluster::{SeamCategory, SeamCluster, StructuralTypeCluster, TypeMemberRef};
+pub use crate::derive_convergence::{
+    AntiUnifyMode, AntiUnifyParameterizeRecipeV1, BisectHunksResult, CairnEvidenceTransferWitness,
+    CampaignFrontierDedupKey, CertLogicalArtifact, EquivCertWitnessRecord, FleetConvergenceCandidate,
+    FleetConvergencePlan, KamaciteAuditChainRecord, KilnClaimScope, MnemeTombstoneChainReceipt,
+    RATCHET_STATUS_MONOTONIC, RATCHET_STATUS_REGRESSED, RatchetVerdict, RustNickelZeroDriftVerdict,
+    SkippedClaimedScope, ThreeTierFingerprint, TransferQualification, VeinFloatingTipDerivationV1,
+    VeinFloatingTipInput, VeinFloatingTipMode, WeakerRustNickelViolation, bisect_failing_hunks,
+    build_atomic_mneme_tombstone_chain, distill_anti_unify_parameterize_recipe,
+    evaluate_lyapunov_ratchet, plan_fleet_convergence_respecting_claims,
+    verify_rust_nickel_zero_drift,
+};
 pub use crate::fleet_index::{
     FLEET_INDEX_SCHEMA_VERSION, FleetCrateSummary, FleetExtractionMatch, FleetLeafEntry,
     FleetLeafIndex, FleetLeafMatch, FleetTypeEntry, FleetTypeMatch, LeafCrateInput,
@@ -54,6 +67,10 @@ pub use crate::index::{
 pub use crate::lang::SourceLanguage;
 pub use crate::normalize::{TypeDecl, TypeDeclKind, UnitKind, Visibility};
 pub use crate::sarif::render_rust_nickel_drift_sarif;
+pub use crate::triple_kernel::{
+    PARANOID_ACCEPT_SENTINEL, TRIPLE_KERNEL_NANODA_STACK_BYTES, TRIPLE_KERNEL_PERMITTED_AXIOMS,
+    TRIPLE_KERNEL_TRUST_MODEL, TripleKernelModuleReport, TripleKernelPolicy, TripleKernelReport,
+};
 pub use crate::types::TypeShape;
 
 /// Stateful, pure in-memory analyzer for cross-repo Rust structural similarity.
@@ -115,13 +132,16 @@ impl Analyzer {
         }
     }
 
-    /// [`Analyzer::extract_source`] for any [`SourceLanguage`]: Rust and Lean honor
-    /// `block_detection`; other languages use their pure frontends with this analyzer's
+    /// [`Analyzer::extract_source`] for any [`SourceLanguage`]: Rust, Lean, NSSA, C, and Go
+    /// honor `block_detection`; other languages use their pure frontends with this analyzer's
     /// `min_fn_tokens`/`min_file_tokens`, and never return `None`.
     pub fn extract_source_for_language(&self, lang: SourceLanguage, source: &str) -> Option<FileExtraction> {
         match lang {
             SourceLanguage::Rust => self.extract_source(source),
-            SourceLanguage::Lean => {
+            SourceLanguage::Lean
+            | SourceLanguage::Nssa
+            | SourceLanguage::C
+            | SourceLanguage::Go => {
                 let mut extracted = lang::extract_source_for_language(
                     lang,
                     source,
@@ -131,9 +151,22 @@ impl Analyzer {
                 if let BlockDetectionPolicy::Enabled { min_block_tokens } =
                     self.config.block_detection
                 {
-                    extracted
-                        .units
-                        .extend(lang::lean::extract_lean_sub_blocks(source, min_block_tokens));
+                    let blocks = match lang {
+                        SourceLanguage::Lean => {
+                            lang::lean::extract_lean_sub_blocks(source, min_block_tokens)
+                        }
+                        SourceLanguage::Nssa => {
+                            lang::nssa::extract_nssa_sub_blocks(source, min_block_tokens)
+                        }
+                        SourceLanguage::C => {
+                            lang::c::extract_c_sub_blocks(source, min_block_tokens)
+                        }
+                        SourceLanguage::Go => {
+                            lang::go::extract_go_sub_blocks(source, min_block_tokens)
+                        }
+                        _ => Vec::new(),
+                    };
+                    extracted.units.extend(blocks);
                 }
                 Some(extracted)
             }

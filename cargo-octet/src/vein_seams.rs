@@ -14,7 +14,14 @@ use std::path::PathBuf;
 use vein_core::Analyzer;
 use vein_core::CrossRepoPolicy;
 use vein_core::TestPolicy;
+use vein_core::algo_equiv::canonicalize_algo_expr;
+use vein_core::algo_equiv::lower_item_fn;
+use vein_core::extract::MirFunctionSummary;
+use vein_core::extract::find_mir_equivalences;
+use vein_core::extract::parse_mir_json;
 use vein_core::fleet_index::FleetLeafIndex;
+use vein_core::fleet_index::extract_source_for_fleet_query;
+use vein_core::index::AnalysisConfig;
 use vein_core::index::AnalysisReport;
 use vein_core::nickel_rust_equiv::find_rust_nickel_candidates;
 use vein_core::octet_api::OctetSeamCheckConfig;
@@ -53,6 +60,13 @@ const DEFAULT_LIMITS: WalkLimits = WalkLimits {
 };
 /// Maximum allowed serialized `FleetLeafIndex` JSON file size (16 MiB).
 const MAX_FLEET_INDEX_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum allowed serialized MIR / Charon LLBC JSON file size (64 MiB).
+const MAX_MIR_JSON_BYTES: u64 = 64 * 1024 * 1024;
+/// Diagnostic code for ad-hoc `&str -> bool` raw domain validators re-implementing or weakening
+/// a canonical domain validator.
+const RULE_RAW_DOMAIN_VALIDATOR: &str = "octet.seams.raw_domain_validator";
+/// Diagnostic code for cross-crate MIR-level algorithmic equivalences from `--mir-json`.
+const RULE_MIR_EQUIV: &str = "vein/mir-equiv";
 
 /// Bounds on one `seams` walk; exceeding `max_files` or `max_depth` fails closed.
 #[derive(Clone, Copy, Debug)]
@@ -99,6 +113,30 @@ impl Corpus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct SuggestedFix {
+    canonical_import: String,
+    newtype_recommendation: String,
+    replacement_snippet: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct SeamDiagnostic {
+    #[serde(flatten)]
+    diagnostic: OctetSeamDiagnostic,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggested_fix: Option<SuggestedFix>,
+}
+
+impl SeamDiagnostic {
+    fn plain(diagnostic: OctetSeamDiagnostic) -> Self {
+        Self {
+            diagnostic,
+            suggested_fix: None,
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 struct SeamsJsonReport<'a> {
     schema_version: &'static str,
@@ -109,7 +147,7 @@ struct SeamsJsonReport<'a> {
     files_scanned: usize,
     skipped: &'a [SkippedSource],
     rule_counts: BTreeMap<&'a str, usize>,
-    diagnostics: &'a [OctetSeamDiagnostic],
+    diagnostics: &'a [SeamDiagnostic],
 }
 
 #[derive(Debug)]
@@ -157,6 +195,10 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
         Some(path) => Some(load_fleet_index(path)?),
         None => None,
     };
+    let mir_summaries = match &args.mir_json {
+        Some(path) => Some(load_mir_json(path)?),
+        None => None,
+    };
     let diff_ranges = match &args.diff_base {
         Some(diff_base) => Some(resolve_diff_ranges_by_repo(&targets, &args.paths, diff_base)?),
         None => None,
@@ -164,7 +206,8 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
     let config = seam_config(args);
     match args.output_format {
         OutputFormat::Human => {
-            let mut diagnostics = collect_diagnostics(&corpus, fleet_index.as_ref(), &config, args);
+            let mut diagnostics =
+                collect_diagnostics(&corpus, fleet_index.as_ref(), mir_summaries.as_deref(), &config, args);
             if let Some(ranges) = &diff_ranges {
                 filter_diagnostics_by_diff(&mut diagnostics, ranges);
             }
@@ -174,7 +217,8 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
             })
         }
         OutputFormat::Json => {
-            let mut diagnostics = collect_diagnostics(&corpus, fleet_index.as_ref(), &config, args);
+            let mut diagnostics =
+                collect_diagnostics(&corpus, fleet_index.as_ref(), mir_summaries.as_deref(), &config, args);
             if let Some(ranges) = &diff_ranges {
                 filter_diagnostics_by_diff(&mut diagnostics, ranges);
             }
@@ -189,7 +233,8 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
                 analyzer.ingest_source(repo, path, source);
             }
             let mut report = analyzer.finish();
-            let mut extra_diagnostics = collect_sarif_extra_diagnostics(&corpus, &config, args);
+            let mut extra_diagnostics =
+                collect_sarif_extra_diagnostics(&corpus, mir_summaries.as_deref(), &config, args);
             if let Some(ranges) = &diff_ranges {
                 filter_report_by_diff(&mut report, ranges);
                 filter_diagnostics_by_diff(&mut extra_diagnostics, ranges);
@@ -209,52 +254,100 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
 fn collect_diagnostics(
     corpus: &Corpus,
     fleet_index: Option<&FleetLeafIndex>,
+    mir_summaries: Option<&[MirFunctionSummary]>,
     config: &OctetSeamCheckConfig,
     args: &SeamsArgs,
-) -> Vec<OctetSeamDiagnostic> {
-    let mut diagnostics = vein_core::octet_api::check_sources_for_seams(&corpus.sources, config);
+) -> Vec<SeamDiagnostic> {
+    let mut diagnostics: Vec<SeamDiagnostic> = vein_core::octet_api::check_sources_for_seams(&corpus.sources, config)
+        .into_iter()
+        .map(SeamDiagnostic::plain)
+        .collect();
     if let Some(index) = fleet_index {
-        diagnostics.extend(vein_core::octet_api::check_sources_against_fleet_index(&corpus.sources, index, config));
+        diagnostics.extend(
+            vein_core::octet_api::check_sources_against_fleet_index(&corpus.sources, index, config)
+                .into_iter()
+                .map(SeamDiagnostic::plain),
+        );
     }
     if args.semantic_drift {
         let drift_config = SemanticDriftConfig::default();
-        diagnostics.extend(vein_core::octet_api::check_sources_for_semantic_drift(
-            &corpus.sources,
-            drift_config.min_nodes,
-            drift_config.min_similarity,
-            SeamSeverity::Warning,
-        ));
+        diagnostics.extend(
+            vein_core::octet_api::check_sources_for_semantic_drift(
+                &corpus.sources,
+                drift_config.min_nodes,
+                drift_config.min_similarity,
+                SeamSeverity::Warning,
+            )
+            .into_iter()
+            .map(SeamDiagnostic::plain),
+        );
     }
     if args.rust_nickel_drift {
-        diagnostics.extend(collect_rust_nickel_drift_diagnostics(&corpus.sources, &corpus.nickel_sources));
+        diagnostics.extend(
+            collect_rust_nickel_drift_diagnostics(&corpus.sources, &corpus.nickel_sources)
+                .into_iter()
+                .map(SeamDiagnostic::plain),
+        );
+    }
+    if args.ban_raw_domain_validators || fleet_index.is_some() {
+        diagnostics.extend(collect_raw_domain_validator_diagnostics(
+            &corpus.sources,
+            fleet_index,
+            args.ban_raw_domain_validators,
+            args.include_tests,
+        ));
+    }
+    if let Some(summaries) = mir_summaries {
+        diagnostics.extend(collect_mir_equiv_diagnostics(summaries, args.cross_repo));
     }
     diagnostics
 }
 
 fn collect_sarif_extra_diagnostics(
     corpus: &Corpus,
+    mir_summaries: Option<&[MirFunctionSummary]>,
     config: &OctetSeamCheckConfig,
     args: &SeamsArgs,
-) -> Vec<OctetSeamDiagnostic> {
+) -> Vec<SeamDiagnostic> {
     let mut extra = Vec::new();
     if config.include_algo_equiv {
         extra.extend(
             vein_core::octet_api::check_sources_for_seams(&corpus.sources, config)
                 .into_iter()
-                .filter(|diagnostic| diagnostic.rule_id == RULE_ALGO_EQUIV),
+                .filter(|diagnostic| diagnostic.rule_id == RULE_ALGO_EQUIV)
+                .map(SeamDiagnostic::plain),
         );
     }
     if args.semantic_drift {
         let drift_config = SemanticDriftConfig::default();
-        extra.extend(vein_core::octet_api::check_sources_for_semantic_drift(
-            &corpus.sources,
-            drift_config.min_nodes,
-            drift_config.min_similarity,
-            SeamSeverity::Warning,
-        ));
+        extra.extend(
+            vein_core::octet_api::check_sources_for_semantic_drift(
+                &corpus.sources,
+                drift_config.min_nodes,
+                drift_config.min_similarity,
+                SeamSeverity::Warning,
+            )
+            .into_iter()
+            .map(SeamDiagnostic::plain),
+        );
     }
     if args.rust_nickel_drift {
-        extra.extend(collect_rust_nickel_drift_diagnostics(&corpus.sources, &corpus.nickel_sources));
+        extra.extend(
+            collect_rust_nickel_drift_diagnostics(&corpus.sources, &corpus.nickel_sources)
+                .into_iter()
+                .map(SeamDiagnostic::plain),
+        );
+    }
+    if args.ban_raw_domain_validators {
+        extra.extend(collect_raw_domain_validator_diagnostics(
+            &corpus.sources,
+            None,
+            true,
+            args.include_tests,
+        ));
+    }
+    if let Some(summaries) = mir_summaries {
+        extra.extend(collect_mir_equiv_diagnostics(summaries, args.cross_repo));
     }
     extra
 }
@@ -320,6 +413,483 @@ fn load_fleet_index(path: &Path) -> Result<FleetLeafIndex, String> {
     let bytes = root.read_bounded(&relative, MAX_FLEET_INDEX_BYTES)?;
     FleetLeafIndex::from_json_bytes(&bytes)
         .map_err(|error| format!("invalid fleet index `{}`: {error}", path.display()))
+}
+
+fn load_mir_json(path: &Path) -> Result<Vec<MirFunctionSummary>, String> {
+    let canonical =
+        std::fs::canonicalize(path).map_err(|error| format!("resolve MIR JSON `{}`: {error}", path.display()))?;
+    let parent = canonical
+        .parent()
+        .ok_or_else(|| format!("MIR JSON `{}` has no parent directory", canonical.display()))?;
+    let file_name = canonical
+        .file_name()
+        .ok_or_else(|| format!("MIR JSON `{}` has no file name", canonical.display()))?;
+    let root = SourceRoot::open_existing(parent)?;
+    let relative = RootRelativePath::current().join_child(file_name)?;
+    let bytes = root.read_bounded(&relative, MAX_MIR_JSON_BYTES)?;
+    let text =
+        String::from_utf8(bytes).map_err(|error| format!("MIR JSON `{}` is not UTF-8: {error}", path.display()))?;
+    parse_mir_json(&text).map_err(|error| format!("invalid MIR JSON `{}`: {error}", path.display()))
+}
+
+fn collect_mir_equiv_diagnostics(
+    summaries: &[MirFunctionSummary],
+    cross_repo_override: Option<CrossRepoPolicy>,
+) -> Vec<SeamDiagnostic> {
+    let matches = find_mir_equivalences(summaries);
+    let mut diagnostics = Vec::with_capacity(matches.len() * 2);
+    for m in matches {
+        if cross_repo_override == Some(CrossRepoPolicy::CrossRepoOnly) && m.left_repo == m.right_repo {
+            continue;
+        }
+        let hash_prefix = &m.mir_blake3[..m.mir_blake3.len().min(12)];
+        let left_symbol = format!("{}::{}", m.left_crate, m.left_symbol);
+        let right_symbol = format!("{}::{}", m.right_crate, m.right_symbol);
+        let mut_note = if m.has_mut_ref { " (&mut backward-fn)" } else { "" };
+        diagnostics.push(SeamDiagnostic::plain(OctetSeamDiagnostic {
+            rule_id: RULE_MIR_EQUIV.to_owned(),
+            severity: SeamSeverity::Warning,
+            repo: m.left_repo.clone(),
+            path: m.left_path.clone(),
+            start_line: m.left_line,
+            end_line: m.left_line,
+            symbol: left_symbol.clone(),
+            counterpart_repo: m.right_repo.clone(),
+            counterpart_path: m.right_path.clone(),
+            counterpart_symbol: right_symbol.clone(),
+            counterpart_start_line: m.right_line,
+            jaccard: 1.0,
+            message: format!(
+                "MIR-level algorithmic equivalence{mut_note} with `{right_symbol}` at {}/{}:{} \
+                 (signature `{}`, {} normalized MIR ops, mir_blake3 `{hash_prefix}`); \
+                 consolidate behind a single shared implementation",
+                m.right_repo, m.right_path, m.right_line, m.signature_key, m.normalized_op_count,
+            ),
+        }));
+        diagnostics.push(SeamDiagnostic::plain(OctetSeamDiagnostic {
+            rule_id: RULE_MIR_EQUIV.to_owned(),
+            severity: SeamSeverity::Warning,
+            repo: m.right_repo.clone(),
+            path: m.right_path.clone(),
+            start_line: m.right_line,
+            end_line: m.right_line,
+            symbol: right_symbol,
+            counterpart_repo: m.left_repo.clone(),
+            counterpart_path: m.left_path.clone(),
+            counterpart_symbol: left_symbol.clone(),
+            counterpart_start_line: m.left_line,
+            jaccard: 1.0,
+            message: format!(
+                "MIR-level algorithmic equivalence{mut_note} with `{left_symbol}` at {}/{}:{} \
+                 (signature `{}`, {} normalized MIR ops, mir_blake3 `{hash_prefix}`); \
+                 consolidate behind a single shared implementation",
+                m.left_repo, m.left_path, m.left_line, m.signature_key, m.normalized_op_count,
+            ),
+        }));
+    }
+    diagnostics.sort_by(|a, b| {
+        (
+            a.diagnostic.repo.as_str(),
+            a.diagnostic.path.as_str(),
+            a.diagnostic.start_line,
+            a.diagnostic.symbol.as_str(),
+            a.diagnostic.counterpart_repo.as_str(),
+            a.diagnostic.counterpart_path.as_str(),
+            a.diagnostic.counterpart_symbol.as_str(),
+        )
+            .cmp(&(
+                b.diagnostic.repo.as_str(),
+                b.diagnostic.path.as_str(),
+                b.diagnostic.start_line,
+                b.diagnostic.symbol.as_str(),
+                b.diagnostic.counterpart_repo.as_str(),
+                b.diagnostic.counterpart_path.as_str(),
+                b.diagnostic.counterpart_symbol.as_str(),
+            ))
+    });
+    diagnostics
+}
+
+struct BuiltinDomainValidator {
+    canonical_symbol: &'static str,
+    canonical_crate: &'static str,
+    canonical_repo: &'static str,
+    canonical_path: &'static str,
+    newtype_name: &'static str,
+    aliases: &'static [&'static str],
+    canonical_source: &'static str,
+}
+
+const BUILTIN_DOMAIN_VALIDATORS: &[BuiltinDomainValidator] = &[
+    BuiltinDomainValidator {
+        canonical_symbol: "is_blake3_hex",
+        canonical_crate: "content_identity_core",
+        canonical_repo: "content-identity-core",
+        canonical_path: "src/lib.rs",
+        newtype_name: "Blake3Hex",
+        aliases: &["is_blake3_hex", "valid_blake3_hex", "is_valid_blake3_hex", "check_blake3_hex"],
+        canonical_source: "pub fn is_blake3_hex(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) }",
+    },
+    BuiltinDomainValidator {
+        canonical_symbol: "is_b3_digest",
+        canonical_crate: "content_identity_core",
+        canonical_repo: "content-identity-core",
+        canonical_path: "src/lib.rs",
+        newtype_name: "B3Digest",
+        aliases: &["is_b3_digest", "valid_b3_digest", "is_valid_b3_digest", "is_prefixed_blake3"],
+        canonical_source: "pub fn is_b3_digest(s: &str) -> bool { s.strip_prefix(\"b3:\").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())) }",
+    },
+    BuiltinDomainValidator {
+        canonical_symbol: "is_git_revision",
+        canonical_crate: "content_identity_core",
+        canonical_repo: "content-identity-core",
+        canonical_path: "src/lib.rs",
+        newtype_name: "GitRevision",
+        aliases: &["is_git_revision", "valid_git_revision", "is_valid_git_revision", "is_git_sha", "is_git_oid"],
+        canonical_source: "pub fn is_git_revision(s: &str) -> bool { s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) }",
+    },
+    BuiltinDomainValidator {
+        canonical_symbol: "is_stable_id",
+        canonical_crate: "content_identity_core",
+        canonical_repo: "content-identity-core",
+        canonical_path: "src/lib.rs",
+        newtype_name: "StableId",
+        aliases: &["is_stable_id", "valid_stable_id", "is_valid_stable_id"],
+        canonical_source: "pub fn is_stable_id(s: &str) -> bool { !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') }",
+    },
+];
+
+#[derive(Debug, Clone)]
+struct RegisteredDomainValidator {
+    canonical_symbol: String,
+    canonical_crate: String,
+    canonical_repo: String,
+    canonical_path: String,
+    canonical_line: usize,
+    qualified_path: String,
+    newtype_name: String,
+    aliases: Vec<String>,
+    algo_hashes: BTreeSet<String>,
+    literal_blind_hashes: BTreeSet<String>,
+}
+
+fn registered_from_builtin(spec: &BuiltinDomainValidator) -> RegisteredDomainValidator {
+    let mut algo_hashes = BTreeSet::new();
+    let mut literal_blind_hashes = BTreeSet::new();
+    if let Ok(file) = syn::parse_file(spec.canonical_source)
+        && let Some(syn::Item::Fn(item_fn)) = file.items.first()
+        && let Some(expr) = lower_item_fn(item_fn)
+        && let Some((_, hash)) = canonicalize_algo_expr(&expr)
+    {
+        algo_hashes.insert(hash);
+    }
+    let query_config = AnalysisConfig {
+        min_fn_tokens: 1,
+        ..AnalysisConfig::default()
+    };
+    if let Some(extracted) = extract_source_for_fleet_query(spec.canonical_source, &query_config) {
+        for unit in extracted.units {
+            literal_blind_hashes.insert(unit.literal_blake3);
+        }
+    }
+    RegisteredDomainValidator {
+        canonical_symbol: spec.canonical_symbol.to_owned(),
+        canonical_crate: spec.canonical_crate.to_owned(),
+        canonical_repo: spec.canonical_repo.to_owned(),
+        canonical_path: spec.canonical_path.to_owned(),
+        canonical_line: 1,
+        qualified_path: format!("{}::{}", spec.canonical_crate, spec.canonical_symbol),
+        newtype_name: spec.newtype_name.to_owned(),
+        aliases: spec.aliases.iter().map(|s| (*s).to_owned()).collect(),
+        algo_hashes,
+        literal_blind_hashes,
+    }
+}
+
+fn pascal_case_from_validator_name(fn_name: &str) -> String {
+    let stripped = fn_name
+        .strip_prefix("is_valid_")
+        .or_else(|| fn_name.strip_prefix("is_"))
+        .or_else(|| fn_name.strip_prefix("valid_"))
+        .unwrap_or(fn_name);
+    let mut out = String::new();
+    for segment in stripped.split('_').filter(|s| !s.is_empty()) {
+        let mut chars = segment.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.extend(chars);
+        }
+    }
+    if out.is_empty() { "DomainValue".to_owned() } else { out }
+}
+
+fn build_domain_validator_registry(
+    fleet_index: Option<&FleetLeafIndex>,
+    explicit_ban: bool,
+) -> Vec<RegisteredDomainValidator> {
+    let mut registry: Vec<RegisteredDomainValidator> = if explicit_ban {
+        BUILTIN_DOMAIN_VALIDATORS.iter().map(registered_from_builtin).collect()
+    } else {
+        Vec::new()
+    };
+    if let Some(index) = fleet_index {
+        for entry in &index.entries {
+            let lower_name = entry.fn_name.to_ascii_lowercase();
+            let builtin_match = BUILTIN_DOMAIN_VALIDATORS
+                .iter()
+                .find(|spec| spec.canonical_symbol == lower_name || spec.aliases.contains(&lower_name.as_str()));
+            if let Some(spec) = builtin_match {
+                if let Some(existing) = registry.iter_mut().find(|r| r.canonical_symbol == spec.canonical_symbol) {
+                    existing.canonical_crate = entry.crate_name.clone();
+                    existing.canonical_repo = entry.repo.clone();
+                    existing.canonical_path = entry.source_path.clone();
+                    existing.canonical_line = entry.start_line.max(1);
+                    existing.qualified_path = entry.qualified_path.clone();
+                    existing.literal_blind_hashes.insert(entry.literal_blind_hash.clone());
+                } else {
+                    let mut reg = registered_from_builtin(spec);
+                    reg.canonical_crate = entry.crate_name.clone();
+                    reg.canonical_repo = entry.repo.clone();
+                    reg.canonical_path = entry.source_path.clone();
+                    reg.canonical_line = entry.start_line.max(1);
+                    reg.qualified_path = entry.qualified_path.clone();
+                    reg.literal_blind_hashes.insert(entry.literal_blind_hash.clone());
+                    registry.push(reg);
+                }
+            } else if explicit_ban
+                && entry.param_count == 1
+                && lower_name.starts_with("is_")
+                && entry.signature.contains("&str")
+                && entry.signature.contains("bool")
+            {
+                let mut literal_blind_hashes = BTreeSet::new();
+                literal_blind_hashes.insert(entry.literal_blind_hash.clone());
+                registry.push(RegisteredDomainValidator {
+                    canonical_symbol: entry.fn_name.clone(),
+                    canonical_crate: entry.crate_name.clone(),
+                    canonical_repo: entry.repo.clone(),
+                    canonical_path: entry.source_path.clone(),
+                    canonical_line: entry.start_line.max(1),
+                    qualified_path: entry.qualified_path.clone(),
+                    newtype_name: pascal_case_from_validator_name(&entry.fn_name),
+                    aliases: vec![lower_name],
+                    algo_hashes: BTreeSet::new(),
+                    literal_blind_hashes,
+                });
+            }
+        }
+    }
+    registry
+}
+
+fn is_cfg_test_attr(attr: &syn::Attribute) -> bool {
+    if attr.path().is_ident("test") {
+        return true;
+    }
+    if attr.path().is_ident("cfg")
+        && let syn::Meta::List(list) = &attr.meta
+    {
+        return list.tokens.to_string().replace(' ', "") == "test";
+    }
+    false
+}
+
+fn collect_str_to_bool_fns<'a>(items: &'a [syn::Item], include_tests: bool, out: &mut Vec<&'a syn::ItemFn>) {
+    for item in items {
+        match item {
+            syn::Item::Fn(item_fn) => {
+                if !include_tests && item_fn.attrs.iter().any(is_cfg_test_attr) {
+                    continue;
+                }
+                if single_str_param_name(&item_fn.sig).is_some() && returns_bool(&item_fn.sig) {
+                    out.push(item_fn);
+                }
+            }
+            syn::Item::Mod(item_mod) => {
+                if !include_tests && item_mod.attrs.iter().any(is_cfg_test_attr) {
+                    continue;
+                }
+                if let Some((_, mod_items)) = &item_mod.content {
+                    collect_str_to_bool_fns(mod_items, include_tests, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn single_str_param_name(sig: &syn::Signature) -> Option<String> {
+    if sig.inputs.len() != 1 {
+        return None;
+    }
+    let syn::FnArg::Typed(pat_type) = sig.inputs.first()? else {
+        return None;
+    };
+    let syn::Type::Reference(type_ref) = pat_type.ty.as_ref() else {
+        return None;
+    };
+    if type_ref.mutability.is_some() {
+        return None;
+    }
+    let syn::Type::Path(elem_path) = type_ref.elem.as_ref() else {
+        return None;
+    };
+    if !elem_path.path.is_ident("str") {
+        return None;
+    }
+    let param_name = match pat_type.pat.as_ref() {
+        syn::Pat::Ident(ident) => ident.ident.to_string(),
+        _ => "value".to_owned(),
+    };
+    Some(param_name)
+}
+
+fn returns_bool(sig: &syn::Signature) -> bool {
+    let syn::ReturnType::Type(_, ret_ty) = &sig.output else {
+        return false;
+    };
+    matches!(ret_ty.as_ref(), syn::Type::Path(type_path) if type_path.path.is_ident("bool"))
+}
+
+fn is_direct_delegation_to_canonical(item_fn: &syn::ItemFn, reg: &RegisteredDomainValidator) -> bool {
+    if item_fn.block.stmts.len() != 1 {
+        return false;
+    }
+    let expr = match &item_fn.block.stmts[0] {
+        syn::Stmt::Expr(expr, _) => expr,
+        _ => return false,
+    };
+    let rendered = quote::quote!(#expr).to_string().replace(' ', "");
+    rendered.contains(&format!("{}::{}", reg.canonical_crate, reg.canonical_symbol))
+        || rendered.contains(&format!("{}::try_from(", reg.newtype_name))
+}
+
+fn collect_raw_domain_validator_diagnostics(
+    sources: &[(String, String, String)],
+    fleet_index: Option<&FleetLeafIndex>,
+    explicit_ban: bool,
+    include_tests: bool,
+) -> Vec<SeamDiagnostic> {
+    let registry = build_domain_validator_registry(fleet_index, explicit_ban);
+    if registry.is_empty() {
+        return Vec::new();
+    }
+    let mut diagnostics = Vec::new();
+    for (repo, path, source) in sources {
+        let Ok(file) = syn::parse_file(source) else {
+            continue;
+        };
+        let mut candidates = Vec::new();
+        collect_str_to_bool_fns(&file.items, include_tests, &mut candidates);
+        if candidates.is_empty() {
+            continue;
+        }
+        let query_config = AnalysisConfig {
+            min_fn_tokens: 1,
+            ..AnalysisConfig::default()
+        };
+        let mut literal_hashes: BTreeMap<(String, usize), String> = BTreeMap::new();
+        if let Some(extracted) = extract_source_for_fleet_query(source, &query_config) {
+            for unit in extracted.units {
+                let short = unit.symbol_name.rsplit("::").next().unwrap_or(&unit.symbol_name).to_owned();
+                literal_hashes.insert((short, unit.start_line), unit.literal_blake3);
+            }
+        }
+        for item_fn in candidates {
+            let symbol = item_fn.sig.ident.to_string();
+            let lower_symbol = symbol.to_ascii_lowercase();
+            let start_line = item_fn.sig.fn_token.span.start().line.max(1);
+            let ident_line = item_fn.sig.ident.span().start().line.max(1);
+            let end_line = item_fn.block.brace_token.span.close().end().line.max(start_line);
+            let param_name = single_str_param_name(&item_fn.sig).unwrap_or_else(|| "value".to_owned());
+            let algo_hash = lower_item_fn(item_fn)
+                .and_then(|expr| canonicalize_algo_expr(&expr))
+                .map(|(_, hash)| hash);
+            let lit_hash = literal_hashes
+                .get(&(symbol.clone(), start_line))
+                .or_else(|| literal_hashes.get(&(symbol.clone(), ident_line)))
+                .cloned();
+
+            let matched = registry.iter().find_map(|reg| {
+                if repo == &reg.canonical_repo || repo == &reg.canonical_crate {
+                    return None;
+                }
+                if is_direct_delegation_to_canonical(item_fn, reg) {
+                    return None;
+                }
+                if let Some(hash) = &algo_hash
+                    && reg.algo_hashes.contains(hash)
+                {
+                    return Some((reg, "re-implements canonical domain validator (matching canonical algo_hash)"));
+                }
+                if let Some(hash) = &lit_hash
+                    && reg.literal_blind_hashes.contains(hash)
+                {
+                    return Some((reg, "re-implements canonical domain validator (matching literal_blind_hash)"));
+                }
+                if reg.aliases.iter().any(|alias| alias == &lower_symbol) {
+                    return Some((
+                        reg,
+                        "re-implements or weakens canonical domain validator (matching canonical domain symbol)",
+                    ));
+                }
+                None
+            });
+
+            if let Some((reg, reason)) = matched {
+                let canonical_import = format!("use {};", reg.qualified_path);
+                let newtype_recommendation = format!("{}::try_from({param_name})", reg.newtype_name);
+                let replacement_snippet = if lower_symbol == reg.canonical_symbol.to_ascii_lowercase() {
+                    format!(
+                        "{canonical_import}\n// Or adopt the Kamacite newtype: {newtype_recommendation}.is_ok()"
+                    )
+                } else {
+                    format!("{canonical_import}\n// Replace body with: {}({param_name})", reg.canonical_symbol)
+                };
+                diagnostics.push(SeamDiagnostic {
+                    diagnostic: OctetSeamDiagnostic {
+                        rule_id: RULE_RAW_DOMAIN_VALIDATOR.to_owned(),
+                        severity: SeamSeverity::Warning,
+                        repo: repo.clone(),
+                        path: path.clone(),
+                        start_line,
+                        end_line,
+                        symbol: symbol.clone(),
+                        counterpart_repo: reg.canonical_repo.clone(),
+                        counterpart_path: reg.canonical_path.clone(),
+                        counterpart_symbol: reg.qualified_path.clone(),
+                        counterpart_start_line: reg.canonical_line,
+                        jaccard: 1.0,
+                        message: format!(
+                            "ad-hoc `&str -> bool` validator `{symbol}` {reason} `{}`; \
+                             import `{canonical_import}` or adopt `{newtype_recommendation}`",
+                            reg.qualified_path,
+                        ),
+                    },
+                    suggested_fix: Some(SuggestedFix {
+                        canonical_import,
+                        newtype_recommendation,
+                        replacement_snippet,
+                    }),
+                });
+            }
+        }
+    }
+    diagnostics.sort_by(|a, b| {
+        (
+            a.diagnostic.repo.as_str(),
+            a.diagnostic.path.as_str(),
+            a.diagnostic.start_line,
+            a.diagnostic.symbol.as_str(),
+        )
+            .cmp(&(
+                b.diagnostic.repo.as_str(),
+                b.diagnostic.path.as_str(),
+                b.diagnostic.start_line,
+                b.diagnostic.symbol.as_str(),
+            ))
+    });
+    diagnostics
 }
 
 /// One path selects same-repo pairs and several select cross-repo pairs, unless overridden.
@@ -469,10 +1039,10 @@ impl Walker<'_> {
     }
 }
 
-fn rule_counts(diagnostics: &[OctetSeamDiagnostic]) -> BTreeMap<&str, usize> {
+fn rule_counts(diagnostics: &[SeamDiagnostic]) -> BTreeMap<&str, usize> {
     let mut counts = BTreeMap::new();
-    for diagnostic in diagnostics {
-        *counts.entry(diagnostic.rule_id.as_str()).or_insert(0) += 1;
+    for entry in diagnostics {
+        *counts.entry(entry.diagnostic.rule_id.as_str()).or_insert(0) += 1;
     }
     counts
 }
@@ -496,10 +1066,11 @@ fn render_human(
     targets: &[SeamTarget],
     corpus: &Corpus,
     config: &OctetSeamCheckConfig,
-    diagnostics: &[OctetSeamDiagnostic],
+    diagnostics: &[SeamDiagnostic],
 ) -> String {
     let mut out = String::new();
-    for diagnostic in diagnostics {
+    for entry in diagnostics {
+        let diagnostic = &entry.diagnostic;
         out.push_str(&format!(
             "{}[{}] {}/{}:{}-{}: {}\n",
             severity_label(diagnostic.severity),
@@ -510,6 +1081,12 @@ fn render_human(
             diagnostic.end_line,
             diagnostic.message
         ));
+        if let Some(fix) = &entry.suggested_fix {
+            out.push_str(&format!(
+                "  suggested fix: {} | {}\n",
+                fix.canonical_import, fix.newtype_recommendation
+            ));
+        }
     }
     for skipped in &corpus.skipped {
         out.push_str(&format!("skipped {}/{}: {}\n", skipped.repo, skipped.path, skipped.reason));
@@ -540,7 +1117,7 @@ fn render_json(
     targets: &[SeamTarget],
     corpus: &Corpus,
     config: &OctetSeamCheckConfig,
-    diagnostics: &[OctetSeamDiagnostic],
+    diagnostics: &[SeamDiagnostic],
 ) -> Result<String, String> {
     let report = SeamsJsonReport {
         schema_version: SCHEMA_VERSION,
@@ -559,10 +1136,7 @@ fn render_json(
     Ok(rendered)
 }
 
-fn render_sarif_with_extras(
-    report: &AnalysisReport,
-    extra_diagnostics: &[OctetSeamDiagnostic],
-) -> Result<String, String> {
+fn render_sarif_with_extras(report: &AnalysisReport, extra_diagnostics: &[SeamDiagnostic]) -> Result<String, String> {
     if extra_diagnostics.is_empty() {
         return vein_core::sarif::render_sarif(report);
     }
@@ -572,20 +1146,22 @@ fn render_sarif_with_extras(
         .pointer_mut("/runs/0/tool/driver/rules")
         .and_then(serde_json::Value::as_array_mut)
         .ok_or_else(|| "vein SARIF log missing runs[0].tool.driver.rules array".to_owned())?;
-    for diagnostic in extra_diagnostics {
-        if !rule_indices.contains_key(diagnostic.rule_id.as_str()) {
+    for entry in extra_diagnostics {
+        let rule_id = entry.diagnostic.rule_id.as_str();
+        if !rule_indices.contains_key(rule_id) {
             let index = rules.len();
-            rules.push(extra_sarif_rule_descriptor(&diagnostic.rule_id));
-            rule_indices.insert(diagnostic.rule_id.as_str(), index);
+            rules.push(extra_sarif_rule_descriptor(rule_id));
+            rule_indices.insert(rule_id, index);
         }
     }
     let results = log
         .pointer_mut("/runs/0/results")
         .and_then(serde_json::Value::as_array_mut)
         .ok_or_else(|| "vein SARIF log missing runs[0].results array".to_owned())?;
-    let mut seen_algo_pairs = BTreeSet::new();
-    for diagnostic in extra_diagnostics {
-        if diagnostic.rule_id == RULE_ALGO_EQUIV {
+    let mut seen_symmetric_pairs = BTreeSet::new();
+    for entry in extra_diagnostics {
+        let diagnostic = &entry.diagnostic;
+        if diagnostic.rule_id == RULE_ALGO_EQUIV || diagnostic.rule_id == RULE_MIR_EQUIV {
             let left = (
                 diagnostic.repo.as_str(),
                 diagnostic.path.as_str(),
@@ -598,8 +1174,12 @@ fn render_sarif_with_extras(
                 diagnostic.counterpart_symbol.as_str(),
                 diagnostic.counterpart_start_line,
             );
-            let pair = if left <= right { (left, right) } else { (right, left) };
-            if !seen_algo_pairs.insert(pair) {
+            let pair = if left <= right {
+                (diagnostic.rule_id.as_str(), left, right)
+            } else {
+                (diagnostic.rule_id.as_str(), right, left)
+            };
+            if !seen_symmetric_pairs.insert(pair) {
                 continue;
             }
         }
@@ -607,7 +1187,7 @@ fn render_sarif_with_extras(
             .get(diagnostic.rule_id.as_str())
             .copied()
             .ok_or_else(|| format!("missing SARIF rule index for `{}`", diagnostic.rule_id))?;
-        results.push(extra_diagnostic_sarif_result(diagnostic, rule_index));
+        results.push(extra_diagnostic_sarif_result(entry, rule_index));
     }
     serde_json::to_string_pretty(&log).map_err(|error| format!("serialize seams SARIF log: {error}"))
 }
@@ -629,6 +1209,16 @@ fn extra_sarif_rule_descriptor(rule_id: &str) -> serde_json::Value {
             "Rust <-> Nickel contract drift",
             "Nickel contract predicate may semantically diverge from its paired pure Rust validator; align both definitions or run `vein --find-rust-nickel-drift` for a Lean 4 proof.",
         ),
+        RULE_RAW_DOMAIN_VALIDATOR => (
+            "raw-domain-validator",
+            "Ad-hoc raw domain validator re-implementation",
+            "Ad-hoc `&str -> bool` function re-implements or weakens a registered canonical domain validator; import the canonical validator or adopt its Kamacite newtype.",
+        ),
+        RULE_MIR_EQUIV => (
+            "mir-equiv",
+            "MIR-level algorithmic equivalence",
+            "Two pure Rust functions lower to identical normalized MIR / Charon LLBC summaries; consolidate behind a single shared implementation.",
+        ),
         _ => (rule_id, "Vein seam diagnostic", "Seam diagnostic emitted by vein-core."),
     };
     serde_json::json!({
@@ -640,7 +1230,8 @@ fn extra_sarif_rule_descriptor(rule_id: &str) -> serde_json::Value {
     })
 }
 
-fn extra_diagnostic_sarif_result(diagnostic: &OctetSeamDiagnostic, rule_index: usize) -> serde_json::Value {
+fn extra_diagnostic_sarif_result(entry: &SeamDiagnostic, rule_index: usize) -> serde_json::Value {
+    let diagnostic = &entry.diagnostic;
     let start_line = diagnostic.start_line.max(1);
     let end_line = diagnostic.end_line.max(start_line);
     let counterpart_line = diagnostic.counterpart_start_line.max(1);
@@ -657,7 +1248,27 @@ fn extra_diagnostic_sarif_result(diagnostic: &OctetSeamDiagnostic, rule_index: u
         &diagnostic.counterpart_symbol,
         &counterpart_line_str,
     ]);
-    serde_json::json!({
+    let mut properties = serde_json::Map::new();
+    properties.insert("symbol".to_owned(), serde_json::Value::String(diagnostic.symbol.clone()));
+    properties.insert(
+        "counterpartSymbol".to_owned(),
+        serde_json::Value::String(diagnostic.counterpart_symbol.clone()),
+    );
+    properties.insert(
+        "similarity".to_owned(),
+        serde_json::Value::String(format!("{:.3}", diagnostic.jaccard)),
+    );
+    if let Some(fix) = &entry.suggested_fix {
+        properties.insert(
+            "suggested_fix".to_owned(),
+            serde_json::json!({
+                "canonical_import": fix.canonical_import,
+                "newtype_recommendation": fix.newtype_recommendation,
+                "replacement_snippet": fix.replacement_snippet,
+            }),
+        );
+    }
+    let mut result = serde_json::json!({
         "ruleId": diagnostic.rule_id,
         "ruleIndex": rule_index,
         "level": severity_label(diagnostic.severity),
@@ -684,12 +1295,32 @@ fn extra_diagnostic_sarif_result(diagnostic: &OctetSeamDiagnostic, rule_index: u
             },
         }],
         "partialFingerprints": { "primaryLocationLineHash": fingerprint },
-        "properties": {
-            "symbol": diagnostic.symbol,
-            "counterpartSymbol": diagnostic.counterpart_symbol,
-            "similarity": format!("{:.3}", diagnostic.jaccard),
-        },
-    })
+        "properties": serde_json::Value::Object(properties),
+    });
+    if let Some(fix) = &entry.suggested_fix
+        && let Some(obj) = result.as_object_mut()
+    {
+        obj.insert(
+            "fixes".to_owned(),
+            serde_json::json!([{
+                "description": {
+                    "text": format!(
+                        "Import `{}` or adopt `{}`",
+                        fix.canonical_import,
+                        fix.newtype_recommendation
+                    ),
+                },
+                "artifactChanges": [{
+                    "artifactLocation": { "uri": sarif_artifact_uri(&diagnostic.repo, &diagnostic.path) },
+                    "replacements": [{
+                        "deletedRegion": { "startLine": start_line, "endLine": end_line },
+                        "insertedContent": { "text": fix.replacement_snippet },
+                    }],
+                }],
+            }]),
+        );
+    }
+    result
 }
 
 fn sarif_physical_location(repo: &str, path: &str, start_line: usize, end_line: usize) -> serde_json::Value {
@@ -959,8 +1590,9 @@ fn range_in_repo_diff(
     ranges.iter().any(|&(h_start, h_end)| start <= h_end && h_start <= end)
 }
 
-fn filter_diagnostics_by_diff(diagnostics: &mut Vec<OctetSeamDiagnostic>, diff_ranges: &DiffRangesByRepo) {
-    diagnostics.retain(|diagnostic| {
+fn filter_diagnostics_by_diff(diagnostics: &mut Vec<SeamDiagnostic>, diff_ranges: &DiffRangesByRepo) {
+    diagnostics.retain(|entry| {
+        let diagnostic = &entry.diagnostic;
         if range_in_repo_diff(
             diff_ranges,
             &diagnostic.repo,
