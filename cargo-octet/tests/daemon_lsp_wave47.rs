@@ -674,3 +674,372 @@ fn driver_abi_determinism_stamping_skew_and_strict_check_enforcement() {
         "expected driver ABI mismatch error on stderr, got: {stderr}"
     );
 }
+
+#[test]
+fn nickel_and_noble_nssa_enforced_across_cli_daemon_and_lsp() {
+    let dir = TempDir::new().expect("tempdir");
+    let qty_path = dir.path().join("quantities.json");
+    let mneme_path = dir.path().join("mneme.json");
+    let socket_path = dir.path().join("polyglot-daemon.sock");
+
+    fs::write(&qty_path, sample_quantity_receipt_json()).expect("write quantities");
+    fs::write(
+        &mneme_path,
+        r#"{
+  "schema": "mneme-compiled-guards.v1",
+  "rules": [
+    {
+      "rule_id": "mneme.guard.ncl_tighten_hex",
+      "kind": "KamaciteContractTightening",
+      "match_pattern": "std.string.is_match \"^.*$\"",
+      "scope_glob": "**/*.ncl",
+      "replacement_hint": "std.string.is_match \"^[0-9a-f]{64}$\""
+    },
+    {
+      "rule_id": "mneme.guard.nssa_no_debug_trap",
+      "kind": "banned_pattern",
+      "match_pattern": "debug.trap",
+      "scope_glob": "**/*.nssa",
+      "replacement_hint": "ret %err"
+    }
+  ]
+}"#,
+    )
+    .expect("write mneme");
+
+    // --- 1. CLI `cargo octet guard` on `.ncl` (bare quantity + syntax error; typed record passes) ---
+    let ncl_file = dir.path().join("config.ncl");
+    let ncl_source = r#"{
+  typed_timeout_ms = {
+    specification = "DurationMs",
+    value = 5000,
+  },
+  retry_timeout_ms = 3000,
+  max_bytes = 4096,
+  loose = std.string.is_match "^.*$" "x",
+}
+"#;
+    fs::write(&ncl_file, ncl_source).expect("write config.ncl");
+
+    let ncl_cli = Command::new(cargo_octet_bin())
+        .args([
+            "octet",
+            "guard",
+            ncl_file.to_str().expect("utf8 ncl"),
+            "--quantity-receipt",
+            qty_path.to_str().expect("utf8 qty"),
+            "--output-format=json",
+            "--fail-on-findings",
+        ])
+        .output()
+        .expect("run cli guard on .ncl");
+    assert_eq!(ncl_cli.status.code(), Some(1));
+    let ncl_cli_report: Value = serde_json::from_slice(&ncl_cli.stdout).expect("parse ncl json");
+    let ncl_cli_findings = ncl_cli_report["findings"].as_array().expect("findings");
+    assert_eq!(
+        ncl_cli_findings.len(),
+        2,
+        "only bare retry_timeout_ms and max_bytes should fire (typed record must NOT fire): {ncl_cli_findings:#?}"
+    );
+    assert!(
+        ncl_cli_findings
+            .iter()
+            .all(|f| f["rule_id"] == "octet.guard.nickel_bare_quantity")
+    );
+
+    let bad_ncl = dir.path().join("broken.ncl");
+    fs::write(&bad_ncl, "{\n  retry_timeout_ms = 3000,\n").expect("write broken.ncl");
+    let bad_ncl_cli = Command::new(cargo_octet_bin())
+        .args([
+            "octet",
+            "guard",
+            bad_ncl.to_str().expect("utf8 broken ncl"),
+            "--output-format=json",
+            "--fail-on-findings",
+        ])
+        .output()
+        .expect("run cli guard on broken .ncl");
+    assert_eq!(bad_ncl_cli.status.code(), Some(1));
+    let bad_ncl_report: Value = serde_json::from_slice(&bad_ncl_cli.stdout).expect("parse broken ncl json");
+    assert!(
+        bad_ncl_report["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .any(|f| f["rule_id"] == "octet.guard.nickel_syntax"),
+        "{bad_ncl_report:#}"
+    );
+
+    // --- 2. CLI `cargo octet guard` on `.nssa` (bad vs clean) ---
+    let bad_nssa = dir.path().join("bad_kernel.nssa");
+    let bad_nssa_source = r#"fn bad_fill(buf.u8 %out, %len: i64) -> i64 {
+  while %len {
+    call_indirect %out
+    unsafe
+    debug.trap
+  }
+  ret %len
+}
+"#;
+    fs::write(&bad_nssa, bad_nssa_source).expect("write bad_kernel.nssa");
+    let nssa_cli = Command::new(cargo_octet_bin())
+        .args([
+            "octet",
+            "guard",
+            bad_nssa.to_str().expect("utf8 nssa"),
+            "--output-format=json",
+            "--fail-on-findings",
+        ])
+        .output()
+        .expect("run cli guard on bad .nssa");
+    assert_eq!(nssa_cli.status.code(), Some(1));
+    let nssa_cli_report: Value = serde_json::from_slice(&nssa_cli.stdout).expect("parse nssa json");
+    let nssa_cli_rules: Vec<&str> = nssa_cli_report["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .filter_map(|f| f["rule_id"].as_str())
+        .collect();
+    assert!(nssa_cli_rules.contains(&"octet.guard.nssa_missing_precondition"), "{nssa_cli_rules:?}");
+    assert!(nssa_cli_rules.contains(&"octet.guard.nssa_unbounded_loop"), "{nssa_cli_rules:?}");
+    assert!(nssa_cli_rules.contains(&"octet.guard.nssa_forbidden_construct"), "{nssa_cli_rules:?}");
+
+    let clean_nssa = dir.path().join("clean_kernel.nssa");
+    let clean_nssa_source = r#"@pre readable_const 0 8
+fn noble_mem_fill(buf.u8 %ro, buf.u8 %out, %len: i64, %val: i64) -> i64 {
+  %c255 = const 255
+  %byte = i64.and %val, %c255
+  for %i in 0..%len {
+    buf.store.u8 %out, %i, %byte
+  }
+  ret %len
+}
+"#;
+    fs::write(&clean_nssa, clean_nssa_source).expect("write clean_kernel.nssa");
+    let clean_nssa_cli = Command::new(cargo_octet_bin())
+        .args([
+            "octet",
+            "guard",
+            clean_nssa.to_str().expect("utf8 clean nssa"),
+            "--output-format=json",
+            "--fail-on-findings",
+        ])
+        .output()
+        .expect("run cli guard on clean .nssa");
+    assert_eq!(clean_nssa_cli.status.code(), Some(0));
+    let clean_nssa_report: Value = serde_json::from_slice(&clean_nssa_cli.stdout).expect("parse clean nssa json");
+    assert_eq!(clean_nssa_report["finding_count"], 0, "{clean_nssa_report:#}");
+
+    // --- 3. Live Unix socket daemon on `.ncl` and `.nssa` (including mneme rules!) ---
+    let child = Command::new(cargo_octet_bin())
+        .args([
+            "octet",
+            "daemon",
+            "--socket",
+            socket_path.to_str().expect("utf8 socket"),
+            "--repo",
+            dir.path().to_str().expect("utf8 repo"),
+            "--quantity-receipt",
+            qty_path.to_str().expect("utf8 qty"),
+            "--mneme-guards",
+            mneme_path.to_str().expect("utf8 mneme"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn polyglot daemon");
+    let mut daemon_guard = ChildGuard(child);
+    let _conn = wait_for_socket(&socket_path, Duration::from_secs(5));
+    drop(_conn);
+
+    let daemon_ncl = daemon_rpc(
+        &socket_path,
+        &json!({
+            "op": "guard",
+            "path": "contracts/config.ncl",
+            "source": ncl_source,
+        }),
+    );
+    assert_eq!(daemon_ncl["ok"], true);
+    let daemon_ncl_rules: Vec<&str> = daemon_ncl["findings"]
+        .as_array()
+        .expect("ncl findings")
+        .iter()
+        .filter_map(|f| f["rule_id"].as_str())
+        .collect();
+    assert!(daemon_ncl_rules.contains(&"octet.guard.nickel_bare_quantity"), "{daemon_ncl_rules:?}");
+    assert!(daemon_ncl_rules.contains(&"mneme.guard.ncl_tighten_hex"), "{daemon_ncl_rules:?}");
+
+    let daemon_nssa = daemon_rpc(
+        &socket_path,
+        &json!({
+            "op": "guard",
+            "path": "kernels/bad_kernel.nssa",
+            "source": bad_nssa_source,
+        }),
+    );
+    assert_eq!(daemon_nssa["ok"], true);
+    let daemon_nssa_rules: Vec<&str> = daemon_nssa["findings"]
+        .as_array()
+        .expect("nssa findings")
+        .iter()
+        .filter_map(|f| f["rule_id"].as_str())
+        .collect();
+    assert!(daemon_nssa_rules.contains(&"octet.guard.nssa_missing_precondition"), "{daemon_nssa_rules:?}");
+    assert!(daemon_nssa_rules.contains(&"octet.guard.nssa_unbounded_loop"), "{daemon_nssa_rules:?}");
+    assert!(daemon_nssa_rules.contains(&"octet.guard.nssa_forbidden_construct"), "{daemon_nssa_rules:?}");
+    assert!(daemon_nssa_rules.contains(&"mneme.guard.nssa_no_debug_trap"), "{daemon_nssa_rules:?}");
+
+    let _ = daemon_rpc(&socket_path, &json!({"op": "shutdown"}));
+    assert!(daemon_guard.0.wait().expect("daemon wait").success());
+
+    // --- 4. Live LSP stdio session handling `.ncl` AND `.nssa` URIs + `codeAction` ---
+    let mut lsp = Command::new(cargo_octet_bin())
+        .args([
+            "octet",
+            "lsp",
+            "--repo",
+            dir.path().to_str().expect("utf8 repo"),
+            "--quantity-receipt",
+            qty_path.to_str().expect("utf8 qty"),
+            "--mneme-guards",
+            mneme_path.to_str().expect("utf8 mneme"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn polyglot lsp");
+
+    let mut stdin = lsp.stdin.take().expect("lsp stdin");
+    let stdout = lsp.stdout.take().expect("lsp stdout");
+    let mut reader = BufReader::new(stdout);
+
+    write_lsp_frame(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "processId": null, "rootUri": format!("file://{}", dir.path().display()), "capabilities": {} }
+        }),
+    );
+    let _init = read_lsp_frame(&mut reader);
+    write_lsp_frame(&mut stdin, &json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}));
+
+    // Open `.ncl` document
+    let ncl_uri = format!("file://{}", ncl_file.display());
+    write_lsp_frame(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": ncl_uri,
+                    "languageId": "nickel",
+                    "version": 1,
+                    "text": ncl_source
+                }
+            }
+        }),
+    );
+    let ncl_diag = read_lsp_frame(&mut reader);
+    assert_eq!(ncl_diag["method"], "textDocument/publishDiagnostics");
+    let ncl_codes: Vec<&str> = ncl_diag["params"]["diagnostics"]
+        .as_array()
+        .expect("ncl diags")
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert!(ncl_codes.contains(&"octet.guard.nickel_bare_quantity"), "{ncl_codes:?}");
+    assert!(ncl_codes.contains(&"mneme.guard.ncl_tighten_hex"), "{ncl_codes:?}");
+
+    // Request codeAction on line 5 (`  retry_timeout_ms = 3000,`)
+    write_lsp_frame(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": ncl_uri },
+                "range": { "start": { "line": 5, "character": 0 }, "end": { "line": 5, "character": 40 } },
+                "context": { "diagnostics": [] }
+            }
+        }),
+    );
+    let ncl_actions_resp = read_lsp_frame(&mut reader);
+    assert_eq!(ncl_actions_resp["id"], 2);
+    let ncl_actions = ncl_actions_resp["result"].as_array().expect("ncl actions");
+    assert_eq!(ncl_actions.len(), 1, "{ncl_actions:#?}");
+    assert!(
+        ncl_actions[0]["edit"]["changes"][&ncl_uri][0]["newText"]
+            .as_str()
+            .is_some_and(|t| t.contains("DurationMs") && t.contains("3000")),
+        "{ncl_actions:#?}"
+    );
+
+    // Open `.nssa` document
+    let nssa_uri = format!("file://{}", bad_nssa.display());
+    write_lsp_frame(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": nssa_uri,
+                    "languageId": "nssa",
+                    "version": 1,
+                    "text": bad_nssa_source
+                }
+            }
+        }),
+    );
+    let nssa_diag = read_lsp_frame(&mut reader);
+    assert_eq!(nssa_diag["method"], "textDocument/publishDiagnostics");
+    let nssa_codes: Vec<&str> = nssa_diag["params"]["diagnostics"]
+        .as_array()
+        .expect("nssa diags")
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert!(nssa_codes.contains(&"octet.guard.nssa_missing_precondition"), "{nssa_codes:?}");
+    assert!(nssa_codes.contains(&"octet.guard.nssa_unbounded_loop"), "{nssa_codes:?}");
+    assert!(nssa_codes.contains(&"octet.guard.nssa_forbidden_construct"), "{nssa_codes:?}");
+    assert!(nssa_codes.contains(&"mneme.guard.nssa_no_debug_trap"), "{nssa_codes:?}");
+
+    // Request codeAction on line 0 (`fn bad_fill(...)`)
+    write_lsp_frame(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": nssa_uri },
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 30 } },
+                "context": { "diagnostics": [] }
+            }
+        }),
+    );
+    let nssa_actions_resp = read_lsp_frame(&mut reader);
+    assert_eq!(nssa_actions_resp["id"], 3);
+    let nssa_actions = nssa_actions_resp["result"].as_array().expect("nssa actions");
+    assert_eq!(nssa_actions.len(), 1, "{nssa_actions:#?}");
+    assert!(
+        nssa_actions[0]["edit"]["changes"][&nssa_uri][0]["newText"]
+            .as_str()
+            .is_some_and(|t| t.contains("@pre")),
+        "{nssa_actions:#?}"
+    );
+
+    // Shutdown + exit cleanly
+    write_lsp_frame(&mut stdin, &json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": null}));
+    let _shutdown = read_lsp_frame(&mut reader);
+    write_lsp_frame(&mut stdin, &json!({"jsonrpc": "2.0", "method": "exit", "params": null}));
+    drop(stdin);
+    assert!(lsp.wait().expect("wait lsp").success());
+}

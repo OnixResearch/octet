@@ -35,6 +35,11 @@ pub const RULE_AMBIENT_CLOCK: &str = "octet.guard.ambient_clock";
 pub const RULE_RAW_DOMAIN_STRING_FIELD: &str = "octet.seams.raw_domain_string_field";
 pub const RULE_RAW_QUANTITY_PRIMITIVE: &str = "octet.guard.raw_quantity_primitive";
 pub const RULE_NICKEL_DRIFT: &str = "octet.guard.nickel_drift";
+pub const RULE_NICKEL_SYNTAX: &str = "octet.guard.nickel_syntax";
+pub const RULE_NICKEL_BARE_QUANTITY: &str = "octet.guard.nickel_bare_quantity";
+pub const RULE_NSSA_MISSING_PRECONDITION: &str = "octet.guard.nssa_missing_precondition";
+pub const RULE_NSSA_UNBOUNDED_LOOP: &str = "octet.guard.nssa_unbounded_loop";
+pub const RULE_NSSA_FORBIDDEN_CONSTRUCT: &str = "octet.guard.nssa_forbidden_construct";
 
 const MAX_FUNCTION_LINES: usize = 70;
 const MAX_FUNCTION_PARAMS: usize = 7;
@@ -289,8 +294,9 @@ pub(crate) fn run(args: &GuardArgs) -> Result<i32, String> {
                 )?,
                 Some("ncl") => {
                     let siblings = load_sibling_nickel_sources(&args.file);
-                    analyze_nickel_source(&args.file, &source, &siblings)
+                    analyze_nickel_source_with_context(&args.file, &source, &siblings, &quantity_receipts, &[])
                 }
+                Some("nssa") => analyze_nssa_source(&args.file, &source, &[]),
                 _ => Vec::new(),
             }
         }
@@ -2032,10 +2038,21 @@ pub(crate) fn collect_mneme_guard_findings(
             let byte_start = search_from + rel;
             let byte_end = byte_start + pattern.len();
             let (line, column) = line_index.line_col_for_byte(source, byte_start);
-            let line_is_comment = !pattern.trim_start().starts_with("//")
-                && line_index
-                    .line_text(source, line)
-                    .is_some_and(|text| text.trim_start().starts_with("//"));
+            let is_ncl = logical_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ncl"));
+            let line_is_comment = if is_ncl {
+                !pattern.trim_start().starts_with('#')
+                    && line_index
+                        .line_text(source, line)
+                        .is_some_and(|text| text.trim_start().starts_with('#'))
+            } else {
+                !pattern.trim_start().starts_with("//")
+                    && line_index
+                        .line_text(source, line)
+                        .is_some_and(|text| text.trim_start().starts_with("//"))
+            };
             if !line_is_comment {
                 let hint = rule.replacement_hint.trim();
                 let hint_suffix = if hint.is_empty() {
@@ -2135,6 +2152,32 @@ pub fn analyze_nickel_source(
     source: &str,
     siblings: &[(String, String, String)],
 ) -> Vec<GuardFinding> {
+    analyze_nickel_source_with_context(logical_path, source, siblings, &[], &[])
+}
+
+pub fn analyze_nickel_source_with_context(
+    logical_path: &Path,
+    source: &str,
+    siblings: &[(String, String, String)],
+    quantity_receipts: &[QuantityReceipt],
+    mneme_rules: &[MnemeGuardRule],
+) -> Vec<GuardFinding> {
+    let line_index = LineIndex::new(source);
+    let mut findings: Vec<GuardFinding> = Vec::new();
+
+    if let Err(syntax_err) = validate_nickel_syntax(source) {
+        findings.push(GuardFinding {
+            rule_id: RULE_NICKEL_SYNTAX.to_owned(),
+            severity: "error".to_owned(),
+            line: 1,
+            column: 1,
+            symbol: None,
+            witness: None,
+            message: format!("Nickel syntax error in `{}`: {syntax_err}", logical_path.display()),
+            suggested_fix: None,
+        });
+    }
+
     let target_path = logical_path.display().to_string();
     let mut corpus: Vec<(String, String, String)> = Vec::with_capacity(siblings.len() + 2);
     corpus.push((
@@ -2146,7 +2189,6 @@ pub fn analyze_nickel_source(
     corpus.push((TARGET_NICKEL_REPO.to_owned(), target_path.clone(), source.to_owned()));
 
     let report = find_nickel_contract_drifts(&corpus);
-    let line_index = LineIndex::new(source);
 
     // Deduplicate by (drift_symbol, drift_line), preferring sibling canonical contracts over builtins.
     let mut by_site: BTreeMap<(usize, String), GuardFinding> = BTreeMap::new();
@@ -2207,9 +2249,488 @@ pub fn analyze_nickel_source(
         }
     }
 
-    let mut findings: Vec<GuardFinding> = by_site.into_values().collect();
+    findings.extend(by_site.into_values());
+    collect_nickel_bare_quantity_findings(source, &line_index, quantity_receipts, &mut findings);
+    collect_mneme_guard_findings(logical_path, source, &line_index, mneme_rules, &mut findings);
     sort_findings(&mut findings);
     findings
+}
+
+fn collect_nickel_bare_quantity_findings(
+    source: &str,
+    line_index: &LineIndex,
+    receipts: &[QuantityReceipt],
+    out: &mut Vec<GuardFinding>,
+) {
+    if receipts.is_empty() {
+        return;
+    }
+
+    let quantity_record_spans = find_nickel_quantity_record_spans(source);
+
+    for (zero_idx, &line_start) in line_index.line_starts.iter().enumerate() {
+        let line_end = line_index
+            .line_starts
+            .get(zero_idx + 1)
+            .copied()
+            .unwrap_or(source.len());
+        let raw_line = &source[line_start..line_end];
+        let code = strip_nickel_line_comment(raw_line);
+        let Some((lhs_raw, rhs_raw, rhs_rel_offset)) = split_nickel_assignment(code) else {
+            continue;
+        };
+
+        let Some(field_name) = extract_nickel_lhs_field(lhs_raw) else {
+            continue;
+        };
+
+        let Some((num_text, num_rel_start, num_rel_end)) = parse_bare_nickel_number(rhs_raw) else {
+            continue;
+        };
+
+        let byte_start = line_start + rhs_rel_offset + num_rel_start;
+        let byte_end = line_start + rhs_rel_offset + num_rel_end;
+        if byte_start >= byte_end || byte_end > source.len() {
+            continue;
+        }
+
+        // Skip assignments inside a `{ specification = ..., value = ... }` quantity record.
+        if quantity_record_spans
+            .iter()
+            .any(|&(span_start, span_end)| byte_start >= span_start && byte_end <= span_end)
+        {
+            continue;
+        }
+
+        let lower_field = field_name.to_ascii_lowercase();
+        let matched = receipts.iter().find_map(|receipt| {
+            receipt
+                .quantities
+                .iter()
+                .find(|spec| ident_matches_quantity_stems(&lower_field, &spec.field_stems))
+        });
+        let Some(spec) = matched else {
+            continue;
+        };
+
+        let (line, column) = line_index.line_col_for_byte(source, byte_start);
+        let dimension = if spec.dimension.trim().is_empty() {
+            "unspecified"
+        } else {
+            spec.dimension.trim()
+        };
+        let unit = if spec.unit.trim().is_empty() {
+            "unspecified"
+        } else {
+            spec.unit.trim()
+        };
+        let type_name = spec.type_name.trim();
+        let replacement = format!("{{ specification = \"{type_name}\", value = {num_text} }}");
+
+        out.push(GuardFinding {
+            rule_id: RULE_NICKEL_BARE_QUANTITY.to_owned(),
+            severity: "warning".to_owned(),
+            line,
+            column,
+            symbol: Some(field_name.to_owned()),
+            witness: None,
+            message: format!(
+                "Nickel field `{field_name}` assigns bare numeric literal `{num_text}` for quantity `{type_name}` \
+                 (dimension: `{dimension}`, unit: `{unit}`); use a typed `quantity-contracts` record \
+                 `{{ specification = ..., value = {num_text} }}` matching `{type_name}`"
+            ),
+            suggested_fix: Some(GuardSuggestedFix {
+                byte_start,
+                byte_end,
+                replacement,
+                description: format!("wrap bare number `{num_text}` in a typed `{type_name}` quantity record"),
+                canonical_import: None,
+                auto_apply: false,
+            }),
+        });
+    }
+}
+
+/// Identifies `{ ... }` record spans in Nickel source whose direct (non-nested) body
+/// contains both `specification` and `value` fields (typed `quantity-contracts` records).
+fn find_nickel_quantity_record_spans(source: &str) -> Vec<(usize, usize)> {
+    let bytes = source.as_bytes();
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut in_string = false;
+    let mut in_comment = false;
+    let mut escape = false;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
+            }
+            continue;
+        }
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'#' => in_comment = true,
+            b'"' => in_string = true,
+            b'{' => stack.push((idx, String::new())),
+            b'}' => {
+                if let Some((open_idx, direct_text)) = stack.pop()
+                    && nickel_direct_body_is_quantity_record(&direct_text)
+                {
+                    spans.push((open_idx, idx + 1));
+                }
+            }
+            _ => {
+                if let Some((_, top_text)) = stack.last_mut()
+                    && b.is_ascii()
+                {
+                    top_text.push(char::from(b));
+                }
+            }
+        }
+    }
+    spans
+}
+
+fn nickel_direct_body_is_quantity_record(direct_text: &str) -> bool {
+    let mut has_spec = false;
+    let mut has_value = false;
+    for segment in direct_text.split([',', '\n', ';']) {
+        if let Some((lhs, _)) = segment.split_once('=') {
+            let key = lhs
+                .split('|')
+                .next()
+                .unwrap_or(lhs)
+                .trim();
+            if key == "specification" {
+                has_spec = true;
+            } else if key == "value" {
+                has_value = true;
+            }
+        }
+    }
+    has_spec && has_value
+}
+
+fn strip_nickel_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_string = false;
+    let mut escape = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if b == b'#' {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn split_nickel_assignment(code: &str) -> Option<(&str, &str, usize)> {
+    let bytes = code.as_bytes();
+    let mut in_string = false;
+    let mut escape = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            continue;
+        }
+        if b == b'=' {
+            let prev = idx.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+            let next = bytes.get(idx + 1).copied();
+            let is_operator = matches!(prev, Some(b'=' | b'!' | b'<' | b'>'))
+                || matches!(next, Some(b'=' | b'>'));
+            if !is_operator {
+                return Some((&code[..idx], &code[idx + 1..], idx + 1));
+            }
+        }
+    }
+    None
+}
+
+fn extract_nickel_lhs_field(lhs_raw: &str) -> Option<&str> {
+    let mut lhs = lhs_raw.trim();
+    if let Some(rest) = lhs.strip_prefix("let ") {
+        lhs = rest.trim_start();
+    }
+    // Strip optional contract annotation (`field | Number`)
+    if let Some((before_pipe, _)) = lhs.split_once('|') {
+        lhs = before_pipe.trim_end();
+    }
+    // Strip optional leading `{` or `,`
+    lhs = lhs.trim_start_matches(['{', ',', ' ', '\t']).trim();
+    if lhs.is_empty() {
+        return None;
+    }
+    // For dotted paths (`config.timeout_ms`), take the leaf identifier.
+    let candidate = lhs.rsplit('.').next().unwrap_or(lhs).trim();
+    if candidate.is_empty() {
+        return None;
+    }
+    let valid = candidate
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+    if valid {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn parse_bare_nickel_number(rhs_raw: &str) -> Option<(&str, usize, usize)> {
+    let leading_ws = rhs_raw.len() - rhs_raw.trim_start().len();
+    let trimmed = &rhs_raw[leading_ws..];
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut pos = 0usize;
+    if bytes[pos] == b'-' {
+        pos += 1;
+    }
+    let digits_start = pos;
+    while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
+        pos += 1;
+    }
+    if pos == digits_start {
+        return None;
+    }
+    if pos < bytes.len() && bytes[pos] == b'.' && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
+        pos += 1;
+        while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
+            pos += 1;
+        }
+    }
+    let num_slice = &trimmed[..pos];
+    let trailing = trimmed[pos..].trim();
+    let clean_trailing = trailing.is_empty()
+        || trailing.starts_with(',')
+        || trailing.starts_with(';')
+        || trailing.starts_with('}')
+        || trailing == "in"
+        || trailing.starts_with("in ");
+    if !clean_trailing {
+        return None;
+    }
+    Some((num_slice, leading_ws, leading_ws + pos))
+}
+
+// ============================================================================
+// Noble `.nssa` Tier-0 Structural Guard
+// ============================================================================
+
+pub fn analyze_nssa_source(
+    logical_path: &Path,
+    source: &str,
+    mneme_rules: &[MnemeGuardRule],
+) -> Vec<GuardFinding> {
+    let line_index = LineIndex::new(source);
+    let mut findings: Vec<GuardFinding> = Vec::new();
+    let mut saw_precondition = false;
+
+    for (zero_idx, &line_start) in line_index.line_starts.iter().enumerate() {
+        let line_num = zero_idx + 1;
+        let line_end = line_index
+            .line_starts
+            .get(zero_idx + 1)
+            .copied()
+            .unwrap_or(source.len());
+        let raw_line = &source[line_start..line_end];
+        let code = raw_line.split_once("//").map_or(raw_line, |(prefix, _)| prefix);
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if trimmed == "@pre" || trimmed.starts_with("@pre ") || trimmed.starts_with("@pre\t") {
+            saw_precondition = true;
+            continue;
+        }
+
+        if trimmed.starts_with("fn ") || trimmed.starts_with("fn\t") {
+            let fn_rel = code.find("fn").unwrap_or(0);
+            let fn_byte_start = line_start + fn_rel;
+            let fn_name = trimmed[2..]
+                .trim_start()
+                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '.')
+                .next()
+                .unwrap_or("<anonymous>")
+                .to_owned();
+            if nssa_fn_has_buffer_param(source, fn_byte_start) && !saw_precondition {
+                let (_, col) = line_index.line_col_for_byte(source, fn_byte_start);
+                findings.push(GuardFinding {
+                    rule_id: RULE_NSSA_MISSING_PRECONDITION.to_owned(),
+                    severity: "error".to_owned(),
+                    line: line_num,
+                    column: col,
+                    symbol: Some(fn_name.clone()),
+                    witness: None,
+                    message: format!(
+                        "Noble `.nssa` buffer kernel `{fn_name}` has `buf.*` parameter(s) without an `@pre` bounds precondition above `fn`"
+                    ),
+                    suggested_fix: Some(GuardSuggestedFix {
+                        byte_start: fn_byte_start,
+                        byte_end: (fn_byte_start + 2).min(source.len()),
+                        replacement: "@pre readable_const 0 8\nfn".to_owned(),
+                        description: format!("add `@pre` bounds precondition above `{fn_name}`"),
+                        canonical_import: None,
+                        auto_apply: false,
+                    }),
+                });
+            }
+            saw_precondition = false;
+        } else if !trimmed.starts_with('@') {
+            // Any non-annotation code line resets pending `@pre` unless it's inside a body.
+            if trimmed.starts_with('}') {
+                saw_precondition = false;
+            }
+        }
+
+        // Scan code tokens on this line for unbounded loops and forbidden constructs.
+        scan_nssa_line_tokens(code, line_start, line_num, &mut findings);
+    }
+
+    collect_mneme_guard_findings(logical_path, source, &line_index, mneme_rules, &mut findings);
+    sort_findings(&mut findings);
+    findings
+}
+
+fn nssa_fn_has_buffer_param(source: &str, fn_byte_start: usize) -> bool {
+    let tail = &source[fn_byte_start..];
+    let Some(open_paren) = tail.find('(') else {
+        return false;
+    };
+    let after_open = &tail[open_paren + 1..];
+    let Some(close_paren) = after_open.find(')') else {
+        return false;
+    };
+    let params = &after_open[..close_paren];
+    // Match `buf.` at token boundary (e.g. `buf.u8 %out`, `buf.u64 %dst`).
+    for (idx, _) in params.match_indices("buf.") {
+        let prev_is_ident = idx
+            .checked_sub(1)
+            .and_then(|i| params.as_bytes().get(i))
+            .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_');
+        if !prev_is_ident {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_nssa_line_tokens(code: &str, line_start: usize, line_num: usize, out: &mut Vec<GuardFinding>) {
+    // 1. Check raw pointer syntax `*const` / `*mut`
+    for raw_ptr_tok in ["*const", "*mut"] {
+        let mut search = 0usize;
+        while let Some(rel) = code[search..].find(raw_ptr_tok) {
+            let abs = search + rel;
+            let col = code[..abs].chars().count() + 1;
+            out.push(GuardFinding {
+                rule_id: RULE_NSSA_FORBIDDEN_CONSTRUCT.to_owned(),
+                severity: "error".to_owned(),
+                line: line_num,
+                column: col,
+                symbol: Some(raw_ptr_tok.to_owned()),
+                witness: None,
+                message: format!(
+                    "forbidden raw pointer construct `{raw_ptr_tok}` in Noble `.nssa` kernel; use typed `buf.*` regions with `@pre` bounds"
+                ),
+                suggested_fix: None,
+            });
+            search = abs + raw_ptr_tok.len();
+        }
+    }
+
+    // 2. Scan identifier/dotted tokens (e.g. `while`, `loop`, `unsafe`, `call_indirect`, `ptr.load`)
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            // Ignore `%ident` SSA registers if preceded by `%`
+            let preceded_by_percent = start > 0 && bytes[start - 1] == b'%';
+            if preceded_by_percent {
+                continue;
+            }
+            let tok = &code[start..i];
+            let col = code[..start].chars().count() + 1;
+            let byte_start = line_start + start;
+            let byte_end = line_start + i;
+            if tok == "while" || tok == "loop" {
+                out.push(GuardFinding {
+                    rule_id: RULE_NSSA_UNBOUNDED_LOOP.to_owned(),
+                    severity: "error".to_owned(),
+                    line: line_num,
+                    column: col,
+                    symbol: Some(tok.to_owned()),
+                    witness: None,
+                    message: format!(
+                        "unbounded `{tok}` construct is forbidden in Noble `.nssa` kernels; use bounded `for %i in 0..%n`"
+                    ),
+                    suggested_fix: Some(GuardSuggestedFix {
+                        byte_start,
+                        byte_end,
+                        replacement: "for %i in 0..%len".to_owned(),
+                        description: format!("replace unbounded `{tok}` with bounded `for %i in 0..%len`"),
+                        canonical_import: None,
+                        auto_apply: false,
+                    }),
+                });
+            } else if matches!(
+                tok,
+                "unsafe" | "call_indirect" | "raw_ptr" | "inttoptr" | "ptrtoint" | "ptr_cast"
+            ) || tok.starts_with("ptr.")
+            {
+                out.push(GuardFinding {
+                    rule_id: RULE_NSSA_FORBIDDEN_CONSTRUCT.to_owned(),
+                    severity: "error".to_owned(),
+                    line: line_num,
+                    column: col,
+                    symbol: Some(tok.to_owned()),
+                    witness: None,
+                    message: format!(
+                        "forbidden construct `{tok}` in Noble `.nssa` kernel; Noble SSA kernels forbid raw pointers, `unsafe`, and indirect calls"
+                    ),
+                    suggested_fix: None,
+                });
+            }
+        } else {
+            i += 1;
+        }
+    }
 }
 
 // ============================================================================

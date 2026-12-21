@@ -24,9 +24,10 @@ use serde_json::{Value, json};
 use crate::driver_abi::compute_catalog_abi_hash;
 use crate::guard::{
     GUARD_SCHEMA_VERSION, GuardFinding, GuardReport, LineIndex, MnemeCompiledGuards, MnemeGuardRule, QuantityReceipt,
-    RegisteredDomainType, analyze_nickel_source, analyze_rust_source_with_context, build_domain_type_registry,
-    collect_mneme_guard_findings, load_sibling_nickel_sources, parse_kamacite_receipt_bytes, parse_mneme_guards_bytes,
-    parse_quantity_receipt_bytes, path_is_pure_core, sort_findings,
+    RegisteredDomainType, analyze_nickel_source_with_context, analyze_nssa_source, analyze_rust_source_with_context,
+    build_domain_type_registry, collect_mneme_guard_findings, load_sibling_nickel_sources,
+    parse_kamacite_receipt_bytes, parse_mneme_guards_bytes, parse_quantity_receipt_bytes, path_is_pure_core,
+    sort_findings,
 };
 
 pub const DAEMON_RPC_SCHEMA: &str = "octet.daemon.rpc.v1";
@@ -574,11 +575,15 @@ impl DaemonState {
                 )?,
                 Some("ncl") => {
                     let siblings = load_sibling_nickel_sources(logical_path);
-                    let mut ncl = analyze_nickel_source(logical_path, source, &siblings);
-                    let line_index = LineIndex::new(source);
-                    collect_mneme_guard_findings(logical_path, source, &line_index, &self.mneme_rules_cache, &mut ncl);
-                    ncl
+                    analyze_nickel_source_with_context(
+                        logical_path,
+                        source,
+                        &siblings,
+                        &self.quantity_receipts_cache,
+                        &self.mneme_rules_cache,
+                    )
                 }
+                Some("nssa") => analyze_nssa_source(logical_path, source, &self.mneme_rules_cache),
                 _ => {
                     let mut other = Vec::new();
                     let line_index = LineIndex::new(source);
