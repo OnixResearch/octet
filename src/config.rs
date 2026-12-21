@@ -216,6 +216,13 @@ pub struct Config {
     /// unless source attributes or per-lint levels enable them.
     pub nominal_domain_mode: Option<octet_lint_metadata::nominal_domain::EnforcementMode>,
 
+    /// Optional paths to `kamacite.domain-types-codegen.v1` JSON receipts.
+    ///
+    /// Merged with `OCTET_KAMACITE_RECEIPT` (when set and non-empty) and wired
+    /// into `raw_domain_value` and `newtype_invariant_bypass` for HIR/type-level
+    /// enforcement.
+    pub kamacite_receipt_paths: Vec<String>,
+
     /// Raw per-lint severity overrides loaded from `dylint.toml`.
     pub lint_levels: HashMap<String, String>,
 
@@ -245,6 +252,10 @@ pub struct Config {
     /// Embedded durability vocabulary loaded once during registration.
     #[serde(skip)]
     durability_catalog: octet_lint_metadata::durability::DurabilityCatalog,
+
+    /// Validated Kamacite domain-type contracts loaded from receipts.
+    #[serde(skip)]
+    kamacite_registry: crate::structure::kamacite_receipts::KamaciteDomainRegistry,
 }
 
 impl Default for Config {
@@ -272,6 +283,7 @@ impl Default for Config {
             disabled_lints: Vec::new(),
             indexable_lint_exceptions: DEFAULT_INDEXABLE_EXCEPTIONS.iter().map(|class| (*class).to_owned()).collect(),
             nominal_domain_mode: None,
+            kamacite_receipt_paths: Vec::new(),
             lint_levels: HashMap::new(),
             unknown_keys: BTreeMap::new(),
             validated_lint_levels: HashMap::new(),
@@ -279,6 +291,7 @@ impl Default for Config {
             strict_profile_id: None,
             durability_profile: None,
             durability_catalog: octet_lint_metadata::durability::DurabilityCatalog::default(),
+            kamacite_registry: crate::structure::kamacite_receipts::KamaciteDomainRegistry::default(),
         }
     }
 }
@@ -333,6 +346,12 @@ impl Config {
     #[must_use]
     pub fn durability_catalog(&self) -> &octet_lint_metadata::durability::DurabilityCatalog {
         &self.durability_catalog
+    }
+
+    /// Validated Kamacite domain-type contracts loaded from receipts.
+    #[must_use]
+    pub fn kamacite_registry(&self) -> &crate::structure::kamacite_receipts::KamaciteDomainRegistry {
+        &self.kamacite_registry
     }
 
     /// Identifier of the strict profile applied to this config, if any.
@@ -724,11 +743,37 @@ pub fn load(
     if let Some(error) = cfg.resolve_durability_profile(sess, durability_catalog) {
         sess.dcx().err(error);
     }
+    for error in cfg.resolve_kamacite_receipts(sess) {
+        sess.dcx().err(error);
+    }
     cfg.enforce_compiler_boolean_guard(&sess.opts.lint_opts);
     cfg
 }
 
 impl Config {
+    /// Loads and merges Kamacite `kamacite.domain-types-codegen.v1` receipts
+    /// from `kamacite_receipt_paths` and the ambient `OCTET_KAMACITE_RECEIPT`
+    /// environment variable.
+    ///
+    /// Returns deterministic error messages without panicking when any path is
+    /// empty, unreadable, fails JSON parsing, or reports `passed: false`.
+    fn resolve_kamacite_receipts(&mut self, sess: &rustc_session::Session) -> Vec<String> {
+        let root = sess
+            .opts
+            .working_dir
+            .local_path()
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let env_path = std::env::var(crate::structure::kamacite_receipts::OCTET_KAMACITE_RECEIPT_ENV).ok();
+        let (paths, mut errors) =
+            collect_kamacite_receipt_paths(&self.kamacite_receipt_paths, env_path.as_deref(), &root);
+        let (registry, load_errors) =
+            crate::structure::kamacite_receipts::KamaciteDomainRegistry::load_from_paths(&paths);
+        self.kamacite_registry = registry;
+        errors.extend(load_errors);
+        errors
+    }
     /// Reads and validates the generated durability profile.
     ///
     /// Returns a deterministic error message when the configured path cannot be
@@ -771,6 +816,47 @@ impl Config {
         self.durability_profile = Some(profile);
         None
     }
+}
+
+fn collect_kamacite_receipt_paths(
+    configured: &[String],
+    env_path: Option<&str>,
+    root: &std::path::Path,
+) -> (Vec<std::path::PathBuf>, Vec<String>) {
+    let mut resolved = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut errors = Vec::new();
+
+    for raw in configured {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            errors.push("octet `kamacite_receipt_paths` in `dylint.toml` must not contain empty paths".to_owned());
+            continue;
+        }
+        let path = std::path::Path::new(trimmed);
+        let full = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
+        if seen.insert(full.clone()) {
+            resolved.push(full);
+        }
+    }
+
+    if let Some(trimmed) = env_path.map(str::trim).filter(|value| !value.is_empty()) {
+        let path = std::path::Path::new(trimmed);
+        let full = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
+        if seen.insert(full.clone()) {
+            resolved.push(full);
+        }
+    }
+
+    (resolved, errors)
 }
 
 fn selected_strict_profile() -> Result<Option<octet_lint_metadata::strict_profile::StrictProfile>, String> {
@@ -1598,5 +1684,39 @@ max_parameters = 9
         );
 
         assert_eq!(cfg.max_parameters, 8);
+    }
+
+    #[test]
+    fn kamacite_receipt_paths_default_empty_and_deserialize_from_dylint_toml() {
+        let default_cfg = parse_config("[octet]\nmax_parameters = 6\n");
+        assert!(default_cfg.kamacite_receipt_paths.is_empty());
+        assert!(default_cfg.kamacite_registry().is_empty());
+
+        let mut cfg = parse_config(
+            r#"
+[octet]
+kamacite_receipt_paths = ["receipts/domain-types.json", "/abs/kamacite.json"]
+"#,
+        );
+        let diagnostics = cfg.validate_diagnostics();
+        assert!(diagnostics.is_empty(), "kamacite_receipt_paths should not be flagged as unknown: {diagnostics:?}");
+        assert_eq!(cfg.kamacite_receipt_paths, vec!["receipts/domain-types.json", "/abs/kamacite.json"]);
+    }
+
+    #[test]
+    fn collect_kamacite_receipt_paths_merges_config_and_env_fallback_deterministically() {
+        let root = std::path::Path::new("/workspace");
+        let configured = vec!["receipts/a.json".to_owned(), "   ".to_owned(), "/abs/b.json".to_owned()];
+        let (paths, errors) = super::collect_kamacite_receipt_paths(&configured, Some("receipts/a.json"), root);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(paths, vec![
+            std::path::PathBuf::from("/workspace/receipts/a.json"),
+            std::path::PathBuf::from("/abs/b.json")
+        ]);
+
+        let (paths_with_env, env_errors) =
+            super::collect_kamacite_receipt_paths(&[], Some("ambient/kamacite.json"), root);
+        assert!(env_errors.is_empty());
+        assert_eq!(paths_with_env, vec![std::path::PathBuf::from("/workspace/ambient/kamacite.json")]);
     }
 }

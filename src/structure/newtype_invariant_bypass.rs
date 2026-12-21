@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use rustc_hir as hir;
 use rustc_lint::LateLintPass;
 use rustc_lint::LintContext;
@@ -5,6 +7,8 @@ use rustc_lint::LintContext;
 const LINT_NAME: &str = "newtype_invariant_bypass";
 const FROM_TRAIT_NAME: &str = "From";
 const FROM_TRAIT_ARG_COUNT: usize = 2;
+const VALIDATED_CONSTRUCTOR_TRAITS: &[&str] = &["TryFrom", "FromStr", "Deserialize"];
+const VALIDATED_CONSTRUCTOR_METHODS: &[&str] = &["new", "try_new", "parse", "try_from", "from_str", "deserialize"];
 // Detects source shapes that let callers bypass a registered refined newtype's
 // constructor and validation boundary.
 rustc_session::declare_tool_lint! {
@@ -15,15 +19,19 @@ rustc_session::declare_tool_lint! {
 
 pub struct NewtypeInvariantBypass {
     catalog: octet_lint_metadata::nominal_domain::NominalDomainCatalog,
+    kamacite: super::kamacite_receipts::KamaciteDomainRegistry,
 }
 
 rustc_session::impl_lint_pass!(NewtypeInvariantBypass => [NEWTYPE_INVARIANT_BYPASS]);
 
 impl NewtypeInvariantBypass {
     #[must_use]
-    pub fn new(catalog: octet_lint_metadata::nominal_domain::NominalDomainCatalog) -> Self {
+    pub fn new(
+        catalog: octet_lint_metadata::nominal_domain::NominalDomainCatalog,
+        kamacite: super::kamacite_receipts::KamaciteDomainRegistry,
+    ) -> Self {
         assert!(!catalog.domains.is_empty());
-        Self { catalog }
+        Self { catalog, kamacite }
     }
 }
 
@@ -240,6 +248,110 @@ fn emit_violation(
     }
 }
 
+fn kamacite_refined_policy(
+    contract: &super::kamacite_receipts::KamaciteDomainContract,
+) -> octet_lint_metadata::nominal_domain::NominalDomainPolicy {
+    octet_lint_metadata::nominal_domain::NominalDomainPolicy {
+        domain_id: format!("kamacite.{}", contract.field_name),
+        symbols: vec![contract.type_name.clone()],
+        raw_representation: contract.raw_representation,
+        core_scopes: Vec::new(),
+        compatibility_scopes: Vec::new(),
+        compatibility_required: false,
+        wrapper_kind: octet_lint_metadata::nominal_domain::WrapperKind::RefinedNewtype,
+        constructor_policy: octet_lint_metadata::nominal_domain::ConstructorPolicy::PrivateFallible,
+    }
+}
+
+fn resolved_refined_policy<'a>(
+    catalog: &'a octet_lint_metadata::nominal_domain::NominalDomainCatalog,
+    kamacite: &super::kamacite_receipts::KamaciteDomainRegistry,
+    symbol: &str,
+    source: &str,
+) -> Option<Cow<'a, octet_lint_metadata::nominal_domain::NominalDomainPolicy>> {
+    if let Some(policy) = refined_core_policy(catalog, symbol, source) {
+        return Some(Cow::Borrowed(policy));
+    }
+    kamacite.contract_for_type(symbol).map(|contract| Cow::Owned(kamacite_refined_policy(contract)))
+}
+
+fn direct_construction_message(contract: &super::kamacite_receipts::KamaciteDomainContract) -> String {
+    match contract.pattern.as_deref() {
+        Some(pattern) => format!(
+            "direct construction of Kamacite validated newtype `{}` bypasses its `::new()`/`TryFrom` invariant check (pattern `{pattern}`)",
+            contract.type_name,
+        ),
+        None => format!(
+            "direct construction of Kamacite validated newtype `{}` bypasses its `::new()`/`TryFrom` invariant check",
+            contract.type_name,
+        ),
+    }
+}
+
+fn is_direct_struct_construction(cx: &rustc_lint::LateContext<'_>, expr: &hir::Expr<'_>) -> bool {
+    match expr.kind {
+        hir::ExprKind::Struct(..) => true,
+        hir::ExprKind::Call(callee, _) => {
+            let hir::ExprKind::Path(qpath) = &callee.kind else {
+                return false;
+            };
+            matches!(
+                cx.qpath_res(qpath, callee.hir_id),
+                hir::def::Res::Def(hir::def::DefKind::Ctor(hir::def::CtorOf::Struct, _), _)
+            )
+        }
+        _ => false,
+    }
+}
+
+fn is_validated_constructor_trait(trait_name: &str) -> bool {
+    VALIDATED_CONSTRUCTOR_TRAITS.contains(&trait_name)
+}
+
+fn is_validated_constructor_method(method_name: &str) -> bool {
+    VALIDATED_CONSTRUCTOR_METHODS.contains(&method_name)
+}
+
+fn is_inside_validated_constructor<'tcx>(
+    cx: &rustc_lint::LateContext<'tcx>,
+    hir_id: hir::HirId,
+    target_adt_def_id: hir::def_id::DefId,
+) -> bool {
+    let body_owner = cx.tcx.hir_enclosing_body_owner(hir_id);
+    let body_owner_def_id = body_owner.to_def_id();
+    let parent_def_id = cx.tcx.parent(body_owner_def_id);
+    let hir::def::DefKind::Impl { of_trait } = cx.tcx.def_kind(parent_def_id) else {
+        return false;
+    };
+    let self_ty = cx.tcx.type_of(parent_def_id).instantiate_identity();
+    let rustc_middle::ty::Adt(self_adt, _) = self_ty.kind() else {
+        return false;
+    };
+    if self_adt.did() != target_adt_def_id {
+        return false;
+    }
+    if of_trait {
+        let trait_def_id = cx.tcx.impl_trait_ref(parent_def_id).instantiate_identity().def_id;
+        return is_validated_constructor_trait(cx.tcx.item_name(trait_def_id).as_str());
+    }
+    if is_validated_constructor_method(cx.tcx.item_name(body_owner_def_id).as_str()) {
+        return true;
+    }
+    if matches!(cx.tcx.def_kind(body_owner_def_id), hir::def::DefKind::AssocFn) {
+        let output = cx.tcx.fn_sig(body_owner_def_id).instantiate_identity().skip_binder().output();
+        if let rustc_middle::ty::Adt(ret_adt, _) = output.kind() {
+            let ret_path = cx.tcx.def_path_str(ret_adt.did());
+            if matches!(
+                super::raw_domain_value::container_kind(&ret_path),
+                super::raw_domain_value::ContainerKind::Result | super::raw_domain_value::ContainerKind::Optional
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl<'tcx> LateLintPass<'tcx> for NewtypeInvariantBypass {
     fn check_item(&mut self, cx: &rustc_lint::LateContext<'tcx>, item: &'tcx hir::Item<'tcx>) {
         if item.span.from_expansion() {
@@ -249,7 +361,7 @@ impl<'tcx> LateLintPass<'tcx> for NewtypeInvariantBypass {
         match &item.kind {
             hir::ItemKind::Struct(ident, _, fields) => {
                 let symbol = ident.name.as_str();
-                let Some(policy) = refined_core_policy(&self.catalog, symbol, &source) else {
+                let Some(policy) = resolved_refined_policy(&self.catalog, &self.kamacite, symbol, &source) else {
                     return;
                 };
                 for field in fields.fields() {
@@ -261,7 +373,7 @@ impl<'tcx> LateLintPass<'tcx> for NewtypeInvariantBypass {
                             cx,
                             field.span,
                             symbol,
-                            policy,
+                            policy.as_ref(),
                             octet_lint_metadata::nominal_domain::WrapperViolation::PublicInnerField,
                         );
                     }
@@ -271,7 +383,7 @@ impl<'tcx> LateLintPass<'tcx> for NewtypeInvariantBypass {
                 let Some(symbol) = self_type_symbol(impl_block.self_ty) else {
                     return;
                 };
-                let Some(policy) = refined_core_policy(&self.catalog, &symbol, &source) else {
+                let Some(policy) = resolved_refined_policy(&self.catalog, &self.kamacite, &symbol, &source) else {
                     return;
                 };
                 if from_input_representation(cx, item, impl_block) == Some(policy.raw_representation) {
@@ -279,7 +391,7 @@ impl<'tcx> LateLintPass<'tcx> for NewtypeInvariantBypass {
                         cx,
                         item.span,
                         &symbol,
-                        policy,
+                        policy.as_ref(),
                         octet_lint_metadata::nominal_domain::WrapperViolation::UncheckedPrimitiveConversion,
                     );
                 }
@@ -288,13 +400,40 @@ impl<'tcx> LateLintPass<'tcx> for NewtypeInvariantBypass {
                         cx,
                         item.span,
                         &symbol,
-                        policy,
+                        policy.as_ref(),
                         octet_lint_metadata::nominal_domain::WrapperViolation::BoundaryErasingDeref,
                     );
                 }
             }
             _ => {}
         }
+    }
+
+    fn check_expr(&mut self, cx: &rustc_lint::LateContext<'tcx>, expr: &'tcx hir::Expr<'tcx>) {
+        if self.kamacite.is_empty() || expr.span.from_expansion() {
+            return;
+        }
+        if !is_direct_struct_construction(cx, expr) {
+            return;
+        }
+        let resolved_ty = cx.typeck_results().expr_ty(expr);
+        let rustc_middle::ty::Adt(adt_def, _) = resolved_ty.kind() else {
+            return;
+        };
+        let type_name = cx.tcx.item_name(adt_def.did());
+        let Some(contract) = self.kamacite.contract_for_type(type_name.as_str()) else {
+            return;
+        };
+        if is_inside_validated_constructor(cx, expr.hir_id, adt_def.did()) {
+            return;
+        }
+        crate::diagnostics::emit_tiger_style_lint(
+            cx,
+            NEWTYPE_INVARIANT_BYPASS,
+            expr.span,
+            direct_construction_message(contract),
+            LINT_NAME,
+        );
     }
 }
 
@@ -338,5 +477,45 @@ mod tests {
         assert_eq!(borrowed_view_representation("std::path::Path"), path);
         assert_eq!(borrowed_view_representation("std::path::PathBuf"), None);
         assert_eq!(borrowed_view_representation("std::string::String"), None);
+    }
+
+    #[test]
+    fn kamacite_registered_newtypes_merge_into_refined_policy_and_format_bypass_message() {
+        let catalog = octet_lint_metadata::nominal_domain::load_nominal_domain_catalog().expect("embedded catalog");
+        let mut kamacite = super::super::kamacite_receipts::KamaciteDomainRegistry::default();
+        kamacite
+            .extend_from_json(
+                r#"{
+                    "passed": true,
+                    "receipt": {
+                        "schema_version": "kamacite.domain-types-codegen.v1",
+                        "contracts": [
+                            { "type_name": "Blake3Hex", "pattern": "^[0-9a-f]{64}$" }
+                        ]
+                    }
+                }"#,
+            )
+            .expect("load kamacite receipt");
+
+        let policy = resolved_refined_policy(&catalog, &kamacite, "Blake3Hex", "crates/any/src/lib.rs")
+            .expect("kamacite type should resolve to a refined policy");
+        assert_eq!(policy.wrapper_kind, octet_lint_metadata::nominal_domain::WrapperKind::RefinedNewtype);
+        assert_eq!(policy.constructor_policy, octet_lint_metadata::nominal_domain::ConstructorPolicy::PrivateFallible);
+        assert_eq!(
+            isolated_violations(
+                policy.as_ref(),
+                octet_lint_metadata::nominal_domain::WrapperViolation::PublicInnerField
+            ),
+            vec![octet_lint_metadata::nominal_domain::WrapperViolation::PublicInnerField]
+        );
+
+        let contract = kamacite.contract_for_type("Blake3Hex").expect("Blake3Hex contract");
+        let msg = direct_construction_message(contract);
+        assert!(msg.contains("Blake3Hex"), "message missing type name: {msg}");
+        assert!(msg.contains("^[0-9a-f]{64}$"), "message missing pattern: {msg}");
+        assert!(is_validated_constructor_trait("TryFrom"));
+        assert!(!is_validated_constructor_trait("From"));
+        assert!(is_validated_constructor_method("new"));
+        assert!(!is_validated_constructor_method("from_raw_unchecked"));
     }
 }

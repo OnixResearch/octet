@@ -15,15 +15,19 @@ rustc_session::declare_tool_lint! {
 
 pub struct RawDomainValue {
     catalog: octet_lint_metadata::nominal_domain::NominalDomainCatalog,
+    kamacite: super::kamacite_receipts::KamaciteDomainRegistry,
 }
 
 rustc_session::impl_lint_pass!(RawDomainValue => [RAW_DOMAIN_VALUE]);
 
 impl RawDomainValue {
     #[must_use]
-    pub fn new(catalog: octet_lint_metadata::nominal_domain::NominalDomainCatalog) -> Self {
+    pub fn new(
+        catalog: octet_lint_metadata::nominal_domain::NominalDomainCatalog,
+        kamacite: super::kamacite_receipts::KamaciteDomainRegistry,
+    ) -> Self {
         assert!(!catalog.domains.is_empty());
-        Self { catalog }
+        Self { catalog, kamacite }
     }
 }
 
@@ -132,12 +136,25 @@ fn parameter_symbol_candidates(function_path: &str, parameter: &str) -> Vec<Stri
     symbol_candidates(&format!("{function_path}::{parameter}"))
 }
 
-fn exact_domain<'a>(
+#[derive(Debug, Eq, PartialEq)]
+enum DomainMatch<'a> {
+    CatalogExact {
+        symbol: &'a str,
+        domain_id: String,
+    },
+    Kamacite {
+        symbol: &'a str,
+        contract: &'a super::kamacite_receipts::KamaciteDomainContract,
+    },
+}
+
+fn classify_domain<'a>(
     catalog: &octet_lint_metadata::nominal_domain::NominalDomainCatalog,
+    kamacite: &'a super::kamacite_receipts::KamaciteDomainRegistry,
     source_path: &'a str,
     symbols: &'a [String],
     occurrence: PrimitiveOccurrence,
-) -> Option<(&'a str, String)> {
+) -> Option<DomainMatch<'a>> {
     for symbol in symbols {
         let descriptor = octet_lint_metadata::nominal_domain::DomainDescriptor {
             symbol,
@@ -147,21 +164,47 @@ fn exact_domain<'a>(
         };
         match octet_lint_metadata::nominal_domain::classify_descriptor(catalog, descriptor) {
             octet_lint_metadata::nominal_domain::DomainDisposition::ExactCore { domain_id } => {
-                return Some((symbol, domain_id));
+                return Some(DomainMatch::CatalogExact { symbol, domain_id });
             }
-            octet_lint_metadata::nominal_domain::DomainDisposition::Compatibility { .. }
-            | octet_lint_metadata::nominal_domain::DomainDisposition::ExactOutsideScope { .. } => return None,
+            octet_lint_metadata::nominal_domain::DomainDisposition::Compatibility { .. } => return None,
+            octet_lint_metadata::nominal_domain::DomainDisposition::ExactOutsideScope { .. } => {
+                if kamacite.is_empty() {
+                    return None;
+                }
+            }
             octet_lint_metadata::nominal_domain::DomainDisposition::HeuristicCandidate { .. }
             | octet_lint_metadata::nominal_domain::DomainDisposition::Unclassified => {}
         }
     }
-    None
+    kamacite
+        .match_symbols(symbols, occurrence.representation)
+        .map(|(symbol, contract)| DomainMatch::Kamacite { symbol, contract })
+}
+
+fn kamacite_raw_domain_message(
+    symbol: &str,
+    representation: octet_lint_metadata::nominal_domain::RawRepresentation,
+    contract: &super::kamacite_receipts::KamaciteDomainContract,
+) -> String {
+    match contract.pattern.as_deref() {
+        Some(pattern) => format!(
+            "Kamacite domain value `{symbol}` uses raw `{}` storage; use validated newtype `{}` (pattern `{pattern}`)",
+            representation.as_str(),
+            contract.type_name,
+        ),
+        None => format!(
+            "Kamacite domain value `{symbol}` uses raw `{}` storage; use validated newtype `{}`",
+            representation.as_str(),
+            contract.type_name,
+        ),
+    }
 }
 
 struct ReportContext<'a, 'tcx> {
     cx: &'a rustc_lint::LateContext<'tcx>,
     lint: &'static rustc_lint::Lint,
     catalog: &'a octet_lint_metadata::nominal_domain::NominalDomainCatalog,
+    kamacite: &'a super::kamacite_receipts::KamaciteDomainRegistry,
     source: &'a str,
 }
 
@@ -172,19 +215,20 @@ fn report_occurrences(
     occurrences: &[PrimitiveOccurrence],
 ) {
     for occurrence in occurrences {
-        let Some((symbol, domain_id)) = exact_domain(context.catalog, context.source, symbols, *occurrence) else {
+        let Some(matched) = classify_domain(context.catalog, context.kamacite, context.source, symbols, *occurrence)
+        else {
             continue;
         };
-        crate::diagnostics::emit_tiger_style_lint(
-            context.cx,
-            context.lint,
-            span,
-            format!(
+        let message = match matched {
+            DomainMatch::CatalogExact { symbol, domain_id } => format!(
                 "registered domain value `{symbol}` uses raw `{}` storage in core scope `{domain_id}`",
                 occurrence.representation.as_str()
             ),
-            LINT_NAME,
-        );
+            DomainMatch::Kamacite { symbol, contract } => {
+                kamacite_raw_domain_message(symbol, occurrence.representation, contract)
+            }
+        };
+        crate::diagnostics::emit_tiger_style_lint(context.cx, context.lint, span, message, LINT_NAME);
     }
 }
 
@@ -206,6 +250,7 @@ impl<'tcx> LateLintPass<'tcx> for RawDomainValue {
             cx,
             lint: RAW_DOMAIN_VALUE,
             catalog: &self.catalog,
+            kamacite: &self.kamacite,
             source: &source,
         };
         report_occurrences(&context, field.span, &symbols, &occurrences);
@@ -241,6 +286,7 @@ impl<'tcx> LateLintPass<'tcx> for RawDomainValue {
                 cx,
                 lint: RAW_DOMAIN_VALUE,
                 catalog: &self.catalog,
+                kamacite: &self.kamacite,
                 source: &source,
             };
             report_occurrences(&context, ident.span, &symbols, &occurrences);
@@ -259,6 +305,7 @@ impl<'tcx> LateLintPass<'tcx> for RawDomainValue {
             cx,
             lint: RAW_DOMAIN_VALUE,
             catalog: &self.catalog,
+            kamacite: &self.kamacite,
             source: &source,
         };
         report_occurrences(&context, output.span, &symbols, &occurrences);
@@ -272,13 +319,64 @@ mod tests {
     #[test]
     fn exact_domain_rejects_compatibility_and_outside_scopes() {
         let catalog = octet_lint_metadata::nominal_domain::load_nominal_domain_catalog().expect("embedded catalog");
+        let kamacite = super::super::kamacite_receipts::KamaciteDomainRegistry::default();
         let symbols = vec!["DynamicUnit::id".to_owned()];
         let occurrence = PrimitiveOccurrence {
             representation: octet_lint_metadata::nominal_domain::RawRepresentation::String,
             kind: octet_lint_metadata::nominal_domain::DescriptorKind::Field,
         };
 
-        assert!(exact_domain(&catalog, "crates/crunch-build/src/dynamic_plan.rs", &symbols, occurrence).is_some());
-        assert!(exact_domain(&catalog, "crates/other/src/lib.rs", &symbols, occurrence).is_none());
+        assert!(
+            classify_domain(&catalog, &kamacite, "crates/crunch-build/src/dynamic_plan.rs", &symbols, occurrence)
+                .is_some()
+        );
+        assert!(classify_domain(&catalog, &kamacite, "crates/other/src/lib.rs", &symbols, occurrence).is_none());
+    }
+
+    #[test]
+    fn kamacite_contracts_merge_with_catalog_and_format_newtype_and_pattern() {
+        let catalog = octet_lint_metadata::nominal_domain::load_nominal_domain_catalog().expect("embedded catalog");
+        let mut kamacite = super::super::kamacite_receipts::KamaciteDomainRegistry::default();
+        kamacite
+            .extend_from_json(
+                r#"{
+                    "passed": true,
+                    "receipt": {
+                        "schema_version": "kamacite.domain-types-codegen.v1",
+                        "contracts": [
+                            { "type_name": "Blake3Hex", "pattern": "^[0-9a-f]{64}$" }
+                        ]
+                    }
+                }"#,
+            )
+            .expect("load kamacite receipt");
+
+        let symbols = vec!["Artifact::blake3_hex".to_owned(), "blake3_hex".to_owned()];
+        let occurrence = PrimitiveOccurrence {
+            representation: octet_lint_metadata::nominal_domain::RawRepresentation::String,
+            kind: octet_lint_metadata::nominal_domain::DescriptorKind::Field,
+        };
+
+        let matched = classify_domain(&catalog, &kamacite, "crates/any/src/lib.rs", &symbols, occurrence);
+        let Some(DomainMatch::Kamacite { symbol, contract }) = matched else {
+            panic!("expected Kamacite domain match, got {matched:?}");
+        };
+        assert_eq!(symbol, "Artifact::blake3_hex");
+        let message = kamacite_raw_domain_message(symbol, occurrence.representation, contract);
+        assert!(message.contains("Blake3Hex"), "message missing newtype: {message}");
+        assert!(message.contains("^[0-9a-f]{64}$"), "message missing pattern: {message}");
+
+        // Existing catalog rules remain active alongside Kamacite contracts.
+        let catalog_symbols = vec!["DynamicUnit::id".to_owned()];
+        assert!(matches!(
+            classify_domain(
+                &catalog,
+                &kamacite,
+                "crates/crunch-build/src/dynamic_plan.rs",
+                &catalog_symbols,
+                occurrence
+            ),
+            Some(DomainMatch::CatalogExact { .. })
+        ));
     }
 }

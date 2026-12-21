@@ -459,16 +459,24 @@ lint_inventory! {
             Box::new(structure::primitive_domain_alias::PrimitiveDomainAlias::new(catalog.clone(), mode))
         });
     },
-    "raw_domain_value", structure::raw_domain_value::RAW_DOMAIN_VALUE => |lint_store, _cfg, nominal_domain_catalog| {
+    "raw_domain_value", structure::raw_domain_value::RAW_DOMAIN_VALUE => |lint_store, cfg, nominal_domain_catalog| {
         let catalog = nominal_domain_catalog.clone();
+        let kamacite = cfg.kamacite_registry().clone();
         lint_store.register_late_pass(move |_| {
-            Box::new(structure::raw_domain_value::RawDomainValue::new(catalog.clone()))
+            Box::new(structure::raw_domain_value::RawDomainValue::new(
+                catalog.clone(),
+                kamacite.clone(),
+            ))
         });
     },
-    "newtype_invariant_bypass", structure::newtype_invariant_bypass::NEWTYPE_INVARIANT_BYPASS => |lint_store, _cfg, nominal_domain_catalog| {
+    "newtype_invariant_bypass", structure::newtype_invariant_bypass::NEWTYPE_INVARIANT_BYPASS => |lint_store, cfg, nominal_domain_catalog| {
         let catalog = nominal_domain_catalog.clone();
+        let kamacite = cfg.kamacite_registry().clone();
         lint_store.register_late_pass(move |_| {
-            Box::new(structure::newtype_invariant_bypass::NewtypeInvariantBypass::new(catalog.clone()))
+            Box::new(structure::newtype_invariant_bypass::NewtypeInvariantBypass::new(
+                catalog.clone(),
+                kamacite.clone(),
+            ))
         });
     },
     "raw_arithmetic_overflow", safety::raw_arithmetic_overflow::RAW_ARITHMETIC_OVERFLOW => |lint_store, _cfg| {
@@ -536,6 +544,7 @@ pub extern "Rust" fn register_lints(sess: &rustc_session::Session, lint_store: &
     for variable in [
         octet_architecture_ir::COMPILER_ARCHITECTURE_COLLECTOR_CONTEXT_ENV,
         octet_lint_metadata::strict_profile::STRICT_PROFILE_ENV,
+        structure::kamacite_receipts::OCTET_KAMACITE_RECEIPT_ENV,
         DYLINT_RUSTFLAGS_ENV,
     ] {
         let value = std::env::var(variable).ok();

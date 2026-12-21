@@ -6,6 +6,7 @@ pub mod deref_polymorphism;
 pub mod excessive_file_length;
 pub mod fat_trait;
 pub mod function_length;
+pub mod kamacite_receipts;
 pub mod magic_number;
 pub mod module_file_count;
 pub mod nested_conditionals;
