@@ -5,7 +5,7 @@ LL |     emit(&name.clone())
    |          ^^^^^^^^^^^^^
    |
    = help: Tiger Style (Clone Avoidance): borrow the original value or use an explicit borrowed adapter instead of cloning only to take a shared borrow Example: emit(&name);
-   = note: structured suggestion applicability: MaybeIncorrect
+   = note: structured suggestion applicability: MachineApplicable
    = note: see Tiger Style guide: Performance / Ownership Clarity
    = note: `#[warn(tigerstyle::clone_then_borrow)]` on by default
 help: borrow the original value instead of cloning then borrowing
@@ -21,7 +21,7 @@ LL |     emit(&(name.clone()))
    |          ^^^^^^^^^^^^^^^
    |
    = help: Tiger Style (Clone Avoidance): borrow the original value or use an explicit borrowed adapter instead of cloning only to take a shared borrow Example: emit(&name);
-   = note: structured suggestion applicability: MaybeIncorrect
+   = note: structured suggestion applicability: MachineApplicable
    = note: see Tiger Style guide: Performance / Ownership Clarity
 help: borrow the original value instead of cloning then borrowing
    |
@@ -36,7 +36,7 @@ LL |     sum(&bytes.clone())
    |         ^^^^^^^^^^^^^^
    |
    = help: Tiger Style (Clone Avoidance): borrow the original value or use an explicit borrowed adapter instead of cloning only to take a shared borrow Example: emit(&name);
-   = note: structured suggestion applicability: MaybeIncorrect
+   = note: structured suggestion applicability: MachineApplicable
    = note: see Tiger Style guide: Performance / Ownership Clarity
 help: borrow the original value instead of cloning then borrowing
    |
@@ -51,7 +51,7 @@ LL |     let view = &values.clone();
    |                ^^^^^^^^^^^^^^^
    |
    = help: Tiger Style (Clone Avoidance): borrow the original value or use an explicit borrowed adapter instead of cloning only to take a shared borrow Example: emit(&name);
-   = note: structured suggestion applicability: MaybeIncorrect
+   = note: structured suggestion applicability: MachineApplicable
    = note: see Tiger Style guide: Performance / Ownership Clarity
 help: borrow the original value instead of cloning then borrowing
    |
@@ -66,7 +66,7 @@ LL |     let view = &values.clone();
    |                ^^^^^^^^^^^^^^^
    |
    = help: Tiger Style (Clone Avoidance): borrow the original value or use an explicit borrowed adapter instead of cloning only to take a shared borrow Example: emit(&name);
-   = note: structured suggestion applicability: MaybeIncorrect
+   = note: structured suggestion applicability: MachineApplicable
    = note: see Tiger Style guide: Performance / Ownership Clarity
 help: borrow the original value instead of cloning then borrowing
    |
@@ -81,7 +81,7 @@ LL |     emit(&guard.clone())
    |          ^^^^^^^^^^^^^^
    |
    = help: Tiger Style (Clone Avoidance): borrow the original value or use an explicit borrowed adapter instead of cloning only to take a shared borrow Example: emit(&name);
-   = note: structured suggestion applicability: MaybeIncorrect
+   = note: structured suggestion applicability: MachineApplicable
    = note: see Tiger Style guide: Performance / Ownership Clarity
 help: borrow the original value instead of cloning then borrowing
    |
@@ -96,7 +96,7 @@ LL |     let view = &values.clone();
    |                ^^^^^^^^^^^^^^^
    |
    = help: Tiger Style (Clone Avoidance): borrow the original value or use an explicit borrowed adapter instead of cloning only to take a shared borrow Example: emit(&name);
-   = note: structured suggestion applicability: MaybeIncorrect
+   = note: structured suggestion applicability: MachineApplicable
    = note: see Tiger Style guide: Performance / Ownership Clarity
 help: borrow the original value instead of cloning then borrowing
    |

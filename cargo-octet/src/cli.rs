@@ -28,6 +28,7 @@ pub enum CommandArgs {
     EvidenceIndex(EvidenceIndexArgs),
     EvidenceRail(EvidenceRailArgs),
     Fingerprint(FingerprintArgs),
+    Fix(FixArgs),
     Migrate(MigrateArgs),
     Object(ObjectArgs),
     ProviderManifest(ProviderManifestArgs),
@@ -51,6 +52,7 @@ pub enum HelpTopic {
     EvidenceIndex,
     EvidenceRail,
     Fingerprint,
+    Fix,
     Migrate,
     Object,
     ProviderManifest,
@@ -60,6 +62,18 @@ pub enum HelpTopic {
     Roadmap,
     Seams,
     Transcript,
+}
+
+/// Arguments for `cargo octet fix`.
+#[derive(Debug)]
+pub struct FixArgs {
+    /// Path to the `octet.seams.rustfix-plan.v1` JSON plan file.
+    pub plan: PathBuf,
+    /// Root directory confining target files (default `.`).
+    pub root: PathBuf,
+    /// Validate and report edits without writing any files.
+    pub dry_run: bool,
+    pub output_format: OutputFormat,
 }
 
 /// Arguments for `cargo octet seams`.
@@ -568,6 +582,8 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<CommandArgs, St
         Some("evidence") => parse_evidence_rail(&argv[1..], command_line).map(CommandArgs::EvidenceRail),
         Some("fingerprint") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Fingerprint)),
         Some("fingerprint") => parse_fingerprint(&argv[1..]).map(CommandArgs::Fingerprint),
+        Some("fix") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Fix)),
+        Some("fix") => parse_fix(&argv[1..]).map(CommandArgs::Fix),
         Some("migrate") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Migrate)),
         Some("migrate") => parse_migrate(&argv[1..]).map(CommandArgs::Migrate),
         Some("object") if object_wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Object)),
@@ -587,10 +603,10 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<CommandArgs, St
         Some("transcript") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Transcript)),
         Some("transcript") => parse_transcript(&argv[1..]).map(CommandArgs::Transcript),
         Some(other) => Err(format!(
-            "unknown subcommand `{other}`; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `migrate`, `object`, `provider-manifest`, `prove`, `proof-ref`, `requirements`, `roadmap`, `seams`, or `transcript`"
+            "unknown subcommand `{other}`; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `migrate`, `object`, `provider-manifest`, `prove`, `proof-ref`, `requirements`, `roadmap`, `seams`, or `transcript`"
         )),
         None => Err(
-            "missing subcommand; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `migrate`, `object`, `provider-manifest`, `prove`, `proof-ref`, `requirements`, `roadmap`, `seams`, or `transcript`"
+            "missing subcommand; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `migrate`, `object`, `provider-manifest`, `prove`, `proof-ref`, `requirements`, `roadmap`, `seams`, or `transcript`"
                 .to_owned(),
         ),
     }
@@ -618,6 +634,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::EvidenceIndex => EVIDENCE_INDEX_HELP,
         HelpTopic::EvidenceRail => EVIDENCE_RAIL_HELP,
         HelpTopic::Fingerprint => FINGERPRINT_HELP,
+        HelpTopic::Fix => FIX_HELP,
         HelpTopic::Migrate => MIGRATE_HELP,
         HelpTopic::Object => OBJECT_HELP,
         HelpTopic::ProviderManifest => PROVIDER_MANIFEST_HELP,
@@ -645,6 +662,7 @@ Usage:
   cargo octet evidence-index codebase query --index PATH --identity ID
   cargo octet evidence-index codebase html --index PATH [--output PATH]
   cargo octet fingerprint [--check|--update|--diff] [PATHS...]
+  cargo octet fix --plan PATH [--root PATH] [--dry-run] [--output-format human|json]
   cargo octet migrate <start|status|apply-safe> [--manifest PATH]
   cargo octet migrate session plan|status|verify --session PATH [--output-format human|json]
   cargo octet migrate session apply --session PATH --operation-manifest PATH [--dry-run]
@@ -855,6 +873,13 @@ Actions:
   pointer set|inspect|rollback
   session check|migrate|todo
   pure-cache check
+";
+
+const FIX_HELP: &str = "cargo octet fix --plan PATH [--root PATH] [--dry-run] [--output-format human|json]
+
+Options: --plan PATH, --root PATH, --dry-run, --output-format human|json.
+
+Atomically applies a validated `octet.seams.rustfix-plan.v1` JSON replacement plan under --root (default `.`). Fails closed on unknown schema, path traversal outside --root, symlinks, out-of-bounds byte offsets, overlapping spans, or syntax errors in modified `.rs` (checked with `syn::parse_file`) or `.ncl` (checked with `vein_core::nickel_drift::validate_nickel_syntax`) files before writing any file. With --dry-run, validates all edits in memory and emits the deterministic `octet.fix.v1` report without modifying disk.
 ";
 
 const SEAMS_HELP: &str = "cargo octet seams [PATHS...]
@@ -3421,6 +3446,66 @@ fn parse_transcript(args: &[String]) -> Result<TranscriptArgs, String> {
     Ok(TranscriptArgs {
         path: path.ok_or_else(|| "missing transcript path".to_owned())?,
         output_format,
+    })
+}
+
+fn parse_fix(args: &[String]) -> Result<FixArgs, String> {
+    let mut plan: Option<PathBuf> = None;
+    let mut root: Option<PathBuf> = None;
+    let mut dry_run = false;
+    let mut output_format: Option<OutputFormat> = None;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let (flag, inline_value) = arg.split_once('=').map_or((arg, None), |(flag, value)| (flag, Some(value)));
+        let mut take_value = || {
+            if let Some(value) = inline_value {
+                return Ok(value);
+            }
+            index += 1;
+            args.get(index).map(String::as_str).ok_or_else(|| format!("missing value after `{flag}`"))
+        };
+        match flag {
+            "--plan" if plan.is_none() => {
+                let value = take_value()?;
+                if value.is_empty() {
+                    return Err("`--plan` expects a non-empty file path".to_owned());
+                }
+                plan = Some(PathBuf::from(value));
+            }
+            "--root" if root.is_none() => {
+                let value = take_value()?;
+                if value.is_empty() {
+                    return Err("`--root` expects a non-empty directory path".to_owned());
+                }
+                root = Some(PathBuf::from(value));
+            }
+            "--dry-run" if inline_value.is_none() && !dry_run => dry_run = true,
+            "--output-format" if output_format.is_none() => {
+                let parsed = parse_output_format(take_value()?)?;
+                if parsed == OutputFormat::Sarif {
+                    return Err("`cargo octet fix` supports `--output-format human|json` only".to_owned());
+                }
+                output_format = Some(parsed);
+            }
+            "--plan" | "--root" | "--output-format" => {
+                return Err(format!("`{flag}` may be provided only once"));
+            }
+            "--dry-run" if inline_value.is_none() => {
+                return Err("`--dry-run` may be provided only once".to_owned());
+            }
+            _ => return Err(format!("unsupported fix argument `{arg}`")),
+        }
+        index += 1;
+    }
+
+    let plan = plan.ok_or_else(|| "`cargo octet fix` requires `--plan <RUSTFIX_JSON>`".to_owned())?;
+    Ok(FixArgs {
+        plan,
+        root: root.unwrap_or_else(|| PathBuf::from(".")),
+        dry_run,
+        output_format: output_format.unwrap_or(OutputFormat::Human),
     })
 }
 

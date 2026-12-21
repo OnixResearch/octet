@@ -7,7 +7,7 @@ LL | | }
    | |_^
    |
    = help: Tiger Style (Borrowed Interfaces): accept general borrowed argument types such as `&str`, `&[T]`, and `&Path` instead of references to owned containers Example: fn parse_name(name: &str) -> Result<Name, Error>
-   = note: structured suggestion applicability: MaybeIncorrect
+   = note: structured suggestion applicability: MachineApplicable
    = note: see Tiger Style guide: Explicit Interfaces
    = note: `#[warn(tigerstyle::borrowed_argument_types)]` on by default
 help: replace `&String` with `&str`
@@ -25,7 +25,7 @@ LL | | }
    | |_^
    |
    = help: Tiger Style (Borrowed Interfaces): accept general borrowed argument types such as `&str`, `&[T]`, and `&Path` instead of references to owned containers Example: fn parse_name(name: &str) -> Result<Name, Error>
-   = note: structured suggestion applicability: MaybeIncorrect
+   = note: structured suggestion applicability: MachineApplicable
    = note: see Tiger Style guide: Explicit Interfaces
 help: replace `&Vec<u8>` with `&[u8]`
    |
@@ -59,7 +59,7 @@ LL | | }
    | |_^
    |
    = help: Tiger Style (Borrowed Interfaces): accept general borrowed argument types such as `&str`, `&[T]`, and `&Path` instead of references to owned containers Example: fn parse_name(name: &str) -> Result<Name, Error>
-   = note: structured suggestion applicability: MaybeIncorrect
+   = note: structured suggestion applicability: MachineApplicable
    = note: see Tiger Style guide: Explicit Interfaces
 help: replace `&std::vec::Vec<u16>` with `&[u16]`
    |
@@ -77,7 +77,7 @@ LL | | }
    | |_^
    |
    = help: Tiger Style (Borrowed Interfaces): accept general borrowed argument types such as `&str`, `&[T]`, and `&Path` instead of references to owned containers Example: fn parse_name(name: &str) -> Result<Name, Error>
-   = note: structured suggestion applicability: MaybeIncorrect
+   = note: structured suggestion applicability: MachineApplicable
    = note: see Tiger Style guide: Explicit Interfaces
 help: replace `&String` with `&str`
    |

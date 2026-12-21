@@ -41,6 +41,7 @@ mod evidence_transform;
 #[cfg(test)]
 mod external_schema_contracts;
 mod fingerprint;
+mod fix;
 #[cfg(test)]
 mod formal_proof_valence_export_fixture;
 mod function_address;
@@ -132,6 +133,7 @@ fn try_main() -> Result<i32, String> {
         cli::CommandArgs::EvidenceIndex(args) => evidence_index::run(args),
         cli::CommandArgs::EvidenceRail(args) => evidence_rails::run_with_environment(&args, &process_env),
         cli::CommandArgs::Fingerprint(args) => fingerprint::run(&args),
+        cli::CommandArgs::Fix(args) => fix::run(&args),
         cli::CommandArgs::Migrate(args) => migrate::run(args),
         cli::CommandArgs::Object(args) => object::run(&args),
         cli::CommandArgs::ProviderManifest(args) => provider_manifest::run(args),

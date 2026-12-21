@@ -92,6 +92,29 @@ fn borrow_original_replacement(cx: &LateContext<'_>, receiver: &hir::Expr<'_>, r
     }
 }
 
+/// Expressions that bind tighter than unary `&`, so `&{snippet}` preserves
+/// operator precedence without extra parentheses.
+fn receiver_binds_tighter_than_borrow(receiver: &hir::Expr<'_>) -> bool {
+    matches!(
+        receiver.kind,
+        hir::ExprKind::Path(_)
+            | hir::ExprKind::Lit(_)
+            | hir::ExprKind::Field(..)
+            | hir::ExprKind::Index(..)
+            | hir::ExprKind::Call(..)
+            | hir::ExprKind::MethodCall(..)
+    )
+}
+
+fn clone_then_borrow_applicability(cx: &LateContext<'_>, receiver: &hir::Expr<'_>) -> Applicability {
+    let is_mut_ref = matches!(cx.typeck_results().expr_ty(receiver).kind(), ty::Ref(_, _, hir::Mutability::Mut));
+    if !is_mut_ref && receiver_binds_tighter_than_borrow(receiver) {
+        Applicability::MachineApplicable
+    } else {
+        Applicability::MaybeIncorrect
+    }
+}
+
 /// The `let` statement whose initializer stores `borrow`, directly or inside a
 /// tuple, array, or struct literal, so the borrowed clone outlives the statement.
 fn storing_let_stmt<'tcx>(cx: &LateContext<'tcx>, borrow: &hir::Expr<'_>) -> Option<&'tcx hir::Stmt<'tcx>> {
@@ -359,6 +382,7 @@ impl<'tcx> LateLintPass<'tcx> for CloneThenBorrow {
             return;
         };
         let replacement = borrow_original_replacement(cx, receiver, &receiver_snippet);
+        let applicability = clone_then_borrow_applicability(cx, receiver);
         let message = "clone result is immediately borrowed; borrow the original value or use an explicit borrowed adapter instead";
 
         emit_tiger_style_lint_with_suggestion(
@@ -371,7 +395,7 @@ impl<'tcx> LateLintPass<'tcx> for CloneThenBorrow {
                 span: expr.span,
                 message: "borrow the original value instead of cloning then borrowing".to_owned(),
                 replacement,
-                applicability: Applicability::MaybeIncorrect,
+                applicability,
             },
         );
     }
