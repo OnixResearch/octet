@@ -1,0 +1,713 @@
+use std::ffi::OsString;
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+use std::path::PathBuf;
+
+use serde::Serialize;
+
+use crate::cli::InitArgs;
+use crate::cli::OutputFormat;
+
+pub const INIT_SCHEMA: &str = "octet.init.v1";
+pub const MAX_WRAPPER_SCRIPT_BYTES: usize = 64 * 1024;
+
+pub const SUPPORTED_INIT_PROFILES: &[&str] = &["robust", "bounded-systems", "deterministic-core"];
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct InitReport {
+    pub schema: String,
+    pub repo: String,
+    pub profile: String,
+    pub dry_run: bool,
+    pub dylint_toml_path: String,
+    pub dylint_toml_status: String,
+    pub cargo_toml_updated: bool,
+    pub next_steps: Vec<String>,
+}
+
+pub fn run(args: &InitArgs) -> Result<i32, String> {
+    let report = execute_init(args)?;
+    match args.output_format {
+        OutputFormat::Json => {
+            let encoded = serde_json::to_string_pretty(&report)
+                .map_err(|error| format!("serialize init report: {error}"))?;
+            println!("{encoded}");
+        }
+        OutputFormat::Human => {
+            print!("{}", render_human_summary(&report));
+        }
+        OutputFormat::Sarif => {
+            return Err("`cargo octet init` does not support `--output-format sarif`; use `human` or `json`".to_owned());
+        }
+    }
+    Ok(0)
+}
+
+pub fn execute_init(args: &InitArgs) -> Result<InitReport, String> {
+    validate_profile(&args.profile)?;
+    if !args.repo.is_dir() {
+        return Err(format!("repository path is not a directory: {}", args.repo.display()));
+    }
+
+    let cargo_toml_path = args.repo.join("Cargo.toml");
+    if !cargo_toml_path.is_file() {
+        return Err(format!("missing `Cargo.toml` in repository: {}", cargo_toml_path.display()));
+    }
+
+    let cargo_toml_source = fs::read_to_string(&cargo_toml_path)
+        .map_err(|error| format!("read {}: {error}", cargo_toml_path.display()))?;
+    let cargo_document = cargo_toml_source
+        .parse::<toml::Table>()
+        .map_err(|error| format!("parse {}: {error}", cargo_toml_path.display()))?;
+
+    let is_workspace = cargo_document.contains_key("workspace");
+    let has_package = cargo_document.contains_key("package");
+    if !is_workspace && !has_package {
+        return Err(format!(
+            "`{}` must contain either a `[workspace]` or `[package]` table",
+            cargo_toml_path.display()
+        ));
+    }
+
+    let core_scopes = detect_core_source_scopes(&args.repo, &cargo_document);
+    let dylint_toml_content = render_dylint_toml(&args.profile, &core_scopes)?;
+    let dylint_toml_path = args.repo.join("dylint.toml");
+    let dylint_exists = dylint_toml_path.exists();
+
+    let dylint_toml_status = if dylint_exists && !args.force {
+        "unchanged".to_owned()
+    } else if args.dry_run {
+        if dylint_exists {
+            "would_overwrite".to_owned()
+        } else {
+            "would_create".to_owned()
+        }
+    } else {
+        fs::write(&dylint_toml_path, dylint_toml_content.as_bytes())
+            .map_err(|error| format!("write {}: {error}", dylint_toml_path.display()))?;
+        if dylint_exists {
+            "overwritten".to_owned()
+        } else {
+            "created".to_owned()
+        }
+    };
+
+    let needs_metadata_section = !has_octet_metadata(&cargo_document, is_workspace);
+    let cargo_toml_updated = if needs_metadata_section {
+        let updated_cargo_toml = append_octet_metadata(&cargo_toml_source, is_workspace)?;
+        if args.dry_run {
+            false
+        } else {
+            fs::write(&cargo_toml_path, updated_cargo_toml.as_bytes())
+                .map_err(|error| format!("write {}: {error}", cargo_toml_path.display()))?;
+            true
+        }
+    } else {
+        false
+    };
+
+    let mut next_steps = Vec::new();
+    if args.dry_run {
+        next_steps.push(format!(
+            "Re-run without `--dry-run` to apply Octet initialization (`cargo octet init --repo {} --profile {}`).",
+            args.repo.display(),
+            args.profile
+        ));
+    }
+    next_steps.push(format!("cargo octet check --profile {}", args.profile));
+    next_steps.push("cargo octet seams .".to_owned());
+
+    Ok(InitReport {
+        schema: INIT_SCHEMA.to_owned(),
+        repo: args.repo.display().to_string(),
+        profile: args.profile.clone(),
+        dry_run: args.dry_run,
+        dylint_toml_path: dylint_toml_path.display().to_string(),
+        dylint_toml_status,
+        cargo_toml_updated,
+        next_steps,
+    })
+}
+
+pub fn validate_profile(profile: &str) -> Result<(), String> {
+    if SUPPORTED_INIT_PROFILES.contains(&profile) {
+        Ok(())
+    } else {
+        Err(format!(
+            "unsupported `--profile` value `{profile}`; expected one of: {}",
+            SUPPORTED_INIT_PROFILES.join(", ")
+        ))
+    }
+}
+
+pub fn render_dylint_toml(profile: &str, core_scopes: &[String]) -> Result<String, String> {
+    validate_profile(profile)?;
+    let content = match profile {
+        "robust" => "# Generated by `cargo octet init --profile robust`\n\
+                     [octet]\n\
+                     excessive_file_length_max = 600\n\
+                     function_length_max = 100\n\
+                     nesting_max_depth = 5\n\
+                     max_parameters = 7\n"
+            .to_owned(),
+        "bounded-systems" => "# Generated by `cargo octet init --profile bounded-systems`\n\
+                              [octet]\n\
+                              excessive_file_length_max = 450\n\
+                              function_length_max = 80\n\
+                              nesting_max_depth = 4\n\
+                              max_parameters = 6\n"
+            .to_owned(),
+        "deterministic-core" => {
+            let scopes = if core_scopes.is_empty() {
+                vec!["src".to_owned()]
+            } else {
+                core_scopes.to_vec()
+            };
+            let formatted_scopes = scopes
+                .iter()
+                .map(|scope| format!("\"{}\"", escape_toml_basic_string(scope)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "# Generated by `cargo octet init --profile deterministic-core`\n\
+                 [octet]\n\
+                 excessive_file_length_max = 350\n\
+                 function_length_max = 70\n\
+                 nesting_max_depth = 4\n\
+                 max_parameters = 5\n\
+                 core_source_scopes = [{formatted_scopes}]\n"
+            )
+        }
+        other => {
+            return Err(format!("unsupported profile `{other}`"));
+        }
+    };
+    content
+        .parse::<toml::Table>()
+        .map_err(|error| format!("generated invalid dylint.toml: {error}"))?;
+    Ok(content)
+}
+
+fn escape_toml_basic_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn detect_core_source_scopes(repo: &Path, cargo_document: &toml::Table) -> Vec<String> {
+    if repo.join("src").is_dir() {
+        return vec!["src".to_owned()];
+    }
+    let mut scopes = Vec::new();
+    if let Some(members) = cargo_document
+        .get("workspace")
+        .and_then(toml::Value::as_table)
+        .and_then(|workspace| workspace.get("members"))
+        .and_then(toml::Value::as_array)
+    {
+        for member in members {
+            if let Some(member_str) = member.as_str()
+                && !member_str.contains('*')
+                && repo.join(member_str).join("src").is_dir()
+            {
+                let trimmed = member_str.trim_end_matches('/');
+                scopes.push(format!("{trimmed}/src"));
+            }
+        }
+    }
+    scopes.sort();
+    scopes.dedup();
+    if scopes.is_empty() {
+        scopes.push("src".to_owned());
+    }
+    scopes
+}
+
+fn has_octet_metadata(cargo_document: &toml::Table, is_workspace: bool) -> bool {
+    let section_key = if is_workspace { "workspace" } else { "package" };
+    cargo_document
+        .get(section_key)
+        .and_then(toml::Value::as_table)
+        .and_then(|section| section.get("metadata"))
+        .and_then(toml::Value::as_table)
+        .and_then(|metadata| metadata.get("octet"))
+        .is_some()
+}
+
+pub fn append_octet_metadata(cargo_toml_source: &str, is_workspace: bool) -> Result<String, String> {
+    let section = if is_workspace {
+        "[workspace.metadata.octet]\n\
+         default_scope = [\"--workspace\"]\n\
+         cargo_check_args = [\"--all-targets\"]\n"
+    } else {
+        "[package.metadata.octet]\n\
+         default_scope = []\n\
+         cargo_check_args = [\"--all-targets\"]\n"
+    };
+
+    let mut updated = cargo_toml_source.to_owned();
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    if !updated.is_empty() && !updated.ends_with("\n\n") {
+        updated.push('\n');
+    }
+    updated.push_str(section);
+
+    updated
+        .parse::<toml::Table>()
+        .map_err(|error| format!("appending octet metadata produced invalid Cargo.toml: {error}"))?;
+    Ok(updated)
+}
+
+pub fn render_human_summary(report: &InitReport) -> String {
+    let mut out = String::new();
+    let mode = if report.dry_run { " (dry-run)" } else { "" };
+    out.push_str(&format!("Octet init{mode}\n"));
+    out.push_str(&format!("  repo: {}\n", report.repo));
+    out.push_str(&format!("  profile: {}\n", report.profile));
+    out.push_str(&format!(
+        "  dylint.toml: {} ({})\n",
+        report.dylint_toml_path, report.dylint_toml_status
+    ));
+    out.push_str(&format!(
+        "  Cargo.toml updated: {}\n",
+        if report.cargo_toml_updated { "yes" } else { "no" }
+    ));
+    if !report.next_steps.is_empty() {
+        out.push_str("  next steps:\n");
+        for step in &report.next_steps {
+            out.push_str(&format!("    - {step}\n"));
+        }
+    }
+    out
+}
+
+/// Discovered Octet driver settings from `driver.env` or a Nix wrapper script.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DiscoveredDriverEnv {
+    pub driver_path: Option<String>,
+    pub lint_lib: Option<String>,
+    pub toolchain: Option<String>,
+    pub ld_library_path: Option<String>,
+}
+
+impl DiscoveredDriverEnv {
+    fn fill_missing_from(&mut self, other: Self) {
+        if self.driver_path.is_none() {
+            self.driver_path = other.driver_path;
+        }
+        if self.lint_lib.is_none() {
+            self.lint_lib = other.lint_lib;
+        }
+        if self.toolchain.is_none() {
+            self.toolchain = other.toolchain;
+        }
+        if self.ld_library_path.is_none() {
+            self.ld_library_path = other.ld_library_path;
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.driver_path.is_some()
+            && self.lint_lib.is_some()
+            && self.toolchain.is_some()
+            && self.ld_library_path.is_some()
+    }
+}
+
+/// Pure parser for simple `KEY=VALUE` and `export KEY='VALUE'` lines in `driver.env`.
+#[must_use]
+pub fn parse_driver_env_text(content: &str) -> DiscoveredDriverEnv {
+    let mut env = DiscoveredDriverEnv::default();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let assignment = strip_export_prefix(line);
+        let Some((raw_key, raw_value)) = assignment.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let Some(value) = parse_simple_shell_value(raw_value.trim()) else {
+            continue;
+        };
+        assign_discovered_key(&mut env, key, value);
+    }
+    env
+}
+
+/// Pure parser for small Nix `makeWrapper` shell scripts (`cargo-octet` wrappers).
+/// Never executes any shell code; extracts `export OCTET_*='...'` assignments and
+/// `LD_LIBRARY_PATH='...'$LD_LIBRARY_PATH` prepends.
+#[must_use]
+pub fn parse_nix_wrapper_text(content: &str) -> DiscoveredDriverEnv {
+    if content.len() > MAX_WRAPPER_SCRIPT_BYTES || content.as_bytes().contains(&0) {
+        return DiscoveredDriverEnv::default();
+    }
+    let mut env = DiscoveredDriverEnv::default();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("LD_LIBRARY_PATH=") {
+            if let Some(dir) = extract_ld_library_path_literal(rest.trim())
+                && env.ld_library_path.is_none()
+            {
+                env.ld_library_path = Some(dir);
+            }
+            continue;
+        }
+        let assignment = strip_export_prefix(line);
+        let Some((raw_key, raw_value)) = assignment.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if key == "LD_LIBRARY_PATH" {
+            if let Some(dir) = extract_ld_library_path_literal(raw_value.trim()) {
+                env.ld_library_path = Some(dir);
+            }
+            continue;
+        }
+        let Some(value) = parse_simple_shell_value(raw_value.trim()) else {
+            continue;
+        };
+        assign_discovered_key(&mut env, key, value);
+    }
+    env
+}
+
+/// Filters discovered filesystem paths so only paths that actually exist are accepted.
+#[must_use]
+pub fn filter_existing_paths(
+    discovered: DiscoveredDriverEnv,
+    file_exists: &impl Fn(&Path) -> bool,
+    dir_exists: &impl Fn(&Path) -> bool,
+) -> DiscoveredDriverEnv {
+    let driver_path = discovered
+        .driver_path
+        .filter(|path| file_exists(Path::new(path)));
+    let lint_lib = discovered
+        .lint_lib
+        .filter(|path| file_exists(Path::new(path)));
+    let ld_library_path = discovered.ld_library_path.and_then(|raw| {
+        let existing = raw
+            .split(':')
+            .filter(|entry| !entry.is_empty() && dir_exists(Path::new(entry)))
+            .collect::<Vec<_>>();
+        if existing.is_empty() {
+            None
+        } else {
+            Some(existing.join(":"))
+        }
+    });
+    DiscoveredDriverEnv {
+        driver_path,
+        lint_lib,
+        toolchain: discovered.toolchain.filter(|value| !value.is_empty()),
+        ld_library_path,
+    }
+}
+
+/// Discovers Octet driver settings in strict deterministic order:
+/// 1. `$XDG_DATA_HOME/octet/driver.env` (or `$HOME/.local/share/octet/driver.env`)
+/// 2. `/etc/profiles/per-user/$USER/bin/cargo-octet`
+/// 3. `/run/current-system/sw/bin/cargo-octet`
+#[must_use]
+pub fn discover_driver_env(lookup: &impl Fn(&str) -> Option<OsString>) -> DiscoveredDriverEnv {
+    let driver_env_path = driver_env_candidate_path(lookup);
+    let mut wrapper_paths = Vec::new();
+    if let Some(user_wrapper) = per_user_nix_wrapper_path(lookup) {
+        wrapper_paths.push(user_wrapper);
+    }
+    wrapper_paths.push(PathBuf::from("/run/current-system/sw/bin/cargo-octet"));
+
+    discover_driver_env_from_paths(driver_env_path.as_deref(), &wrapper_paths)
+}
+
+/// Deterministic discovery from explicit candidate paths (useful for tests and production).
+#[must_use]
+pub fn discover_driver_env_from_paths(
+    driver_env_path: Option<&Path>,
+    nix_wrapper_paths: &[PathBuf],
+) -> DiscoveredDriverEnv {
+    let mut merged = DiscoveredDriverEnv::default();
+
+    if let Some(env_path) = driver_env_path
+        && let Some(content) = read_bounded_text_file(env_path, MAX_WRAPPER_SCRIPT_BYTES)
+    {
+        let parsed = parse_driver_env_text(&content);
+        let filtered = filter_existing_paths(parsed, &|p| p.is_file(), &|p| p.is_dir());
+        merged.fill_missing_from(filtered);
+    }
+
+    for wrapper_path in nix_wrapper_paths {
+        if merged.is_complete() {
+            break;
+        }
+        if let Some(content) = read_bounded_text_file(wrapper_path, MAX_WRAPPER_SCRIPT_BYTES) {
+            let parsed = parse_nix_wrapper_text(&content);
+            let filtered = filter_existing_paths(parsed, &|p| p.is_file(), &|p| p.is_dir());
+            merged.fill_missing_from(filtered);
+        }
+    }
+
+    merged
+}
+
+/// Resolves effective driver settings where explicit environment variables ALWAYS
+/// take precedence over auto-discovered values.
+#[must_use]
+pub fn resolve_driver_env_with_precedence(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+    discovered: &DiscoveredDriverEnv,
+) -> DiscoveredDriverEnv {
+    let explicit = |name: &str, alias: &str| {
+        lookup(name)
+            .or_else(|| lookup(alias))
+            .and_then(|v| v.into_string().ok())
+            .filter(|v| !v.is_empty())
+    };
+    let explicit_driver = explicit("OCTET_DRIVER_PATH", "TIGERSTYLE_DRIVER_PATH");
+    let explicit_lint_lib = explicit("OCTET_LINT_LIB", "TIGERSTYLE_LINT_LIB");
+    let explicit_toolchain = explicit("OCTET_TOOLCHAIN", "TIGERSTYLE_TOOLCHAIN");
+    let explicit_ld = lookup("LD_LIBRARY_PATH")
+        .and_then(|v| v.into_string().ok())
+        .filter(|v| !v.is_empty());
+
+    let ld_library_path = match (explicit_ld.as_deref(), discovered.ld_library_path.as_deref()) {
+        (Some(existing), Some(found)) => Some(merge_ld_library_path(Some(existing), found)),
+        (Some(existing), None) => Some(existing.to_owned()),
+        (None, Some(found)) => Some(found.to_owned()),
+        (None, None) => None,
+    };
+
+    DiscoveredDriverEnv {
+        driver_path: explicit_driver.or_else(|| discovered.driver_path.clone()),
+        lint_lib: explicit_lint_lib.or_else(|| discovered.lint_lib.clone()),
+        toolchain: explicit_toolchain.or_else(|| discovered.toolchain.clone()),
+        ld_library_path,
+    }
+}
+
+/// Prepends `discovered_dir` onto an existing `LD_LIBRARY_PATH` value if not already present.
+#[must_use]
+pub fn merge_ld_library_path(existing: Option<&str>, discovered_dir: &str) -> String {
+    let Some(existing) = existing.filter(|value| !value.is_empty()) else {
+        return discovered_dir.to_owned();
+    };
+    if existing.split(':').any(|entry| entry == discovered_dir) {
+        existing.to_owned()
+    } else {
+        format!("{discovered_dir}:{existing}")
+    }
+}
+
+fn driver_env_candidate_path(lookup: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(xdg) = lookup("XDG_DATA_HOME").and_then(|v| v.into_string().ok())
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("octet").join("driver.env"));
+    }
+    if let Some(home) = lookup("HOME").and_then(|v| v.into_string().ok())
+        && !home.is_empty()
+    {
+        return Some(PathBuf::from(home).join(".local/share/octet/driver.env"));
+    }
+    None
+}
+
+fn per_user_nix_wrapper_path(lookup: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let user = lookup("USER").and_then(|v| v.into_string().ok())?;
+    if user.is_empty() || user.contains('/') || user.contains("..") || user.contains('\0') {
+        return None;
+    }
+    Some(PathBuf::from("/etc/profiles/per-user").join(user).join("bin/cargo-octet"))
+}
+
+fn read_bounded_text_file(path: &Path, max_bytes: usize) -> Option<String> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes as u64 {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut buffer = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut buffer).ok()?;
+    if buffer.len() > max_bytes || buffer.contains(&0) {
+        return None;
+    }
+    String::from_utf8(buffer).ok()
+}
+
+fn strip_export_prefix(line: &str) -> &str {
+    if let Some(rest) = line.strip_prefix("export ") {
+        rest.trim_start()
+    } else if let Some(rest) = line.strip_prefix("export\t") {
+        rest.trim_start()
+    } else {
+        line
+    }
+}
+
+fn parse_simple_shell_value(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        let value = &rest[..end];
+        if rest[end + 1..].trim().is_empty() && !value.is_empty() {
+            return Some(value.to_owned());
+        }
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let value = &rest[..end];
+        if rest[end + 1..].trim().is_empty() && !value.is_empty() && !value.contains('$') {
+            return Some(value.to_owned());
+        }
+        return None;
+    }
+    let unquoted = raw.split_whitespace().next()?;
+    if unquoted.is_empty() || unquoted.starts_with('$') {
+        None
+    } else {
+        Some(unquoted.to_owned())
+    }
+}
+
+fn extract_ld_library_path_literal(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.starts_with("${") || raw.starts_with('$') {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        let candidate = &rest[..end];
+        if !candidate.is_empty() && !candidate.starts_with('$') {
+            return Some(candidate.to_owned());
+        }
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let candidate = &rest[..end];
+        let trimmed = candidate
+            .split(':')
+            .filter(|part| !part.is_empty() && !part.starts_with('$'))
+            .collect::<Vec<_>>()
+            .join(":");
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+        return None;
+    }
+    let candidate = raw
+        .split(':')
+        .filter(|part| !part.is_empty() && !part.starts_with('$'))
+        .collect::<Vec<_>>()
+        .join(":");
+    if candidate.is_empty() {
+        None
+    } else {
+        Some(candidate)
+    }
+}
+
+fn assign_discovered_key(env: &mut DiscoveredDriverEnv, key: &str, value: String) {
+    match key {
+        "OCTET_DRIVER_PATH" => env.driver_path = Some(value),
+        "OCTET_LINT_LIB" => env.lint_lib = Some(value),
+        "OCTET_TOOLCHAIN" => env.toolchain = Some(value),
+        "LD_LIBRARY_PATH" => env.ld_library_path = Some(value),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_driver_env_supports_plain_and_export_quoted_lines() {
+        let text = "\
+# comment
+OCTET_DRIVER_PATH=/nix/store/abc-driver/bin/dylint-driver
+export OCTET_LINT_LIB='/nix/store/def-lib/lib/liboctet.so'
+export OCTET_TOOLCHAIN=\"nightly-2026-03-21-x86_64-unknown-linux-gnu\"
+LD_LIBRARY_PATH='/nix/store/ghi-rust/lib'
+IGNORED_KEY=value
+";
+        let parsed = parse_driver_env_text(text);
+        assert_eq!(parsed.driver_path.as_deref(), Some("/nix/store/abc-driver/bin/dylint-driver"));
+        assert_eq!(parsed.lint_lib.as_deref(), Some("/nix/store/def-lib/lib/liboctet.so"));
+        assert_eq!(parsed.toolchain.as_deref(), Some("nightly-2026-03-21-x86_64-unknown-linux-gnu"));
+        assert_eq!(parsed.ld_library_path.as_deref(), Some("/nix/store/ghi-rust/lib"));
+    }
+
+    #[test]
+    fn parse_nix_wrapper_extracts_exports_and_ld_library_path_prepend() {
+        let wrapper = r#"#! /nix/store/bash/bin/bash -e
+LD_LIBRARY_PATH=${LD_LIBRARY_PATH:+':'$LD_LIBRARY_PATH':'}
+LD_LIBRARY_PATH=${LD_LIBRARY_PATH/':''/nix/store/rust-nightly/lib'':'/':'}
+LD_LIBRARY_PATH='/nix/store/rust-nightly/lib'$LD_LIBRARY_PATH
+LD_LIBRARY_PATH=${LD_LIBRARY_PATH#':'}
+LD_LIBRARY_PATH=${LD_LIBRARY_PATH%':'}
+export LD_LIBRARY_PATH
+export OCTET_TOOLCHAIN='nightly-2026-03-21-x86_64-unknown-linux-gnu'
+export OCTET_DRIVER_PATH='/nix/store/dylint/bin/dylint-driver'
+export OCTET_LINT_LIB='/nix/store/octet/lib/liboctet@nightly-2026-03-21-x86_64-unknown-linux-gnu.so'
+exec -a "$0" "/nix/store/cargo-octet/bin/.cargo-octet-wrapped" "$@"
+"#;
+        let parsed = parse_nix_wrapper_text(wrapper);
+        assert_eq!(parsed.driver_path.as_deref(), Some("/nix/store/dylint/bin/dylint-driver"));
+        assert_eq!(
+            parsed.lint_lib.as_deref(),
+            Some("/nix/store/octet/lib/liboctet@nightly-2026-03-21-x86_64-unknown-linux-gnu.so")
+        );
+        assert_eq!(parsed.toolchain.as_deref(), Some("nightly-2026-03-21-x86_64-unknown-linux-gnu"));
+        assert_eq!(parsed.ld_library_path.as_deref(), Some("/nix/store/rust-nightly/lib"));
+    }
+
+    #[test]
+    fn filter_existing_paths_drops_missing_paths_and_keeps_existing() {
+        let raw = DiscoveredDriverEnv {
+            driver_path: Some("/exists/dylint-driver".to_owned()),
+            lint_lib: Some("/missing/liboctet.so".to_owned()),
+            toolchain: Some("nightly-2026-03-21".to_owned()),
+            ld_library_path: Some("/missing/lib:/exists/lib".to_owned()),
+        };
+        let filtered = filter_existing_paths(
+            raw,
+            &|p| p == Path::new("/exists/dylint-driver"),
+            &|p| p == Path::new("/exists/lib"),
+        );
+        assert_eq!(filtered.driver_path.as_deref(), Some("/exists/dylint-driver"));
+        assert_eq!(filtered.lint_lib, None);
+        assert_eq!(filtered.toolchain.as_deref(), Some("nightly-2026-03-21"));
+        assert_eq!(filtered.ld_library_path.as_deref(), Some("/exists/lib"));
+    }
+
+    #[test]
+    fn render_dylint_toml_emits_valid_toml_for_every_profile() {
+        for profile in SUPPORTED_INIT_PROFILES {
+            let rendered = render_dylint_toml(profile, &["src".to_owned()]).expect("valid dylint.toml");
+            let table = rendered.parse::<toml::Table>().expect("parses as TOML");
+            let octet = table.get("octet").and_then(toml::Value::as_table).expect("[octet] table");
+            assert!(octet.contains_key("function_length_max"), "{profile}");
+            if *profile == "deterministic-core" {
+                assert!(octet.contains_key("core_source_scopes"));
+            }
+        }
+    }
+
+    #[test]
+    fn merge_ld_library_path_prepends_without_duplicating() {
+        assert_eq!(merge_ld_library_path(None, "/nix/lib"), "/nix/lib");
+        assert_eq!(merge_ld_library_path(Some(""), "/nix/lib"), "/nix/lib");
+        assert_eq!(merge_ld_library_path(Some("/usr/lib"), "/nix/lib"), "/nix/lib:/usr/lib");
+        assert_eq!(merge_ld_library_path(Some("/usr/lib:/nix/lib"), "/nix/lib"), "/usr/lib:/nix/lib");
+    }
+}

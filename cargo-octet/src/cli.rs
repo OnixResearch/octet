@@ -80,6 +80,7 @@ pub enum CommandArgs {
     Guard(crate::guard::GuardArgs),
     Mcp,
     IdeConfig(IdeConfigArgs),
+    Init(InitArgs),
     Migrate(MigrateArgs),
     Object(ObjectArgs),
     ProviderManifest(ProviderManifestArgs),
@@ -107,6 +108,7 @@ pub enum HelpTopic {
     Guard,
     Mcp,
     IdeConfig,
+    Init,
     Migrate,
     Object,
     ProviderManifest,
@@ -127,6 +129,16 @@ pub struct FixArgs {
     pub root: PathBuf,
     /// Validate and report edits without writing any files.
     pub dry_run: bool,
+    pub output_format: OutputFormat,
+}
+
+/// Arguments for `cargo octet init`.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct InitArgs {
+    pub repo: PathBuf,
+    pub profile: String,
+    pub dry_run: bool,
+    pub force: bool,
     pub output_format: OutputFormat,
 }
 
@@ -645,6 +657,8 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<CommandArgs, St
         Some("mcp") => parse_mcp(&argv[1..]).map(|()| CommandArgs::Mcp),
         Some("ide-config") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::IdeConfig)),
         Some("ide-config") => parse_ide_config(&argv[1..]).map(CommandArgs::IdeConfig),
+        Some("init") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Init)),
+        Some("init") => parse_init(&argv[1..]).map(CommandArgs::Init),
         Some("migrate") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Migrate)),
         Some("migrate") => parse_migrate(&argv[1..]).map(CommandArgs::Migrate),
         Some("object") if object_wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Object)),
@@ -664,10 +678,10 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<CommandArgs, St
         Some("transcript") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Transcript)),
         Some("transcript") => parse_transcript(&argv[1..]).map(CommandArgs::Transcript),
         Some(other) => Err(format!(
-            "unknown subcommand `{other}`; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `ide-config`, `mcp`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
+            "unknown subcommand `{other}`; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `ide-config`, `init`, `mcp`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
         )),
         None => Err(
-            "missing subcommand; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `ide-config`, `mcp`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
+            "missing subcommand; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `ide-config`, `init`, `mcp`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
                 .to_owned(),
         ),
     }
@@ -699,6 +713,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::Guard => crate::guard::HELP_TEXT,
         HelpTopic::Mcp => MCP_HELP,
         HelpTopic::IdeConfig => IDE_CONFIG_HELP,
+        HelpTopic::Init => INIT_HELP,
         HelpTopic::Migrate => MIGRATE_HELP,
         HelpTopic::Object => OBJECT_HELP,
         HelpTopic::ProviderManifest => PROVIDER_MANIFEST_HELP,
@@ -730,6 +745,7 @@ Usage:
   cargo octet guard <FILE> [--stdin] [--pure-core] [--kamacite-receipt PATH]... [--fix] [--fail-on-findings] [--output-format human|json]
   cargo octet mcp
   cargo octet ide-config --editor rust-analyzer|vscode|helix|zed [--profile robust|bounded-systems|deterministic-core] [--output-format human|json]
+  cargo octet init [--repo PATH] [--profile robust|bounded-systems|deterministic-core] [--dry-run] [--force] [--output-format human|json]
   cargo octet migrate <start|status|apply-safe> [--manifest PATH]
   cargo octet migrate session plan|status|verify --session PATH [--output-format human|json]
   cargo octet migrate session apply --session PATH --operation-manifest PATH [--dry-run]
@@ -955,6 +971,18 @@ const FIX_HELP: &str = "cargo octet fix --plan PATH [--root PATH] [--dry-run] [-
 Options: --plan PATH, --root PATH, --dry-run, --output-format human|json.
 
 Atomically applies a validated `octet.seams.rustfix-plan.v1` JSON replacement plan under --root (default `.`). Fails closed on unknown schema, path traversal outside --root, symlinks, out-of-bounds byte offsets, overlapping spans, or syntax errors in modified `.rs` (checked with `syn::parse_file`) or `.ncl` (checked with `vein_core::nickel_drift::validate_nickel_syntax`) files before writing any file. With --dry-run, validates all edits in memory and emits the deterministic `octet.fix.v1` report without modifying disk.
+";
+
+const INIT_HELP: &str = "cargo octet init [--repo PATH] [--profile robust|bounded-systems|deterministic-core] [--dry-run] [--force] [--output-format human|json]
+
+Initializes a Rust repository for Octet by generating a profile-tuned `dylint.toml` and ensuring `[workspace.metadata.octet]` (or `[package.metadata.octet]`) is present in `Cargo.toml`.
+
+Options:
+  --repo PATH          Repository root containing `Cargo.toml` (default: `.`)
+  --profile PROFILE    Profile: `robust` (default), `bounded-systems`, or `deterministic-core`
+  --dry-run            Report planned changes without writing files
+  --force              Overwrite an existing `dylint.toml`
+  --output-format FMT  Output format: `human` (default) or `json`
 ";
 
 const SEAMS_HELP: &str = "cargo octet seams [PATHS...]
@@ -3850,6 +3878,71 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
         ban_raw_domain_strings,
         kamacite_receipts,
         emit_rustfix,
+    })
+}
+
+fn parse_init(args: &[String]) -> Result<InitArgs, String> {
+    let mut repo: Option<PathBuf> = None;
+    let mut profile: Option<String> = None;
+    let mut dry_run = false;
+    let mut force = false;
+    let mut output_format: Option<OutputFormat> = None;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let (flag, inline_value) = arg.split_once('=').map_or((arg, None), |(flag, value)| (flag, Some(value)));
+        let mut take_value = || {
+            if let Some(value) = inline_value {
+                return Ok(value);
+            }
+            index += 1;
+            args.get(index)
+                .map(String::as_str)
+                .ok_or_else(|| format!("missing value after `{flag}`"))
+        };
+
+        match flag {
+            "--repo" if repo.is_none() => {
+                let value = take_value()?;
+                if value.is_empty() {
+                    return Err("`--repo` must not be empty".to_owned());
+                }
+                repo = Some(PathBuf::from(value));
+            }
+            "--profile" if profile.is_none() => {
+                let value = take_value()?;
+                crate::init::validate_profile(value)?;
+                profile = Some(value.to_owned());
+            }
+            "--dry-run" if inline_value.is_none() && !dry_run => dry_run = true,
+            "--force" if inline_value.is_none() && !force => force = true,
+            "--output-format" if output_format.is_none() => {
+                let parsed = parse_output_format(take_value()?)?;
+                if parsed == OutputFormat::Sarif {
+                    return Err(
+                        "`cargo octet init` does not support `--output-format sarif`; use `human` or `json`".to_owned(),
+                    );
+                }
+                output_format = Some(parsed);
+            }
+            "--repo" | "--profile" | "--output-format" => {
+                return Err(format!("`{flag}` may be provided only once"));
+            }
+            "--dry-run" | "--force" if inline_value.is_none() => {
+                return Err(format!("`{flag}` may be provided only once"));
+            }
+            _ => return Err(format!("unsupported init argument `{arg}`")),
+        }
+        index += 1;
+    }
+
+    Ok(InitArgs {
+        repo: repo.unwrap_or_else(|| PathBuf::from(".")),
+        profile: profile.unwrap_or_else(|| "robust".to_owned()),
+        dry_run,
+        force,
+        output_format: output_format.unwrap_or(OutputFormat::Human),
     })
 }
 

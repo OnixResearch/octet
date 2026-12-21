@@ -49,6 +49,7 @@ pub mod guard;
 mod hegel;
 mod ide_config;
 mod imported_proof;
+pub mod init;
 mod kamacite_effect_closure;
 mod kani;
 #[cfg(test)]
@@ -140,6 +141,7 @@ fn try_main() -> Result<i32, String> {
         cli::CommandArgs::Guard(args) => guard::run(&args),
         cli::CommandArgs::Mcp => mcp::run_mcp_stdio().map(|()| 0),
         cli::CommandArgs::IdeConfig(args) => ide_config::run(&args),
+        cli::CommandArgs::Init(args) => init::run(&args),
         cli::CommandArgs::Migrate(args) => migrate::run(args),
         cli::CommandArgs::Object(args) => object::run(&args),
         cli::CommandArgs::ProviderManifest(args) => provider_manifest::run(args),

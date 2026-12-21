@@ -275,13 +275,14 @@ fn prepare_effective_function_addresses(
 }
 
 fn execute_run_core(check: &CheckArgs, ctx: &PreparedRunContext, is_semantic_enabled: bool) -> Result<i32, String> {
-    let toolchain = resolve_toolchain()?;
+    let discovered = discover_runner_env_if_needed(&process_env)?;
+    let toolchain = resolve_toolchain(&discovered)?;
     let strict_profile_identity = ctx.selected_profile.as_ref().map(|selected| determinism::StrictProfileIdentity {
         profile_id: &selected.policy.profile_id,
         policy_hash: &selected.policy_hash,
     });
-    let driver = resolve_driver(&toolchain)?;
-    let lint_lib = resolve_lint_lib(&toolchain)?;
+    let driver = resolve_driver(&toolchain, &discovered)?;
+    let lint_lib = resolve_lint_lib(&toolchain, &discovered)?;
     let collector = ctx
         .cfg
         .architecture_policy
@@ -321,6 +322,7 @@ fn execute_run_core(check: &CheckArgs, ctx: &PreparedRunContext, is_semantic_ena
         toolchain: &toolchain,
         driver_path: driver.path(),
         lint_lib_path: lint_lib.path(),
+        discovered_ld_library_path: discovered.ld_library_path.as_deref(),
         collector: collector.as_ref(),
         meta_map: &meta_map,
         run_metadata: &run_metadata,
@@ -343,6 +345,7 @@ struct SpawnBuildInput<'a> {
     toolchain: &'a str,
     driver_path: &'a str,
     lint_lib_path: &'a str,
+    discovered_ld_library_path: Option<&'a str>,
     collector: Option<&'a crate::architecture_ir::PreparedCollector>,
     meta_map: &'a std::collections::HashMap<&'a str, output::LintMeta>,
     run_metadata: &'a RunMetadata,
@@ -381,6 +384,11 @@ fn spawn_and_read_build(input: &SpawnBuildInput<'_>) -> Result<SpawnBuildOutput,
         .env("RUSTUP_TOOLCHAIN", input.toolchain)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(lib_dir) = input.discovered_ld_library_path {
+        let existing_ld = env::var("LD_LIBRARY_PATH").ok();
+        let merged = crate::init::merge_ld_library_path(existing_ld.as_deref(), lib_dir);
+        cmd.env("LD_LIBRARY_PATH", merged);
+    }
     cmd.env_remove(octet_lint_metadata::strict_profile::STRICT_PROFILE_ENV);
     cmd.env_remove(octet_architecture_ir::COMPILER_ARCHITECTURE_COLLECTOR_CONTEXT_ENV);
     if let Some(collector) = input.collector {
@@ -2372,8 +2380,32 @@ pub(crate) fn effective_process_rustflags() -> Result<String, String> {
     effective_rustflags_from(&process_env)
 }
 
-fn resolve_driver(toolchain: &str) -> Result<ManagedPath, String> {
-    match select_driver_source(&process_env)? {
+fn discover_runner_env_if_needed(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+) -> Result<crate::init::DiscoveredDriverEnv, String> {
+    let has_driver = select_runner_env(DRIVER_PATH_ENV, lookup)?.is_some();
+    let has_lint_lib = select_runner_env(LINT_LIB_ENV, lookup)?.is_some();
+    if has_driver && has_lint_lib {
+        return Ok(crate::init::DiscoveredDriverEnv::default());
+    }
+    Ok(crate::init::discover_driver_env(lookup))
+}
+
+fn select_driver_source_with_discovered(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+    discovered: &crate::init::DiscoveredDriverEnv,
+) -> Result<DriverSource, String> {
+    if let Some(path) = select_runner_env(DRIVER_PATH_ENV, lookup)? {
+        return Ok(DriverSource::Explicit(path));
+    }
+    if let Some(path) = &discovered.driver_path {
+        return Ok(DriverSource::Explicit(path.clone()));
+    }
+    select_driver_source(lookup)
+}
+
+fn resolve_driver(toolchain: &str, discovered: &crate::init::DiscoveredDriverEnv) -> Result<ManagedPath, String> {
+    match select_driver_source_with_discovered(&process_env, discovered)? {
         DriverSource::Explicit(path) => Ok(ManagedPath::explicit(path)),
         DriverSource::Bootstrap { rev } => bootstrap_driver(&rev, toolchain),
     }
@@ -2430,11 +2462,14 @@ fn main() {
     Ok(ManagedPath::generated(driver_path.to_string_lossy().into_owned(), tempdir))
 }
 
-fn resolve_lint_lib(toolchain: &str) -> Result<ManagedPath, String> {
-    match select_runner_env(LINT_LIB_ENV, &process_env)? {
-        Some(path) => Ok(ManagedPath::explicit(path)),
-        None => build_lint_lib(toolchain),
+fn resolve_lint_lib(toolchain: &str, discovered: &crate::init::DiscoveredDriverEnv) -> Result<ManagedPath, String> {
+    if let Some(path) = select_runner_env(LINT_LIB_ENV, &process_env)? {
+        return Ok(ManagedPath::explicit(path));
     }
+    if let Some(path) = &discovered.lint_lib {
+        return Ok(ManagedPath::explicit(path.clone()));
+    }
+    build_lint_lib(toolchain)
 }
 
 fn build_lint_lib(toolchain: &str) -> Result<ManagedPath, String> {
@@ -2470,11 +2505,14 @@ fn build_lint_lib(toolchain: &str) -> Result<ManagedPath, String> {
     Ok(ManagedPath::generated(dylint_lib_path.to_string_lossy().into_owned(), tempdir))
 }
 
-fn resolve_toolchain() -> Result<String, String> {
-    match select_runner_env(TOOLCHAIN_ENV, &process_env)? {
-        Some(toolchain) => Ok(toolchain),
-        None => derive_embedded_toolchain(),
+fn resolve_toolchain(discovered: &crate::init::DiscoveredDriverEnv) -> Result<String, String> {
+    if let Some(toolchain) = select_runner_env(TOOLCHAIN_ENV, &process_env)? {
+        return Ok(toolchain);
     }
+    if let Some(toolchain) = &discovered.toolchain {
+        return Ok(toolchain.clone());
+    }
+    derive_embedded_toolchain()
 }
 
 fn derive_embedded_toolchain() -> Result<String, String> {
