@@ -96,6 +96,16 @@ pub struct SeamsArgs {
     /// Optional MIR / Charon LLBC JSON file (e.g. from `compiler-lab --emit-mir-manifest`)
     /// to feed `vein_core::extract::find_mir_equivalences`.
     pub mir_json: Option<PathBuf>,
+    /// Flag public struct fields and public function parameters whose identifier matches a
+    /// registered domain boundary name while typed as a raw string
+    /// (`octet.seams.raw_domain_string_field`).
+    pub ban_raw_domain_strings: bool,
+    /// Optional repeatable Kamacite domain-types codegen receipt JSON files
+    /// (`kamacite.domain-types-codegen.v1`) registering domain newtypes dynamically.
+    pub kamacite_receipts: Vec<PathBuf>,
+    /// Optional output path for a deterministic machine-applicable fix plan JSON
+    /// (`octet.seams.rustfix-plan.v1`).
+    pub emit_rustfix: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -653,7 +663,7 @@ Usage:
   cargo octet requirements verify --contract PATH --evidence PATH --decision PATH [--source-root PATH] [--artifact-base PATH] [--output-format human|json]
   cargo octet requirements freshness --contract PATH --index PATH [--output-format human|json]
   cargo octet roadmap <artifact|capsule|ability|pointer|session|pure-cache> ...
-  cargo octet seams [PATHS...] [--output-format human|json|sarif] [--min-tokens N] [--include-tests] [--include-same-repo|--cross-repo-only] [--fleet-index PATH] [--algo-equiv] [--semantic-drift] [--rust-nickel-drift] [--ban-raw-domain-validators] [--mir-json PATH] [--diff-base REV] [--fail-on-seams]
+  cargo octet seams [PATHS...] [--output-format human|json|sarif] [--min-tokens N] [--include-tests] [--include-same-repo|--cross-repo-only] [--fleet-index PATH] [--algo-equiv] [--semantic-drift] [--rust-nickel-drift] [--ban-raw-domain-validators] [--ban-raw-domain-strings] [--kamacite-receipt PATH] [--emit-rustfix PATH] [--mir-json PATH] [--diff-base REV] [--fail-on-seams]
   cargo octet transcript <PATH>
   cargo octet --version
 
@@ -839,9 +849,9 @@ Actions:
 
 const SEAMS_HELP: &str = "cargo octet seams [PATHS...]
 
-Options: --output-format human|json|sarif, --min-tokens N, --include-tests, --include-same-repo, --cross-repo-only, --fleet-index PATH, --algo-equiv, --semantic-drift, --rust-nickel-drift, --ban-raw-domain-validators, --mir-json PATH, --diff-base REV, --fail-on-seams.
+Options: --output-format human|json|sarif, --min-tokens N, --include-tests, --include-same-repo, --cross-repo-only, --fleet-index PATH, --algo-equiv, --semantic-drift, --rust-nickel-drift, --ban-raw-domain-validators, --ban-raw-domain-strings, --kamacite-receipt PATH, --emit-rustfix PATH, --mir-json PATH, --diff-base REV, --fail-on-seams.
 
-Finds duplicated Rust code seams with vein-core: exact normalized-AST clones (vein/exact-clone), clones differing only in literal values (vein/literal-clone), near clones (vein/near-clone), struct/enum/trait declarations with identical structural shapes (vein/type-shape-clone), when --fleet-index PATH is given, duplicates of owned fleet leaf-crate helpers (vein/fleet-leaf-duplicate) with 1-line delegation suggestions, when --algo-equiv is given, non-syntactic algorithmically equivalent pure Rust functions via bounded e-graph saturation (vein/algo-equiv), when --semantic-drift is given, same-domain pure Rust functions that semantically diverge from their canonical family (vein/semantic-drift), when --rust-nickel-drift is given, domain-aligned Nickel contract predicates (.ncl) that may semantically diverge from paired pure Rust validators (vein/rust-nickel-drift), when --ban-raw-domain-validators is given (or when --fleet-index registers canonical domain validators), ad-hoc `&str -> bool` functions re-implementing or weakening canonical domain validators (octet.seams.raw_domain_validator) with structured quick-fix spans, and when --mir-json PATH is given, MIR-level cross-crate equivalences via vein-core's MIR bridge (vein/mir-equiv). Each PATH is one repository or crate directory (default `.`). One path compares units within it (--include-same-repo); two or more compare only across paths (--cross-repo-only). Either flag overrides that default.
+Finds duplicated Rust code seams with vein-core: exact normalized-AST clones (vein/exact-clone), clones differing only in literal values (vein/literal-clone), near clones (vein/near-clone), struct/enum/trait declarations with identical structural shapes (vein/type-shape-clone), when --fleet-index PATH is given, duplicates of owned fleet leaf-crate helpers (vein/fleet-leaf-duplicate) with 1-line delegation suggestions, when --algo-equiv is given, non-syntactic algorithmically equivalent pure Rust functions via bounded e-graph saturation (vein/algo-equiv), when --semantic-drift is given, same-domain pure Rust functions that semantically diverge from their canonical family (vein/semantic-drift), when --rust-nickel-drift is given, domain-aligned Nickel contract predicates (.ncl) that may semantically diverge from paired pure Rust validators (vein/rust-nickel-drift), when --ban-raw-domain-validators is given (or when --fleet-index registers canonical domain validators), ad-hoc `&str -> bool` functions re-implementing or weakening canonical domain validators (octet.seams.raw_domain_validator) with structured quick-fix spans, when --ban-raw-domain-strings or --kamacite-receipt PATH is given, public struct fields and public function parameters using raw string types for registered domain boundary names (octet.seams.raw_domain_string_field) with exact UTF-8 byte-span quick fixes (and optional --emit-rustfix PATH deterministic fix plan), and when --mir-json PATH is given, MIR-level cross-crate equivalences via vein-core's MIR bridge (vein/mir-equiv). Each PATH is one repository or crate directory (default `.`). One path compares units within it (--include-same-repo); two or more compare only across paths (--cross-repo-only). Either flag overrides that default.
 
 The walk reads `.rs` files (plus `.ncl` files when --rust-nickel-drift is enabled) in sorted order and skips hidden entries (including `.git`), symlinks, `target`, `vendor`, `node_modules`, `result`, and `result-*` directories, and, without --include-tests, `tests`, `benches`, `examples`, and `fixtures` directories plus `#[cfg(test)]` code. Files larger than 2 MiB or not UTF-8 are skipped and listed; more than 20000 source files in total or 64 directory levels below a path fail closed. --min-tokens sets the minimum normalized tokens per code unit (vein default 45). Human and JSON output list one diagnostic per clone side; SARIF output is the vein SARIF 2.1.0 log. --fail-on-seams exits 1 when any seam is found.
 
@@ -3420,6 +3430,9 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
     let mut diff_base: Option<String> = None;
     let mut ban_raw_domain_validators = false;
     let mut mir_json: Option<PathBuf> = None;
+    let mut ban_raw_domain_strings = false;
+    let mut kamacite_receipts: Vec<PathBuf> = Vec::new();
+    let mut emit_rustfix: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -3449,6 +3462,23 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
             "--rust-nickel-drift" if inline_value.is_none() && !rust_nickel_drift => rust_nickel_drift = true,
             "--ban-raw-domain-validators" if inline_value.is_none() && !ban_raw_domain_validators => {
                 ban_raw_domain_validators = true;
+            }
+            "--ban-raw-domain-strings" if inline_value.is_none() && !ban_raw_domain_strings => {
+                ban_raw_domain_strings = true;
+            }
+            "--kamacite-receipt" => {
+                let value = take_value()?;
+                if value.is_empty() {
+                    return Err("`--kamacite-receipt` expects a non-empty file path".to_owned());
+                }
+                kamacite_receipts.push(PathBuf::from(value));
+            }
+            "--emit-rustfix" if emit_rustfix.is_none() => {
+                let value = take_value()?;
+                if value.is_empty() {
+                    return Err("`--emit-rustfix` expects a non-empty file path".to_owned());
+                }
+                emit_rustfix = Some(PathBuf::from(value));
             }
             "--fleet-index" if fleet_index.is_none() => {
                 let value = take_value()?;
@@ -3486,7 +3516,7 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
                 };
                 cross_repo = Some((flag, policy));
             }
-            "--output-format" | "--min-tokens" | "--fleet-index" | "--mir-json" | "--diff-base" => {
+            "--output-format" | "--min-tokens" | "--fleet-index" | "--mir-json" | "--diff-base" | "--emit-rustfix" => {
                 return Err(format!("`{flag}` may be provided only once"));
             }
             "--include-tests"
@@ -3495,6 +3525,7 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
             | "--semantic-drift"
             | "--rust-nickel-drift"
             | "--ban-raw-domain-validators"
+            | "--ban-raw-domain-strings"
                 if inline_value.is_none() =>
             {
                 return Err(format!("`{flag}` may be provided only once"));
@@ -3521,6 +3552,9 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
         diff_base,
         ban_raw_domain_validators,
         mir_json,
+        ban_raw_domain_strings,
+        kamacite_receipts,
+        emit_rustfix,
     })
 }
 
@@ -4748,6 +4782,9 @@ mod tests {
         assert_eq!(args.diff_base, None);
         assert!(!args.ban_raw_domain_validators);
         assert_eq!(args.mir_json, None);
+        assert!(!args.ban_raw_domain_strings);
+        assert!(args.kamacite_receipts.is_empty());
+        assert_eq!(args.emit_rustfix, None);
     }
 
     #[test]
@@ -4766,6 +4803,12 @@ mod tests {
             "--semantic-drift",
             "--rust-nickel-drift",
             "--ban-raw-domain-validators",
+            "--ban-raw-domain-strings",
+            "--kamacite-receipt",
+            "receipt-a.json",
+            "--kamacite-receipt=receipt-b.json",
+            "--emit-rustfix",
+            "fixes.json",
             "--mir-json",
             "mir-manifest.json",
             "--diff-base",
@@ -4784,6 +4827,12 @@ mod tests {
         assert!(args.semantic_drift);
         assert!(args.rust_nickel_drift);
         assert!(args.ban_raw_domain_validators);
+        assert!(args.ban_raw_domain_strings);
+        assert_eq!(
+            args.kamacite_receipts,
+            vec![Path::new("receipt-a.json").to_path_buf(), Path::new("receipt-b.json").to_path_buf()]
+        );
+        assert_eq!(args.emit_rustfix, Some(Path::new("fixes.json").to_path_buf()));
         assert_eq!(args.mir_json, Some(Path::new("mir-manifest.json").to_path_buf()));
         assert_eq!(args.diff_base.as_deref(), Some("origin/main"));
         assert!(args.fail_on_seams);
@@ -4793,6 +4842,8 @@ mod tests {
             "--min-tokens=12",
             "--cross-repo-only",
             "--fleet-index=custom/index.json",
+            "--kamacite-receipt=custom/receipt.json",
+            "--emit-rustfix=custom/rustfix.json",
             "--mir-json=custom/mir.json",
             "--diff-base=HEAD~1",
             "x",
@@ -4802,11 +4853,14 @@ mod tests {
         assert_eq!(args.min_tokens, Some(12));
         assert_eq!(args.cross_repo, Some(vein_core::CrossRepoPolicy::CrossRepoOnly));
         assert_eq!(args.fleet_index, Some(Path::new("custom/index.json").to_path_buf()));
+        assert_eq!(args.kamacite_receipts, vec![Path::new("custom/receipt.json").to_path_buf()]);
+        assert_eq!(args.emit_rustfix, Some(Path::new("custom/rustfix.json").to_path_buf()));
         assert_eq!(args.mir_json, Some(Path::new("custom/mir.json").to_path_buf()));
         assert!(!args.algo_equiv);
         assert!(!args.semantic_drift);
         assert!(!args.rust_nickel_drift);
         assert!(!args.ban_raw_domain_validators);
+        assert!(!args.ban_raw_domain_strings);
         assert_eq!(args.diff_base.as_deref(), Some("HEAD~1"));
         assert_eq!(args.paths, vec![Path::new("x").to_path_buf()]);
     }
@@ -4841,12 +4895,28 @@ mod tests {
                 &["--ban-raw-domain-validators", "--ban-raw-domain-validators"][..],
                 "`--ban-raw-domain-validators` may be provided only once",
             ),
+            (
+                &["--ban-raw-domain-strings", "--ban-raw-domain-strings"][..],
+                "`--ban-raw-domain-strings` may be provided only once",
+            ),
+            (&["--kamacite-receipt"][..], "missing value after `--kamacite-receipt`"),
+            (&["--kamacite-receipt="][..], "`--kamacite-receipt` expects a non-empty file path"),
+            (&["--emit-rustfix"][..], "missing value after `--emit-rustfix`"),
+            (&["--emit-rustfix="][..], "`--emit-rustfix` expects a non-empty file path"),
+            (
+                &["--emit-rustfix=a.json", "--emit-rustfix=b.json"][..],
+                "`--emit-rustfix` may be provided only once",
+            ),
             (&["--algo-equiv=yes"][..], "unsupported seams argument `--algo-equiv=yes`"),
             (&["--semantic-drift=yes"][..], "unsupported seams argument `--semantic-drift=yes`"),
             (&["--rust-nickel-drift=yes"][..], "unsupported seams argument `--rust-nickel-drift=yes`"),
             (
                 &["--ban-raw-domain-validators=yes"][..],
                 "unsupported seams argument `--ban-raw-domain-validators=yes`",
+            ),
+            (
+                &["--ban-raw-domain-strings=yes"][..],
+                "unsupported seams argument `--ban-raw-domain-strings=yes`",
             ),
             (&["--output-format=json", "--output-format=json"][..], "`--output-format` may be provided only once"),
             (&["--include-tests=yes"][..], "unsupported seams argument `--include-tests=yes`"),
@@ -4875,6 +4945,9 @@ mod tests {
             "--semantic-drift",
             "--rust-nickel-drift",
             "--ban-raw-domain-validators",
+            "--ban-raw-domain-strings",
+            "--kamacite-receipt PATH",
+            "--emit-rustfix PATH",
             "--mir-json PATH",
             "--diff-base REV",
             "--fail-on-seams",

@@ -1006,3 +1006,258 @@ fn cli_seams_mir_json_passthrough_detects_mir_level_equivalence_and_fails_closed
         String::from_utf8_lossy(&err_out.stderr),
     );
 }
+
+#[test]
+fn cli_seams_ban_raw_domain_strings_kamacite_receipt_rustfix_and_sarif() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("boundary-app");
+    let original_source = r#"use std::borrow::Cow;
+
+pub struct Envelope {
+    pub blake3_hex: String,
+    pub tenant_slug: Option<String>,
+    pub repo_slug: Cow<'static, str>,
+    pub label: String,
+    pub stable_id: StableId,
+}
+
+pub fn verify(b3_digest: &str, commit_sha: &str) -> bool {
+    !b3_digest.is_empty() && !commit_sha.is_empty()
+}
+
+fn private_check(blake3_hex: &str) -> bool {
+    !blake3_hex.is_empty()
+}
+"#;
+    write_source(&repo, "src/lib.rs", original_source);
+
+    let receipt_path = temp.path().join("kamacite-receipt.json");
+    fs::write(
+        &receipt_path,
+        serde_json::json!({
+            "passed": true,
+            "receipt": {
+                "schema_version": "kamacite.domain-types-codegen.v1",
+                "crate_name": "onix-domain-types",
+                "contracts": [
+                    {
+                        "type_name": "TenantSlug",
+                        "binding_name": "TenantSlugContract",
+                        "source_path": "schemas/tenant.ncl",
+                        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .expect("write kamacite receipt");
+
+    let rustfix_path = temp.path().join("rustfix-plan.json");
+
+    // 1. JSON output + --emit-rustfix
+    let json_out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--ban-raw-domain-strings",
+            "--kamacite-receipt",
+            receipt_path.to_str().expect("utf8 receipt path"),
+            "--emit-rustfix",
+            rustfix_path.to_str().expect("utf8 rustfix path"),
+            "--output-format",
+            "json",
+            "--fail-on-seams",
+        ])
+        .arg(&repo)
+        .output()
+        .expect("run ban-raw-domain-strings json");
+    assert_eq!(
+        json_out.status.code(),
+        Some(1),
+        "ban-raw-domain-strings should exit 1; stdout={} stderr={}",
+        String::from_utf8_lossy(&json_out.stdout),
+        String::from_utf8_lossy(&json_out.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("parse JSON");
+    assert_eq!(
+        report["rule_counts"]["octet.seams.raw_domain_string_field"], 5,
+        "{report:#}"
+    );
+    let diagnostics = report["diagnostics"].as_array().expect("diagnostics");
+    assert_eq!(diagnostics.len(), 5, "{report:#}");
+    assert!(
+        diagnostics.iter().all(|d| d["symbol"] != "Envelope::label"
+            && d["symbol"] != "Envelope::stable_id"
+            && d["symbol"] != "private_check::blake3_hex"),
+        "unexpected non-boundary or private finding: {report:#}"
+    );
+
+    // 2. SARIF 2.1.0 output includes properties.suggested_fix AND fixes[] with exact byte/line regions.
+    let sarif_out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--ban-raw-domain-strings",
+            "--kamacite-receipt",
+            receipt_path.to_str().expect("utf8 receipt path"),
+            "--output-format",
+            "sarif",
+            "--fail-on-seams",
+        ])
+        .arg(&repo)
+        .output()
+        .expect("run ban-raw-domain-strings sarif");
+    assert_eq!(sarif_out.status.code(), Some(1));
+    let sarif: serde_json::Value = serde_json::from_slice(&sarif_out.stdout).expect("parse SARIF");
+    assert_eq!(sarif["version"], "2.1.0");
+    let boundary_results: Vec<&serde_json::Value> = sarif["runs"][0]["results"]
+        .as_array()
+        .expect("SARIF results")
+        .iter()
+        .filter(|result| result["ruleId"] == "octet.seams.raw_domain_string_field")
+        .collect();
+    assert_eq!(boundary_results.len(), 5, "{sarif:#}");
+    let first_sarif = boundary_results[0];
+    assert_eq!(
+        first_sarif["properties"]["suggested_fix"]["replacement_type"],
+        "Blake3Hex"
+    );
+    assert!(first_sarif["properties"]["suggested_fix"]["byte_start"].as_u64().is_some());
+    assert!(first_sarif["properties"]["suggested_fix"]["byte_end"].as_u64().is_some());
+    assert_eq!(
+        first_sarif["fixes"][0]["artifactChanges"][0]["replacements"][0]["insertedContent"]["text"],
+        "Blake3Hex"
+    );
+    assert!(
+        first_sarif["fixes"][0]["artifactChanges"][0]["replacements"][0]["deletedRegion"]["byteOffset"]
+            .as_u64()
+            .is_some()
+    );
+
+    // 3. Apply the emitted rustfix plan mechanically and verify re-running seams exits 0.
+    let plan: serde_json::Value =
+        serde_json::from_slice(&fs::read(&rustfix_path).expect("read rustfix plan")).expect("parse rustfix plan");
+    assert_eq!(plan["schema"], "octet.seams.rustfix-plan.v1");
+    let replacements = plan["replacements"].as_array().expect("replacements");
+    assert_eq!(replacements.len(), 5, "{plan:#}");
+    let mut patched = original_source.to_owned();
+    for rep in replacements.iter().rev() {
+        assert_eq!(rep["rule_id"], "octet.seams.raw_domain_string_field");
+        assert_eq!(rep["path"], "src/lib.rs");
+        let start = rep["byte_start"].as_u64().expect("byte_start") as usize;
+        let end = rep["byte_end"].as_u64().expect("byte_end") as usize;
+        let replacement = rep["replacement"].as_str().expect("replacement");
+        patched.replace_range(start..end, replacement);
+    }
+    write_source(&repo, "src/lib.rs", &patched);
+
+    let after_fix = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--ban-raw-domain-strings",
+            "--kamacite-receipt",
+            receipt_path.to_str().expect("utf8 receipt path"),
+            "--output-format",
+            "json",
+            "--fail-on-seams",
+        ])
+        .arg(&repo)
+        .output()
+        .expect("run seams after rustfix");
+    assert!(
+        after_fix.status.success(),
+        "after applying rustfix plan, seams should exit 0; stdout={} stderr={}",
+        String::from_utf8_lossy(&after_fix.stdout),
+        String::from_utf8_lossy(&after_fix.stderr),
+    );
+    let after_report: serde_json::Value = serde_json::from_slice(&after_fix.stdout).expect("parse post-fix JSON");
+    assert!(after_report["diagnostics"].as_array().expect("diagnostics").is_empty());
+
+    // 4. Invalid Kamacite receipt fails closed.
+    let bad_receipt = temp.path().join("bad-kamacite-receipt.json");
+    fs::write(&bad_receipt, r#"{"schema_version": "unknown.v0", "contracts": []}"#).expect("write bad receipt");
+    let err_out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--kamacite-receipt",
+            bad_receipt.to_str().expect("utf8"),
+        ])
+        .arg(&repo)
+        .output()
+        .expect("run invalid kamacite receipt");
+    assert!(
+        !err_out.status.success(),
+        "invalid kamacite receipt must fail closed; stdout={} stderr={}",
+        String::from_utf8_lossy(&err_out.stdout),
+        String::from_utf8_lossy(&err_out.stderr),
+    );
+}
+
+#[test]
+fn cli_seams_skips_generated_domain_types_files() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let crate_a = temp.path().join("service-a");
+    let crate_b = temp.path().join("service-b");
+    let generated_domain_types = r#"//! Generated by kamacite-validate (`kamacite.domain-types-codegen.v1`). Do not edit by hand.
+pub struct RawMirror {
+    pub blake3_hex: String,
+}
+
+pub fn is_blake3_hex(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 64 {
+        return false;
+    }
+    bytes.iter().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#;
+    write_source(&crate_a, "src/domain_types.rs", generated_domain_types);
+    write_source(&crate_b, "src/domain_types.rs", generated_domain_types);
+    write_source(
+        &crate_a,
+        "src/auto.rs",
+        "// @generated\npub fn dup(x: u32) -> u32 { let y = x + 1; let z = y * 2; z + x }\n",
+    );
+    write_source(
+        &crate_b,
+        "src/auto.rs",
+        "// @generated\npub fn dup(x: u32) -> u32 { let y = x + 1; let z = y * 2; z + x }\n",
+    );
+    write_source(&crate_a, "src/lib.rs", "pub fn a_only() -> u32 { 1 }\n");
+    write_source(&crate_b, "src/lib.rs", "pub fn b_only() -> u32 { 2 }\n");
+
+    let out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--min-tokens",
+            "10",
+            "--ban-raw-domain-validators",
+            "--ban-raw-domain-strings",
+            "--output-format",
+            "json",
+            "--fail-on-seams",
+        ])
+        .arg(&crate_a)
+        .arg(&crate_b)
+        .output()
+        .expect("run seams with generated files");
+    assert!(
+        out.status.success(),
+        "generated files should produce 0 findings; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse JSON");
+    assert_eq!(report["files_scanned"], 2, "{report:#}");
+    assert!(report["diagnostics"].as_array().expect("diagnostics").is_empty(), "{report:#}");
+    let skipped = report["skipped"].as_array().expect("skipped");
+    assert_eq!(skipped.len(), 4, "{report:#}");
+    assert!(
+        skipped.iter().all(|entry| entry["reason"] == "generated source file"),
+        "{report:#}"
+    );
+}
