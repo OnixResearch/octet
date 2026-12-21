@@ -3468,6 +3468,7 @@
           slotcar = octet;
           tigerstyle = octet;
           cargo-octet = cargoOctet;
+          cargo-octet-guard = cargoOctetUnwrapped;
           cargo-llvm-cov-provider = pkgs.cargo-llvm-cov;
           cargo-mutants-provider = pkgs.cargo-mutants;
           mirai-source-provider = miraiSourceProvider;
@@ -3503,6 +3504,10 @@
         apps = {
           cargo-octet = flake-utils.lib.mkApp {
             drv = cargoOctet;
+            exePath = "/bin/cargo-octet";
+          };
+          cargo-octet-guard = flake-utils.lib.mkApp {
+            drv = cargoOctetUnwrapped;
             exePath = "/bin/cargo-octet";
           };
 

@@ -3,22 +3,27 @@
 //! Runs zero `rustc`, zero `nightly`, and zero `dylint-driver` for instant local and
 //! `PreToolUse` enforcement on `.rs` and `.ncl` files.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::visit::{self, Visit};
-use vein_core::nickel_drift::{
-    find_nickel_contract_drifts, plan_nickel_regex_repair, validate_nickel_syntax,
-};
+use syn::visit::Visit;
+use syn::visit::{self};
+use vein_core::nickel_drift::find_nickel_contract_drifts;
+use vein_core::nickel_drift::plan_nickel_regex_repair;
+use vein_core::nickel_drift::validate_nickel_syntax;
 use vein_core::semantic_drift::DriftRelation;
 
 pub const GUARD_SCHEMA_VERSION: &str = "octet.guard.v1";
+pub const GUARD_BATCH_SCHEMA_VERSION: &str = "octet.guard.batch.v1";
 
 pub const RULE_NO_UNWRAP: &str = "octet.guard.no_unwrap";
 pub const RULE_NO_EXPECT: &str = "octet.guard.no_expect";
@@ -67,19 +72,22 @@ let StableId = std.contract.from_predicate (fun s => std.string.is_match "^[a-z0
 {}
 "#;
 
-pub const HELP_TEXT: &str = "Tier-0 pure-syn single-file guard (<10ms, zero rustc/dylint)
+pub const HELP_TEXT: &str = "Tier-0 pure-syn guard (<10ms, zero rustc/dylint)
 
 Usage:
-  cargo octet guard <FILE> [--stdin] [--pure-core] [--kamacite-receipt PATH]... [--quantity-receipt PATH]... [--daemon-socket PATH] [--fix] [--fail-on-findings] [--output-format human|json]
+  cargo octet guard [PATHS...] [--changed-only] [--diff-base REV] [--stdin] [--pure-core] [--kamacite-receipt PATH]... [--quantity-receipt PATH]... [--daemon-socket PATH] [--fix] [--fail-on-findings] [--fail-on-errors] [--output-format human|json]
 
 Options:
-  --stdin                     Read source from stdin using <FILE> as logical path (rejects --fix)
+  --changed-only              Scan git-changed and untracked .rs/.ncl/.nssa files (defaults --diff-base to HEAD)
+  --diff-base REV             Base git revision for --changed-only (default: HEAD)
+  --stdin                     Read source from stdin using single <FILE> as logical path (rejects --fix/--changed-only)
   --pure-core                 Enable FCIS pure-core I/O and ambient-clock checks (auto for *-core/)
   --kamacite-receipt PATH     Register Kamacite domain newtypes from a receipt JSON (repeatable)
   --quantity-receipt PATH     Register Kamacite quantity newtypes from a quantities receipt JSON (repeatable)
   --daemon-socket PATH        Forward request to a resident `cargo octet daemon` Unix socket (falls back locally if unreachable)
   --fix                       Atomically apply deterministic suggested fixes after syntax validation
-  --fail-on-findings          Exit 1 when one or more findings are reported
+  --fail-on-findings          Exit 1 when one or more findings (errors or warnings) are reported
+  --fail-on-errors            Exit 1 when one or more error-severity findings are reported
   --output-format human|json  Output format (default: human)
 ";
 
@@ -91,7 +99,9 @@ pub enum GuardOutputFormat {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardArgs {
-    pub file: PathBuf,
+    pub files: Vec<PathBuf>,
+    pub changed_only: bool,
+    pub diff_base: Option<String>,
     pub stdin: bool,
     pub pure_core: bool,
     pub kamacite_receipts: Vec<PathBuf>,
@@ -99,7 +109,19 @@ pub struct GuardArgs {
     pub daemon_socket: Option<PathBuf>,
     pub fix: bool,
     pub fail_on_findings: bool,
+    pub fail_on_errors: bool,
     pub output_format: GuardOutputFormat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardBatchReport {
+    pub schema: String,
+    pub files_scanned: usize,
+    pub elapsed_ms: u64,
+    pub finding_count: usize,
+    pub error_count: usize,
+    pub applied_fixes: usize,
+    pub files: Vec<GuardReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,7 +161,9 @@ pub struct GuardReport {
 }
 
 pub fn parse_cli(args: &[String]) -> Result<GuardArgs, String> {
-    let mut file: Option<PathBuf> = None;
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut changed_only = false;
+    let mut diff_base: Option<String> = None;
     let mut stdin = false;
     let mut pure_core = false;
     let mut kamacite_receipts: Vec<PathBuf> = Vec::new();
@@ -147,6 +171,7 @@ pub fn parse_cli(args: &[String]) -> Result<GuardArgs, String> {
     let mut daemon_socket: Option<PathBuf> = None;
     let mut fix = false;
     let mut fail_on_findings = false;
+    let mut fail_on_errors = false;
     let mut output_format: Option<GuardOutputFormat> = None;
 
     let mut index = 0usize;
@@ -158,17 +183,29 @@ pub fn parse_cli(args: &[String]) -> Result<GuardArgs, String> {
                 return Ok(value);
             }
             index += 1;
-            args.get(index)
-                .map(String::as_str)
-                .ok_or_else(|| format!("missing value after `{flag}`"))
+            args.get(index).map(String::as_str).ok_or_else(|| format!("missing value after `{flag}`"))
         };
 
         match flag {
+            "--changed-only" if inline_value.is_none() && !changed_only => changed_only = true,
+            "--diff-base" if diff_base.is_none() => {
+                let value = take_value()?;
+                if value.is_empty() {
+                    return Err("`--diff-base` expects a non-empty git revision".to_owned());
+                }
+                diff_base = Some(value.to_owned());
+            }
+            "--diff-base" => {
+                return Err("`--diff-base` may be provided only once".to_owned());
+            }
             "--stdin" if inline_value.is_none() && !stdin => stdin = true,
             "--pure-core" if inline_value.is_none() && !pure_core => pure_core = true,
             "--fix" if inline_value.is_none() && !fix => fix = true,
             "--fail-on-findings" if inline_value.is_none() && !fail_on_findings => {
                 fail_on_findings = true;
+            }
+            "--fail-on-errors" if inline_value.is_none() && !fail_on_errors => {
+                fail_on_errors = true;
             }
             "--kamacite-receipt" => {
                 let value = take_value()?;
@@ -206,7 +243,9 @@ pub fn parse_cli(args: &[String]) -> Result<GuardArgs, String> {
                     }
                 });
             }
-            "--stdin" | "--pure-core" | "--fix" | "--fail-on-findings" if inline_value.is_none() => {
+            "--changed-only" | "--stdin" | "--pure-core" | "--fix" | "--fail-on-findings" | "--fail-on-errors"
+                if inline_value.is_none() =>
+            {
                 return Err(format!("`{flag}` may be provided only once"));
             }
             "--output-format" => {
@@ -216,24 +255,35 @@ pub fn parse_cli(args: &[String]) -> Result<GuardArgs, String> {
                 return Err(format!("unsupported guard argument `{arg}`"));
             }
             positional => {
-                if file.is_some() {
-                    return Err(format!(
-                        "guard accepts exactly one `<FILE>` argument; unexpected extra path `{positional}`"
-                    ));
-                }
-                file = Some(PathBuf::from(positional));
+                files.push(PathBuf::from(positional));
             }
         }
         index += 1;
     }
 
-    let file = file.ok_or_else(|| "missing required `<FILE>` argument for `cargo octet guard`".to_owned())?;
+    if diff_base.is_some() && !changed_only {
+        return Err("`--diff-base` requires `--changed-only`".to_owned());
+    }
     if stdin && fix {
         return Err("`--stdin` and `--fix` cannot be used together: stdin cannot be rewritten in place".to_owned());
     }
+    if stdin && changed_only {
+        return Err("`--stdin` and `--changed-only` cannot be used together".to_owned());
+    }
+    if stdin && files.len() != 1 {
+        return Err("`--stdin` requires exactly one `<FILE>` logical path argument".to_owned());
+    }
+    if changed_only && files.len() > 1 {
+        return Err("`--changed-only` accepts at most one repository root path".to_owned());
+    }
+    if !changed_only && files.is_empty() {
+        return Err("missing required `<PATH>` argument (or `--changed-only`) for `cargo octet guard`".to_owned());
+    }
 
     Ok(GuardArgs {
-        file,
+        files,
+        changed_only,
+        diff_base,
         stdin,
         pure_core,
         kamacite_receipts,
@@ -241,7 +291,178 @@ pub fn parse_cli(args: &[String]) -> Result<GuardArgs, String> {
         daemon_socket,
         fix,
         fail_on_findings,
+        fail_on_errors,
         output_format: output_format.unwrap_or(GuardOutputFormat::Human),
+    })
+}
+
+const GUARD_SKIPPED_DIRS: &[&str] = &[
+    ".git",
+    ".direnv",
+    ".lake",
+    ".mneme-loop",
+    "target",
+    "vendor",
+    "node_modules",
+];
+
+fn is_supported_guard_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "rs" | "ncl" | "nssa"))
+}
+
+fn collect_directory_targets(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries =
+            std::fs::read_dir(&dir).map_err(|error| format!("read guard directory `{}`: {error}", dir.display()))?;
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("read entry in `{}`: {error}", dir.display()))?;
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(|error| format!("stat `{}`: {error}", path.display()))?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                let skip = entry.file_name().to_str().is_some_and(|name| GUARD_SKIPPED_DIRS.contains(&name));
+                if !skip {
+                    children.push(path);
+                }
+            } else if file_type.is_file() && is_supported_guard_extension(&path) {
+                out.push(path);
+            }
+        }
+        children.sort();
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    Ok(())
+}
+
+fn collect_changed_git_targets(repo_root: &Path, diff_base: &str) -> Result<Vec<PathBuf>, String> {
+    let verify = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", "--quiet"])
+        .arg(diff_base)
+        .output()
+        .map_err(|error| format!("invoke git rev-parse in `{}`: {error}", repo_root.display()))?;
+    if !verify.status.success() {
+        return Err(format!(
+            "`--changed-only` failed: `{}` is not a git repository or revision `{diff_base}` does not exist",
+            repo_root.display()
+        ));
+    }
+
+    let diff_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["diff", "--name-only", "--diff-filter=ACMR", diff_base])
+        .output()
+        .map_err(|error| format!("invoke git diff in `{}`: {error}", repo_root.display()))?;
+    if !diff_out.status.success() {
+        let stderr = String::from_utf8_lossy(&diff_out.stderr);
+        return Err(format!("git diff `{diff_base}` failed: {}", stderr.trim()));
+    }
+
+    let untracked_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .output()
+        .map_err(|error| format!("invoke git ls-files in `{}`: {error}", repo_root.display()))?;
+    if !untracked_out.status.success() {
+        let stderr = String::from_utf8_lossy(&untracked_out.stderr);
+        return Err(format!("git ls-files failed: {}", stderr.trim()));
+    }
+
+    let mut unique: BTreeSet<PathBuf> = BTreeSet::new();
+    for raw in [diff_out.stdout, untracked_out.stdout] {
+        let text = String::from_utf8_lossy(&raw);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let rel = PathBuf::from(trimmed);
+            if !is_supported_guard_extension(&rel) {
+                continue;
+            }
+            let full = if repo_root == Path::new(".") {
+                rel
+            } else {
+                repo_root.join(rel)
+            };
+            if full.is_file() {
+                unique.insert(full);
+            }
+        }
+    }
+    Ok(unique.into_iter().collect())
+}
+
+fn guard_one_file(
+    file: &Path,
+    args: &GuardArgs,
+    domain_registry: &[RegisteredDomainType],
+    quantity_receipts: &[QuantityReceipt],
+) -> Result<GuardReport, String> {
+    let started = Instant::now();
+    let source = if args.stdin {
+        read_bounded_stdin()?
+    } else {
+        read_bounded_file(file, MAX_SOURCE_BYTES, "guard target")?
+    };
+
+    let extension = file.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
+
+    let pure_core = args.pure_core || path_is_pure_core(file);
+
+    let mut findings = if let Some(ref socket_path) = args.daemon_socket
+        && args.kamacite_receipts.is_empty()
+        && args.quantity_receipts.is_empty()
+        && let Some(remote_report) = crate::daemon::try_guard_via_daemon_socket(
+            socket_path,
+            file,
+            &source,
+            if args.pure_core { Some(true) } else { None },
+        ) {
+        remote_report.findings
+    } else if vein_core::is_generated_source(&source) {
+        Vec::new()
+    } else {
+        match extension.as_deref() {
+            Some("rs") => {
+                analyze_rust_source_with_context(file, &source, pure_core, domain_registry, quantity_receipts, &[])?
+            }
+            Some("ncl") => {
+                let siblings = load_sibling_nickel_sources(file);
+                analyze_nickel_source_with_context(file, &source, &siblings, quantity_receipts, &[])
+            }
+            Some("nssa") => analyze_nssa_source(file, &source, &[]),
+            _ => Vec::new(),
+        }
+    };
+
+    sort_findings(&mut findings);
+
+    let applied_fixes = if args.fix && !findings.is_empty() {
+        apply_fixes_atomically(file, extension.as_deref(), &source, &findings)?
+    } else {
+        0
+    };
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(GuardReport {
+        schema: GUARD_SCHEMA_VERSION.to_owned(),
+        file: file.display().to_string(),
+        elapsed_ms,
+        finding_count: findings.len(),
+        applied_fixes,
+        findings,
     })
 }
 
@@ -249,89 +470,92 @@ pub(crate) fn run(args: &GuardArgs) -> Result<i32, String> {
     if args.stdin && args.fix {
         return Err("`--stdin` and `--fix` cannot be used together: stdin cannot be rewritten in place".to_owned());
     }
-    let started = Instant::now();
-    let source = if args.stdin {
-        read_bounded_stdin()?
-    } else {
-        read_bounded_file(&args.file, MAX_SOURCE_BYTES, "guard target")?
-    };
 
-    let extension = args
-        .file
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase);
+    let kamacite_types = load_kamacite_receipts(&args.kamacite_receipts)?;
+    let domain_registry = build_domain_type_registry(&kamacite_types);
+    let quantity_receipts = load_quantity_receipts(&args.quantity_receipts)?;
 
-    let pure_core = args.pure_core || path_is_pure_core(&args.file);
+    let is_single_file_mode = !args.changed_only && args.files.len() == 1 && (args.stdin || !args.files[0].is_dir());
 
-    let mut findings = if let Some(ref socket_path) = args.daemon_socket
-        && args.kamacite_receipts.is_empty()
-        && args.quantity_receipts.is_empty()
-        && let Some(remote_report) = crate::daemon::try_guard_via_daemon_socket(
-            socket_path,
-            &args.file,
-            &source,
-            if args.pure_core { Some(true) } else { None },
-        )
-    {
-        remote_report.findings
-    } else {
-        let kamacite_types = load_kamacite_receipts(&args.kamacite_receipts)?;
-        let domain_registry = build_domain_type_registry(&kamacite_types);
-        let quantity_receipts = load_quantity_receipts(&args.quantity_receipts)?;
+    if is_single_file_mode {
+        let report = guard_one_file(&args.files[0], args, &domain_registry, &quantity_receipts)?;
+        let error_count = report.findings.iter().filter(|f| f.severity == "error").count();
 
-        if vein_core::is_generated_source(&source) {
-            Vec::new()
-        } else {
-            match extension.as_deref() {
-                Some("rs") => analyze_rust_source_with_context(
-                    &args.file,
-                    &source,
-                    pure_core,
-                    &domain_registry,
-                    &quantity_receipts,
-                    &[],
-                )?,
-                Some("ncl") => {
-                    let siblings = load_sibling_nickel_sources(&args.file);
-                    analyze_nickel_source_with_context(&args.file, &source, &siblings, &quantity_receipts, &[])
-                }
-                Some("nssa") => analyze_nssa_source(&args.file, &source, &[]),
-                _ => Vec::new(),
+        match args.output_format {
+            GuardOutputFormat::Json => {
+                let rendered = serde_json::to_string_pretty(&report)
+                    .map_err(|error| format!("serialize guard JSON report: {error}"))?;
+                println!("{rendered}");
+            }
+            GuardOutputFormat::Human => {
+                print!("{}", render_human_report(&report));
             }
         }
-    };
 
-    sort_findings(&mut findings);
+        if (args.fail_on_findings && report.finding_count > 0) || (args.fail_on_errors && error_count > 0) {
+            return Ok(1);
+        }
+        return Ok(0);
+    }
 
-    let applied_fixes = if args.fix && !findings.is_empty() {
-        apply_fixes_atomically(&args.file, extension.as_deref(), &source, &findings)?
+    let batch_started = Instant::now();
+    let targets = if args.changed_only {
+        let root = args.files.first().map_or_else(|| Path::new("."), PathBuf::as_path);
+        let diff_base = args.diff_base.as_deref().unwrap_or("HEAD");
+        collect_changed_git_targets(root, diff_base)?
     } else {
-        0
+        let mut collected: Vec<PathBuf> = Vec::new();
+        for target in &args.files {
+            if target.is_dir() {
+                collect_directory_targets(target, &mut collected)?;
+            } else {
+                collected.push(target.clone());
+            }
+        }
+        collected.sort();
+        collected.dedup();
+        collected
     };
 
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let report = GuardReport {
-        schema: GUARD_SCHEMA_VERSION.to_owned(),
-        file: args.file.display().to_string(),
+    let files_scanned = targets.len();
+    let mut finding_count = 0usize;
+    let mut error_count = 0usize;
+    let mut applied_fixes = 0usize;
+    let mut reports_with_findings: Vec<GuardReport> = Vec::new();
+
+    for target in &targets {
+        let report = guard_one_file(target, args, &domain_registry, &quantity_receipts)?;
+        finding_count += report.finding_count;
+        error_count += report.findings.iter().filter(|f| f.severity == "error").count();
+        applied_fixes += report.applied_fixes;
+        if report.finding_count > 0 || report.applied_fixes > 0 {
+            reports_with_findings.push(report);
+        }
+    }
+
+    let elapsed_ms = u64::try_from(batch_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let batch = GuardBatchReport {
+        schema: GUARD_BATCH_SCHEMA_VERSION.to_owned(),
+        files_scanned,
         elapsed_ms,
-        finding_count: findings.len(),
+        finding_count,
+        error_count,
         applied_fixes,
-        findings,
+        files: reports_with_findings,
     };
 
     match args.output_format {
         GuardOutputFormat::Json => {
-            let rendered = serde_json::to_string_pretty(&report)
-                .map_err(|error| format!("serialize guard JSON report: {error}"))?;
+            let rendered = serde_json::to_string_pretty(&batch)
+                .map_err(|error| format!("serialize guard batch JSON report: {error}"))?;
             println!("{rendered}");
         }
         GuardOutputFormat::Human => {
-            print!("{}", render_human_report(&report));
+            print!("{}", render_human_batch_report(&batch));
         }
     }
 
-    if args.fail_on_findings && report.finding_count > 0 {
+    if (args.fail_on_findings && batch.finding_count > 0) || (args.fail_on_errors && batch.error_count > 0) {
         Ok(1)
     } else {
         Ok(0)
@@ -341,25 +565,17 @@ pub(crate) fn run(args: &GuardArgs) -> Result<i32, String> {
 fn read_bounded_stdin() -> Result<String, String> {
     let mut buf = Vec::new();
     let mut handle = std::io::stdin().take((MAX_SOURCE_BYTES as u64) + 1);
-    handle
-        .read_to_end(&mut buf)
-        .map_err(|error| format!("read guard source from stdin: {error}"))?;
+    handle.read_to_end(&mut buf).map_err(|error| format!("read guard source from stdin: {error}"))?;
     if buf.len() > MAX_SOURCE_BYTES {
-        return Err(format!(
-            "stdin input exceeds maximum allowed size of {MAX_SOURCE_BYTES} bytes"
-        ));
+        return Err(format!("stdin input exceeds maximum allowed size of {MAX_SOURCE_BYTES} bytes"));
     }
     String::from_utf8(buf).map_err(|error| format!("stdin input is not valid UTF-8: {error}"))
 }
 
 fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<String, String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|error| format!("read {label} `{}`: {error}", path.display()))?;
+    let meta = std::fs::metadata(path).map_err(|error| format!("read {label} `{}`: {error}", path.display()))?;
     if meta.len() > max_bytes as u64 {
-        return Err(format!(
-            "{label} `{}` exceeds maximum allowed size of {max_bytes} bytes",
-            path.display()
-        ));
+        return Err(format!("{label} `{}` exceeds maximum allowed size of {max_bytes} bytes", path.display()));
     }
     std::fs::read_to_string(path).map_err(|error| format!("read {label} `{}`: {error}", path.display()))
 }
@@ -369,21 +585,53 @@ pub(crate) fn path_is_pure_core(path: &Path) -> bool {
     if normalized.contains("-core/") {
         return true;
     }
-    path.components().any(|component| {
+    path.components()
+        .any(|component| component.as_os_str().to_str().is_some_and(|segment| segment.ends_with("-core")))
+}
+
+pub(crate) fn path_is_test_module(path: &Path) -> bool {
+    let is_test_dir = path.components().any(|component| {
         component
             .as_os_str()
             .to_str()
-            .is_some_and(|segment| segment.ends_with("-core"))
+            .is_some_and(|segment| matches!(segment, "tests" | "ui_tests" | "benches"))
+    });
+    if is_test_dir {
+        return true;
+    }
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+        name == "tests.rs" || name == "test.rs" || name.ends_with("_tests.rs") || name.ends_with("_test.rs")
     })
+}
+
+fn render_human_batch_report(batch: &GuardBatchReport) -> String {
+    let mut out = String::new();
+    for report in &batch.files {
+        for finding in &report.findings {
+            out.push_str(&format!(
+                "{}:{}:{}: [{}] {} — {}\n",
+                report.file, finding.line, finding.column, finding.severity, finding.rule_id, finding.message
+            ));
+        }
+    }
+    if batch.finding_count == 0 {
+        out.push_str(&format!(
+            "octet guard: 0 findings across {} file(s) ({}ms)\n",
+            batch.files_scanned, batch.elapsed_ms
+        ));
+    } else {
+        out.push_str(&format!(
+            "octet guard: {} finding(s) ({} error(s)), {} fix(es) applied across {} file(s) ({}ms)\n",
+            batch.finding_count, batch.error_count, batch.applied_fixes, batch.files_scanned, batch.elapsed_ms
+        ));
+    }
+    out
 }
 
 fn render_human_report(report: &GuardReport) -> String {
     let mut out = String::new();
     if report.findings.is_empty() {
-        out.push_str(&format!(
-            "octet guard: 0 findings in {} ({}ms)\n",
-            report.file, report.elapsed_ms
-        ));
+        out.push_str(&format!("octet guard: 0 findings in {} ({}ms)\n", report.file, report.elapsed_ms));
         return out;
     }
     for finding in &report.findings {
@@ -401,20 +649,13 @@ fn render_human_report(report: &GuardReport) -> String {
 
 pub(crate) fn sort_findings(findings: &mut [GuardFinding]) {
     findings.sort_by(|a, b| {
-        (
-            a.line,
-            a.column,
-            a.rule_id.as_str(),
-            a.symbol.as_deref().unwrap_or(""),
-            a.message.as_str(),
-        )
-            .cmp(&(
-                b.line,
-                b.column,
-                b.rule_id.as_str(),
-                b.symbol.as_deref().unwrap_or(""),
-                b.message.as_str(),
-            ))
+        (a.line, a.column, a.rule_id.as_str(), a.symbol.as_deref().unwrap_or(""), a.message.as_str()).cmp(&(
+            b.line,
+            b.column,
+            b.rule_id.as_str(),
+            b.symbol.as_deref().unwrap_or(""),
+            b.message.as_str(),
+        ))
     });
 }
 
@@ -471,9 +712,7 @@ impl LineIndex {
         let idx = self.line_starts.partition_point(|&start| start <= byte_offset);
         let line_1based = idx.max(1);
         let line_start = self.line_starts.get(line_1based - 1).copied().unwrap_or(0);
-        let col = source
-            .get(line_start..byte_offset)
-            .map_or(1, |prefix| prefix.chars().count() + 1);
+        let col = source.get(line_start..byte_offset).map_or(1, |prefix| prefix.chars().count() + 1);
         (line_1based, col)
     }
 
@@ -487,13 +726,8 @@ impl LineIndex {
         let idx = self.line_starts.partition_point(|&start| start <= boundary);
         let line_0based = idx.saturating_sub(1);
         let line_start = self.line_starts.get(line_0based).copied().unwrap_or(0);
-        let utf16_col: usize = source
-            .get(line_start..boundary)
-            .map_or(0, |prefix| prefix.encode_utf16().count());
-        (
-            u32::try_from(line_0based).unwrap_or(u32::MAX),
-            u32::try_from(utf16_col).unwrap_or(u32::MAX),
-        )
+        let utf16_col: usize = source.get(line_start..boundary).map_or(0, |prefix| prefix.encode_utf16().count());
+        (u32::try_from(line_0based).unwrap_or(u32::MAX), u32::try_from(utf16_col).unwrap_or(u32::MAX))
     }
 }
 
@@ -514,8 +748,14 @@ pub fn analyze_rust_source_with_context(
     quantity_receipts: &[QuantityReceipt],
     mneme_rules: &[MnemeGuardRule],
 ) -> Result<Vec<GuardFinding>, String> {
-    let file = syn::parse_file(source)
-        .map_err(|error| format!("parse Rust source `{}`: {error}", logical_path.display()))?;
+    if path_is_test_module(logical_path) {
+        return Ok(Vec::new());
+    }
+    let file =
+        syn::parse_file(source).map_err(|error| format!("parse Rust source `{}`: {error}", logical_path.display()))?;
+    if file.attrs.iter().any(is_cfg_test_attr) {
+        return Ok(Vec::new());
+    }
     let line_index = LineIndex::new(source);
     let mut visitor = RustGuardVisitor {
         source,
@@ -565,12 +805,7 @@ impl<'a> RustGuardVisitor<'a> {
         });
     }
 
-    fn check_fn_signature(
-        &mut self,
-        vis: &syn::Visibility,
-        sig: &syn::Signature,
-        block: Option<&syn::Block>,
-    ) {
+    fn check_fn_signature(&mut self, vis: &syn::Visibility, sig: &syn::Signature, block: Option<&syn::Block>) {
         let fn_name = sig.ident.to_string();
 
         // 1. Function length (> 70 lines)
@@ -593,11 +828,7 @@ impl<'a> RustGuardVisitor<'a> {
         }
 
         // 2. Too many parameters (> 7 typed params)
-        let param_count = sig
-            .inputs
-            .iter()
-            .filter(|arg| matches!(arg, syn::FnArg::Typed(_)))
-            .count();
+        let param_count = sig.inputs.iter().filter(|arg| matches!(arg, syn::FnArg::Typed(_))).count();
         if param_count > MAX_FUNCTION_PARAMS {
             self.push_finding(
                 RULE_TOO_MANY_PARAMETERS,
@@ -644,10 +875,7 @@ impl<'a> RustGuardVisitor<'a> {
                         "error",
                         use_path.ident.span(),
                         Some(prefix.join("::")),
-                        format!(
-                            "pure-core module imports impure I/O module `{}`",
-                            prefix.join("::")
-                        ),
+                        format!("pure-core module imports impure I/O module `{}`", prefix.join("::")),
                         None,
                     );
                 } else {
@@ -663,10 +891,7 @@ impl<'a> RustGuardVisitor<'a> {
                         "error",
                         use_name.ident.span(),
                         Some(prefix.join("::")),
-                        format!(
-                            "pure-core module imports impure I/O module `{}`",
-                            prefix.join("::")
-                        ),
+                        format!("pure-core module imports impure I/O module `{}`", prefix.join("::")),
                         None,
                     );
                 }
@@ -680,10 +905,7 @@ impl<'a> RustGuardVisitor<'a> {
                         "error",
                         use_rename.ident.span(),
                         Some(prefix.join("::")),
-                        format!(
-                            "pure-core module imports impure I/O module `{}`",
-                            prefix.join("::")
-                        ),
+                        format!("pure-core module imports impure I/O module `{}`", prefix.join("::")),
                         None,
                     );
                 }
@@ -791,9 +1013,7 @@ impl<'a> RustGuardVisitor<'a> {
                 "error",
                 attr.span(),
                 Some(lint.clone()),
-                format!(
-                    "`#[allow({lint})]` requires an adjacent `// octet-allow:` or `// justification:` comment"
-                ),
+                format!("`#[allow({lint})]` requires an adjacent `// octet-allow:` or `// justification:` comment"),
                 None,
             );
         }
@@ -982,10 +1202,7 @@ impl<'ast> Visit<'ast> for RustGuardVisitor<'_> {
                     "error",
                     path.span(),
                     Some(segments.join("::")),
-                    format!(
-                        "pure-core module references impure I/O path `{}`",
-                        segments.join("::")
-                    ),
+                    format!("pure-core module references impure I/O path `{}`", segments.join("::")),
                     None,
                 );
             } else if is_ambient_clock_path(&segments) {
@@ -1074,11 +1291,7 @@ fn pat_ident_name(pat: &syn::Pat) -> Option<String> {
 }
 
 fn path_to_string(path: &syn::Path) -> String {
-    path.segments
-        .iter()
-        .map(|s| s.ident.to_string())
-        .collect::<Vec<_>>()
-        .join("::")
+    path.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>().join("::")
 }
 
 fn std_or_bare_macro_name(path: &syn::Path) -> Option<&'static str> {
@@ -1100,9 +1313,7 @@ fn std_or_bare_macro_name(path: &syn::Path) -> Option<&'static str> {
 }
 
 fn is_impure_std_prefix(segments: &[String]) -> bool {
-    segments.len() >= 2
-        && segments[0] == "std"
-        && matches!(segments[1].as_str(), "fs" | "net" | "env" | "process")
+    segments.len() >= 2 && segments[0] == "std" && matches!(segments[1].as_str(), "fs" | "net" | "env" | "process")
 }
 
 fn is_ambient_clock_path(segments: &[String]) -> bool {
@@ -1110,10 +1321,7 @@ fn is_ambient_clock_path(segments: &[String]) -> bool {
         return false;
     }
     let last_two = &segments[segments.len() - 2..];
-    matches!(
-        (last_two[0].as_str(), last_two[1].as_str()),
-        ("SystemTime" | "Instant", "now")
-    )
+    matches!((last_two[0].as_str(), last_two[1].as_str()), ("SystemTime" | "Instant", "now"))
 }
 
 fn has_allow_justification(source: &str, line_index: &LineIndex, line_1based: usize) -> bool {
@@ -1154,10 +1362,7 @@ fn plan_compound_assertion_fix(
     }
 
     let line_text = line_index.line_text(source, mac_span.start().line.max(1))?;
-    let indent: String = line_text
-        .chars()
-        .take_while(|ch| *ch == ' ' || *ch == '\t')
-        .collect();
+    let indent: String = line_text.chars().take_while(|ch| *ch == ' ' || *ch == '\t').collect();
 
     let trailing_args: Option<&str> = if all_args.len() > 1 {
         let first_end_span = all_args.first()?.span().end();
@@ -1312,12 +1517,9 @@ pub fn parse_kamacite_receipt_bytes(bytes: &[u8], label: &str) -> Result<Vec<Reg
         if envelope.passed == Some(false) {
             return Err(format!("Kamacite receipt `{label}` reports `passed: false`"));
         }
-        envelope
-            .receipt
-            .ok_or_else(|| format!("Kamacite receipt `{label}` has null `receipt` payload"))?
+        envelope.receipt.ok_or_else(|| format!("Kamacite receipt `{label}` has null `receipt` payload"))?
     } else {
-        serde_json::from_value(value)
-            .map_err(|error| format!("invalid Kamacite receipt `{label}`: {error}"))?
+        serde_json::from_value(value).map_err(|error| format!("invalid Kamacite receipt `{label}`: {error}"))?
     };
     if receipt.schema_version != KAMACITE_DOMAIN_TYPES_SCHEMA {
         return Err(format!(
@@ -1337,9 +1539,7 @@ pub fn parse_kamacite_receipt_bytes(bytes: &[u8], label: &str) -> Result<Vec<Reg
     for contract in receipt.contracts {
         let type_name = contract.type_name.trim().to_owned();
         if type_name.is_empty() {
-            return Err(format!(
-                "Kamacite receipt `{label}` contains a contract with empty `type_name`"
-            ));
+            return Err(format!("Kamacite receipt `{label}` contains a contract with empty `type_name`"));
         }
         let mut field_names = BTreeSet::new();
         let from_type = camel_to_snake_case(&type_name);
@@ -1373,10 +1573,7 @@ fn load_kamacite_receipts(paths: &[PathBuf]) -> Result<Vec<RegisteredDomainType>
     let mut all = Vec::new();
     for path in paths {
         let text = read_bounded_file(path, MAX_KAMACITE_RECEIPT_BYTES, "Kamacite receipt")?;
-        all.extend(parse_kamacite_receipt_bytes(
-            text.as_bytes(),
-            &path.display().to_string(),
-        )?);
+        all.extend(parse_kamacite_receipt_bytes(text.as_bytes(), &path.display().to_string())?);
     }
     Ok(all)
 }
@@ -1393,10 +1590,7 @@ pub fn build_domain_type_registry(kamacite_types: &[RegisteredDomainType]) -> Ve
         })
         .collect();
     for incoming in kamacite_types {
-        if let Some(existing) = registry
-            .iter_mut()
-            .find(|entry| entry.newtype_name == incoming.newtype_name)
-        {
+        if let Some(existing) = registry.iter_mut().find(|entry| entry.newtype_name == incoming.newtype_name) {
             existing.canonical_crate = incoming.canonical_crate.clone();
             existing.canonical_repo = incoming.canonical_repo.clone();
             existing.qualified_type = incoming.qualified_type.clone();
@@ -1444,9 +1638,7 @@ fn collect_public_boundary_sites<'a>(items: &'a [syn::Item], out: &mut Vec<RawDo
                 }
             }
             syn::Item::Fn(item_fn) => {
-                if item_fn.attrs.iter().any(is_cfg_test_attr)
-                    || !matches!(item_fn.vis, syn::Visibility::Public(_))
-                {
+                if item_fn.attrs.iter().any(is_cfg_test_attr) || !matches!(item_fn.vis, syn::Visibility::Public(_)) {
                     continue;
                 }
                 let fn_name = item_fn.sig.ident.to_string();
@@ -1484,11 +1676,7 @@ fn collect_public_boundary_sites<'a>(items: &'a [syn::Item], out: &mut Vec<RawDo
     }
 }
 
-fn collect_fn_param_sites<'a>(
-    sig: &'a syn::Signature,
-    fn_symbol: &str,
-    out: &mut Vec<RawDomainBoundarySite<'a>>,
-) {
+fn collect_fn_param_sites<'a>(sig: &'a syn::Signature, fn_symbol: &str, out: &mut Vec<RawDomainBoundarySite<'a>>) {
     for arg in &sig.inputs {
         let syn::FnArg::Typed(pat_type) = arg else {
             continue;
@@ -1704,12 +1892,9 @@ pub fn parse_quantity_receipt_bytes(bytes: &[u8], label: &str) -> Result<Quantit
         if envelope.passed == Some(false) {
             return Err(format!("quantity receipt `{label}` reports `passed: false`"));
         }
-        envelope
-            .receipt
-            .ok_or_else(|| format!("quantity receipt `{label}` has null `receipt` payload"))?
+        envelope.receipt.ok_or_else(|| format!("quantity receipt `{label}` has null `receipt` payload"))?
     } else {
-        serde_json::from_value(value)
-            .map_err(|error| format!("invalid quantity receipt `{label}`: {error}"))?
+        serde_json::from_value(value).map_err(|error| format!("invalid quantity receipt `{label}`: {error}"))?
     };
 
     if receipt.schema != KAMACITE_QUANTITIES_SCHEMA {
@@ -1720,9 +1905,7 @@ pub fn parse_quantity_receipt_bytes(bytes: &[u8], label: &str) -> Result<Quantit
     }
     for spec in &receipt.quantities {
         if spec.type_name.trim().is_empty() {
-            return Err(format!(
-                "quantity receipt `{label}` contains an entry with empty `type_name`"
-            ));
+            return Err(format!("quantity receipt `{label}` contains an entry with empty `type_name`"));
         }
     }
     Ok(receipt)
@@ -1732,10 +1915,7 @@ fn load_quantity_receipts(paths: &[PathBuf]) -> Result<Vec<QuantityReceipt>, Str
     let mut all = Vec::with_capacity(paths.len());
     for path in paths {
         let text = read_bounded_file(path, MAX_KAMACITE_RECEIPT_BYTES, "quantity receipt")?;
-        all.push(parse_quantity_receipt_bytes(
-            text.as_bytes(),
-            &path.display().to_string(),
-        )?);
+        all.push(parse_quantity_receipt_bytes(text.as_bytes(), &path.display().to_string())?);
     }
     Ok(all)
 }
@@ -1749,9 +1929,7 @@ fn ident_matches_quantity_stems(lower_ident: &str, stems: &[String]) -> bool {
         if lower_ident == lower_stem {
             return true;
         }
-        lower_ident
-            .strip_suffix(lower_stem.as_str())
-            .is_some_and(|prefix| prefix.ends_with('_'))
+        lower_ident.strip_suffix(lower_stem.as_str()).is_some_and(|prefix| prefix.ends_with('_'))
     })
 }
 
@@ -1768,11 +1946,7 @@ fn leaf_type_matches_banned_raw(ty: &syn::Type, banned_raw_types: &[String], typ
                 .iter()
                 .map(|raw| raw.trim())
                 .any(|raw| !raw.is_empty() && (raw == last_name || raw == full_name));
-            if matched {
-                Some(type_name.to_owned())
-            } else {
-                None
-            }
+            if matched { Some(type_name.to_owned()) } else { None }
         }
         syn::Type::Reference(type_ref) if type_ref.mutability.is_none() => {
             let inner = leaf_type_matches_banned_raw(&type_ref.elem, banned_raw_types, type_name)?;
@@ -1814,12 +1988,8 @@ fn path_belongs_to_quantity_crate(path: &Path, crate_name: Option<&str>) -> bool
         return false;
     };
     let normalized = raw.replace('-', "_");
-    path.components().any(|component| {
-        component
-            .as_os_str()
-            .to_str()
-            .is_some_and(|seg| seg == raw || seg == normalized)
-    })
+    path.components()
+        .any(|component| component.as_os_str().to_str().is_some_and(|seg| seg == raw || seg == normalized))
 }
 
 fn collect_raw_quantity_primitive_findings(
@@ -1942,8 +2112,8 @@ pub struct MnemeCompiledGuards {
 }
 
 pub fn parse_mneme_guards_bytes(bytes: &[u8], label: &str) -> Result<MnemeCompiledGuards, String> {
-    let parsed: MnemeCompiledGuards = serde_json::from_slice(bytes)
-        .map_err(|error| format!("invalid mneme compiled guards `{label}`: {error}"))?;
+    let parsed: MnemeCompiledGuards =
+        serde_json::from_slice(bytes).map_err(|error| format!("invalid mneme compiled guards `{label}`: {error}"))?;
     if parsed.schema != MNEME_COMPILED_GUARDS_SCHEMA {
         return Err(format!(
             "unsupported mneme compiled guards `{label}` schema `{}`; expected `{MNEME_COMPILED_GUARDS_SCHEMA}`",
@@ -1961,8 +2131,7 @@ pub(crate) fn glob_matches_path(glob: &str, path: &Path) -> bool {
     let normalized = path.to_string_lossy().replace('\\', "/");
     let stripped_prefix = pattern.strip_prefix("**/");
     let matches_candidate = |candidate: &str| -> bool {
-        glob_match_str(pattern, candidate)
-            || stripped_prefix.is_some_and(|rest| glob_match_str(rest, candidate))
+        glob_match_str(pattern, candidate) || stripped_prefix.is_some_and(|rest| glob_match_str(rest, candidate))
     };
     if matches_candidate(&normalized) {
         return true;
@@ -2038,20 +2207,14 @@ pub(crate) fn collect_mneme_guard_findings(
             let byte_start = search_from + rel;
             let byte_end = byte_start + pattern.len();
             let (line, column) = line_index.line_col_for_byte(source, byte_start);
-            let is_ncl = logical_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("ncl"));
+            let is_ncl =
+                logical_path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ncl"));
             let line_is_comment = if is_ncl {
                 !pattern.trim_start().starts_with('#')
-                    && line_index
-                        .line_text(source, line)
-                        .is_some_and(|text| text.trim_start().starts_with('#'))
+                    && line_index.line_text(source, line).is_some_and(|text| text.trim_start().starts_with('#'))
             } else {
                 !pattern.trim_start().starts_with("//")
-                    && line_index
-                        .line_text(source, line)
-                        .is_some_and(|text| text.trim_start().starts_with("//"))
+                    && line_index.line_text(source, line).is_some_and(|text| text.trim_start().starts_with("//"))
             };
             if !line_is_comment {
                 let hint = rule.replacement_hint.trim();
@@ -2137,11 +2300,7 @@ pub(crate) fn load_sibling_nickel_sources(target_file: &Path) -> Vec<(String, St
         if let Ok(content) = std::fs::read_to_string(&path)
             && !vein_core::is_generated_source(&content)
         {
-            siblings.push((
-                SIBLING_NICKEL_REPO.to_owned(),
-                path.display().to_string(),
-                content,
-            ));
+            siblings.push((SIBLING_NICKEL_REPO.to_owned(), path.display().to_string(), content));
         }
     }
     siblings
@@ -2180,11 +2339,7 @@ pub fn analyze_nickel_source_with_context(
 
     let target_path = logical_path.display().to_string();
     let mut corpus: Vec<(String, String, String)> = Vec::with_capacity(siblings.len() + 2);
-    corpus.push((
-        BUILTIN_NICKEL_REPO.to_owned(),
-        BUILTIN_NICKEL_PATH.to_owned(),
-        BUILTIN_NICKEL_BASELINES.to_owned(),
-    ));
+    corpus.push((BUILTIN_NICKEL_REPO.to_owned(), BUILTIN_NICKEL_PATH.to_owned(), BUILTIN_NICKEL_BASELINES.to_owned()));
     corpus.extend(siblings.iter().cloned());
     corpus.push((TARGET_NICKEL_REPO.to_owned(), target_path.clone(), source.to_owned()));
 
@@ -2202,12 +2357,8 @@ pub fn analyze_nickel_source_with_context(
             DriftRelation::Incomparable => "incomparable",
             DriftRelation::ProvenEquivalent => continue,
         };
-        let repair = plan_nickel_regex_repair(
-            source,
-            &finding.drift_symbol,
-            finding.drift_line,
-            &finding.canonical_regex,
-        );
+        let repair =
+            plan_nickel_regex_repair(source, &finding.drift_symbol, finding.drift_line, &finding.canonical_regex);
         let (column, suggested_fix) = match repair {
             Some(planned) => {
                 let (_, col) = line_index.line_col_for_byte(source, planned.start_byte);
@@ -2269,11 +2420,7 @@ fn collect_nickel_bare_quantity_findings(
     let quantity_record_spans = find_nickel_quantity_record_spans(source);
 
     for (zero_idx, &line_start) in line_index.line_starts.iter().enumerate() {
-        let line_end = line_index
-            .line_starts
-            .get(zero_idx + 1)
-            .copied()
-            .unwrap_or(source.len());
+        let line_end = line_index.line_starts.get(zero_idx + 1).copied().unwrap_or(source.len());
         let raw_line = &source[line_start..line_end];
         let code = strip_nickel_line_comment(raw_line);
         let Some((lhs_raw, rhs_raw, rhs_rel_offset)) = split_nickel_assignment(code) else {
@@ -2304,10 +2451,7 @@ fn collect_nickel_bare_quantity_findings(
 
         let lower_field = field_name.to_ascii_lowercase();
         let matched = receipts.iter().find_map(|receipt| {
-            receipt
-                .quantities
-                .iter()
-                .find(|spec| ident_matches_quantity_stems(&lower_field, &spec.field_stems))
+            receipt.quantities.iter().find(|spec| ident_matches_quantity_stems(&lower_field, &spec.field_stems))
         });
         let Some(spec) = matched else {
             continue;
@@ -2406,11 +2550,7 @@ fn nickel_direct_body_is_quantity_record(direct_text: &str) -> bool {
     let mut has_value = false;
     for segment in direct_text.split([',', '\n', ';']) {
         if let Some((lhs, _)) = segment.split_once('=') {
-            let key = lhs
-                .split('|')
-                .next()
-                .unwrap_or(lhs)
-                .trim();
+            let key = lhs.split('|').next().unwrap_or(lhs).trim();
             if key == "specification" {
                 has_spec = true;
             } else if key == "value" {
@@ -2465,8 +2605,7 @@ fn split_nickel_assignment(code: &str) -> Option<(&str, &str, usize)> {
         if b == b'=' {
             let prev = idx.checked_sub(1).and_then(|i| bytes.get(i)).copied();
             let next = bytes.get(idx + 1).copied();
-            let is_operator = matches!(prev, Some(b'=' | b'!' | b'<' | b'>'))
-                || matches!(next, Some(b'=' | b'>'));
+            let is_operator = matches!(prev, Some(b'=' | b'!' | b'<' | b'>')) || matches!(next, Some(b'=' | b'>'));
             if !is_operator {
                 return Some((&code[..idx], &code[idx + 1..], idx + 1));
             }
@@ -2494,14 +2633,8 @@ fn extract_nickel_lhs_field(lhs_raw: &str) -> Option<&str> {
     if candidate.is_empty() {
         return None;
     }
-    let valid = candidate
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
-    if valid {
-        Some(candidate)
-    } else {
-        None
-    }
+    let valid = candidate.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+    if valid { Some(candidate) } else { None }
 }
 
 fn parse_bare_nickel_number(rhs_raw: &str) -> Option<(&str, usize, usize)> {
@@ -2546,22 +2679,14 @@ fn parse_bare_nickel_number(rhs_raw: &str) -> Option<(&str, usize, usize)> {
 // Noble `.nssa` Tier-0 Structural Guard
 // ============================================================================
 
-pub fn analyze_nssa_source(
-    logical_path: &Path,
-    source: &str,
-    mneme_rules: &[MnemeGuardRule],
-) -> Vec<GuardFinding> {
+pub fn analyze_nssa_source(logical_path: &Path, source: &str, mneme_rules: &[MnemeGuardRule]) -> Vec<GuardFinding> {
     let line_index = LineIndex::new(source);
     let mut findings: Vec<GuardFinding> = Vec::new();
     let mut saw_precondition = false;
 
     for (zero_idx, &line_start) in line_index.line_starts.iter().enumerate() {
         let line_num = zero_idx + 1;
-        let line_end = line_index
-            .line_starts
-            .get(zero_idx + 1)
-            .copied()
-            .unwrap_or(source.len());
+        let line_end = line_index.line_starts.get(zero_idx + 1).copied().unwrap_or(source.len());
         let raw_line = &source[line_start..line_end];
         let code = raw_line.split_once("//").map_or(raw_line, |(prefix, _)| prefix);
         let trimmed = code.trim();
@@ -2675,9 +2800,7 @@ fn scan_nssa_line_tokens(code: &str, line_start: usize, line_num: usize, out: &m
         let b = bytes[i];
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
-            {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
                 i += 1;
             }
             // Ignore `%ident` SSA registers if preceded by `%`
@@ -2709,10 +2832,8 @@ fn scan_nssa_line_tokens(code: &str, line_start: usize, line_num: usize, out: &m
                         auto_apply: false,
                     }),
                 });
-            } else if matches!(
-                tok,
-                "unsafe" | "call_indirect" | "raw_ptr" | "inttoptr" | "ptrtoint" | "ptr_cast"
-            ) || tok.starts_with("ptr.")
+            } else if matches!(tok, "unsafe" | "call_indirect" | "raw_ptr" | "inttoptr" | "ptrtoint" | "ptr_cast")
+                || tok.starts_with("ptr.")
             {
                 out.push(GuardFinding {
                     rule_id: RULE_NSSA_FORBIDDEN_CONSTRUCT.to_owned(),
@@ -2800,14 +2921,8 @@ fn apply_fixes_atomically(
         return Ok(0);
     }
 
-    let parent = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("guard-target");
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let file_name = target.file_name().and_then(|name| name.to_str()).unwrap_or("guard-target");
     let tmp_name = format!(".{file_name}.octet-guard-{}.tmp", std::process::id());
     let tmp_path = parent.join(tmp_name);
 
@@ -2815,10 +2930,7 @@ fn apply_fixes_atomically(
         .map_err(|error| format!("write temporary fixed file `{}`: {error}", tmp_path.display()))?;
     if let Err(error) = std::fs::rename(&tmp_path, target) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "atomically replace `{}` with fixed file: {error}",
-            target.display()
-        ));
+        return Err(format!("atomically replace `{}` with fixed file: {error}", target.display()));
     }
     Ok(applied_count)
 }
@@ -2841,16 +2953,13 @@ mod tests {
         ]
         .map(String::from);
         let parsed = parse_cli(&argv).expect("valid guard args");
-        assert_eq!(parsed.file, PathBuf::from("src/lib.rs"));
+        assert_eq!(parsed.files, vec![PathBuf::from("src/lib.rs")]);
         assert!(!parsed.stdin);
         assert!(parsed.pure_core);
         assert!(parsed.fix);
         assert!(parsed.fail_on_findings);
         assert_eq!(parsed.output_format, GuardOutputFormat::Json);
-        assert_eq!(
-            parsed.kamacite_receipts,
-            vec![PathBuf::from("receipt.json"), PathBuf::from("other.json")]
-        );
+        assert_eq!(parsed.kamacite_receipts, vec![PathBuf::from("receipt.json"), PathBuf::from("other.json")]);
 
         let conflicting = ["src/lib.rs", "--stdin", "--fix"].map(String::from);
         let err = parse_cli(&conflicting).expect_err("stdin + fix must fail closed");
@@ -2910,10 +3019,7 @@ mod tests {
         assert!(rules.contains(RULE_NESTED_CONDITIONALS), "{rules:?}");
 
         // Only 1 unjustified_allow (the justified one must NOT fire)
-        assert_eq!(
-            findings.iter().filter(|f| f.rule_id == RULE_UNJUSTIFIED_ALLOW).count(),
-            1
-        );
+        assert_eq!(findings.iter().filter(|f| f.rule_id == RULE_UNJUSTIFIED_ALLOW).count(), 1);
         // No findings from #[cfg(test)] mod tests
         assert_eq!(findings.iter().filter(|f| f.rule_id == RULE_NO_UNWRAP).count(), 1);
         assert_eq!(findings.iter().filter(|f| f.rule_id == RULE_NO_EXPECT).count(), 1);

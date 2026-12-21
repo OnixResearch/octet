@@ -443,12 +443,7 @@ pub fn valid_digest(v: &str) -> bool {
 }
 
 fn run_git(repo: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .status()
-        .expect("run git");
+    let status = Command::new("git").arg("-C").arg(repo).args(args).status().expect("run git");
     assert!(status.success(), "git {args:?} failed with {status}");
 }
 
@@ -541,10 +536,8 @@ fn cli_seams_wave36_non_empty_guard_drift_caught_and_cross_domain_suppressed() {
     );
 
     // Verify Wave 36 witness synthesis in vein-core produces the empty-string witness `""`.
-    let ir_non_empty =
-        "(and (ge (len $P0) int(1)) (iter_all (bytes $P0) $B0 (or (byte_set_contains $B0 [45]) (is_ascii_alphanumeric $B0))))";
-    let ir_allow_empty =
-        "(iter_all (bytes $P0) $B0 (or (byte_set_contains $B0 [45]) (is_ascii_alphanumeric $B0)))";
+    let ir_non_empty = "(and (ge (len $P0) int(1)) (iter_all (bytes $P0) $B0 (or (byte_set_contains $B0 [45]) (is_ascii_alphanumeric $B0))))";
+    let ir_allow_empty = "(iter_all (bytes $P0) $B0 (or (byte_set_contains $B0 [45]) (is_ascii_alphanumeric $B0)))";
     assert_eq!(
         vein_core::semantic_drift::synthesize_full_input_witness(ir_non_empty, ir_allow_empty, None).as_deref(),
         Some("")
@@ -617,9 +610,18 @@ pub fn valid_stable_id(s: &str) -> bool {
     run_git(&repo, &["add", "src/new_drift.rs"]);
     run_git(&repo, &["commit", "-m", "add drifting validator"]);
 
-    // Without --diff-base, both untouched clones in src/old.rs and the drift in src/new_drift.rs appear.
+    // Without --diff-base, both untouched clones in src/old.rs and the drift in src/new_drift.rs
+    // appear.
     let full_out = Command::new(CARGO_OCTET_BIN)
-        .args(["octet", "seams", "--semantic-drift", "--min-tokens", "10", "--output-format", "json"])
+        .args([
+            "octet",
+            "seams",
+            "--semantic-drift",
+            "--min-tokens",
+            "10",
+            "--output-format",
+            "json",
+        ])
         .arg(&repo)
         .output()
         .expect("run unscoped seams");
@@ -665,10 +667,8 @@ pub fn valid_stable_id(s: &str) -> bool {
         diff_diags.iter().all(|diag| diag["path"] == "src/new_drift.rs"),
         "expected every diagnostic to be scoped to src/new_drift.rs (no src/old.rs or src/canon.rs): {diff_json:#}"
     );
-    let drift_diags: Vec<&serde_json::Value> = diff_diags
-        .iter()
-        .filter(|diag| diag["rule_id"] == "vein/semantic-drift")
-        .collect();
+    let drift_diags: Vec<&serde_json::Value> =
+        diff_diags.iter().filter(|diag| diag["rule_id"] == "vein/semantic-drift").collect();
     assert_eq!(drift_diags.len(), 1, "expected 1 semantic-drift diagnostic: {diff_json:#}");
     assert_eq!(drift_diags[0]["path"], "src/new_drift.rs");
     assert_eq!(drift_diags[0]["symbol"], "check_stable_id");
@@ -791,14 +791,8 @@ pub fn delegated_check(s: &str) -> bool {
     assert_eq!(first["symbol"], "is_blake3_hex");
     assert_eq!(first["start_line"], 2);
     assert_eq!(first["end_line"], 4);
-    assert_eq!(
-        first["suggested_fix"]["canonical_import"],
-        "use content_identity_core::is_blake3_hex;"
-    );
-    assert_eq!(
-        first["suggested_fix"]["newtype_recommendation"],
-        "Blake3Hex::try_from(digest)"
-    );
+    assert_eq!(first["suggested_fix"]["canonical_import"], "use content_identity_core::is_blake3_hex;");
+    assert_eq!(first["suggested_fix"]["newtype_recommendation"], "Blake3Hex::try_from(digest)");
     assert!(
         first["suggested_fix"]["replacement_snippet"]
             .as_str()
@@ -811,14 +805,8 @@ pub fn delegated_check(s: &str) -> bool {
     assert_eq!(second["symbol"], "custom_digest_check");
     assert_eq!(second["start_line"], 7);
     assert_eq!(second["end_line"], 17);
-    assert_eq!(
-        second["suggested_fix"]["canonical_import"],
-        "use content_identity_core::is_blake3_hex;"
-    );
-    assert_eq!(
-        second["suggested_fix"]["newtype_recommendation"],
-        "Blake3Hex::try_from(s)"
-    );
+    assert_eq!(second["suggested_fix"]["canonical_import"], "use content_identity_core::is_blake3_hex;");
+    assert_eq!(second["suggested_fix"]["newtype_recommendation"], "Blake3Hex::try_from(s)");
 
     // SARIF output with `--ban-raw-domain-validators --fail-on-seams`.
     let sarif_out = Command::new(CARGO_OCTET_BIN)
@@ -837,10 +825,8 @@ pub fn delegated_check(s: &str) -> bool {
     let sarif: serde_json::Value = serde_json::from_slice(&sarif_out.stdout).expect("parse SARIF");
     assert_eq!(sarif["version"], "2.1.0");
     let results = sarif["runs"][0]["results"].as_array().expect("SARIF results");
-    let raw_results: Vec<&serde_json::Value> = results
-        .iter()
-        .filter(|result| result["ruleId"] == "octet.seams.raw_domain_validator")
-        .collect();
+    let raw_results: Vec<&serde_json::Value> =
+        results.iter().filter(|result| result["ruleId"] == "octet.seams.raw_domain_validator").collect();
     assert_eq!(raw_results.len(), 2, "{sarif:#}");
     let sarif_first = raw_results[0];
     assert_eq!(
@@ -853,10 +839,7 @@ pub fn delegated_check(s: &str) -> bool {
         sarif_first["properties"]["suggested_fix"]["canonical_import"],
         "use content_identity_core::is_blake3_hex;"
     );
-    assert_eq!(
-        sarif_first["properties"]["suggested_fix"]["newtype_recommendation"],
-        "Blake3Hex::try_from(digest)"
-    );
+    assert_eq!(sarif_first["properties"]["suggested_fix"]["newtype_recommendation"], "Blake3Hex::try_from(digest)");
     assert!(
         sarif_first["fixes"][0]["artifactChanges"][0]["replacements"][0]["insertedContent"]["text"]
             .as_str()
@@ -1080,10 +1063,7 @@ fn private_check(blake3_hex: &str) -> bool {
         String::from_utf8_lossy(&json_out.stderr),
     );
     let report: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("parse JSON");
-    assert_eq!(
-        report["rule_counts"]["octet.seams.raw_domain_string_field"], 5,
-        "{report:#}"
-    );
+    assert_eq!(report["rule_counts"]["octet.seams.raw_domain_string_field"], 5, "{report:#}");
     let diagnostics = report["diagnostics"].as_array().expect("diagnostics");
     assert_eq!(diagnostics.len(), 5, "{report:#}");
     assert!(
@@ -1119,10 +1099,7 @@ fn private_check(blake3_hex: &str) -> bool {
         .collect();
     assert_eq!(boundary_results.len(), 5, "{sarif:#}");
     let first_sarif = boundary_results[0];
-    assert_eq!(
-        first_sarif["properties"]["suggested_fix"]["replacement_type"],
-        "Blake3Hex"
-    );
+    assert_eq!(first_sarif["properties"]["suggested_fix"]["replacement_type"], "Blake3Hex");
     assert!(first_sarif["properties"]["suggested_fix"]["byte_start"].as_u64().is_some());
     assert!(first_sarif["properties"]["suggested_fix"]["byte_end"].as_u64().is_some());
     assert_eq!(
@@ -1256,10 +1233,7 @@ pub fn is_blake3_hex(s: &str) -> bool {
     assert!(report["diagnostics"].as_array().expect("diagnostics").is_empty(), "{report:#}");
     let skipped = report["skipped"].as_array().expect("skipped");
     assert_eq!(skipped.len(), 4, "{report:#}");
-    assert!(
-        skipped.iter().all(|entry| entry["reason"] == "generated source file"),
-        "{report:#}"
-    );
+    assert!(skipped.iter().all(|entry| entry["reason"] == "generated source file"), "{report:#}");
 }
 
 #[test]
@@ -1293,11 +1267,7 @@ fn cli_seams_changed_only_scans_only_changed_files_and_rejects_missing_diff_base
     write_source(&repo, "src/changed.rs", "pub fn ok() -> u32 { 42 }\n");
 
     let run_git = |args: &[&str]| {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .status()
-            .expect("run git");
+        let status = Command::new("git").args(args).current_dir(&repo).status().expect("run git");
         assert!(status.success(), "git {args:?} failed");
     };
     run_git(&["init", "-q"]);
@@ -1372,11 +1342,7 @@ pub fn is_blake3_hex(s: &str) -> bool {
 }
 "#,
     );
-    write_source(
-        &repo,
-        "src/generated.rs",
-        "// @generated\npub struct Gen { pub blake3_hex: String }\n",
-    );
+    write_source(&repo, "src/generated.rs", "// @generated\npub struct Gen { pub blake3_hex: String }\n");
 
     let run_seams = |extra: &[&str]| {
         Command::new(CARGO_OCTET_BIN)
@@ -1400,11 +1366,7 @@ pub fn is_blake3_hex(s: &str) -> bool {
     let warm = run_seams(&["--cache-dir", cache_str]);
     assert!(warm.status.success(), "warm run failed: {}", String::from_utf8_lossy(&warm.stderr));
     let uncached = run_seams(&["--cache-dir", cache_str, "--no-cache"]);
-    assert!(
-        uncached.status.success(),
-        "uncached run failed: {}",
-        String::from_utf8_lossy(&uncached.stderr)
-    );
+    assert!(uncached.status.success(), "uncached run failed: {}", String::from_utf8_lossy(&uncached.stderr));
 
     assert_eq!(cold.stdout, warm.stdout, "cold and warm JSON must be bit-for-bit identical");
     assert_eq!(cold.stdout, uncached.stdout, "cached and --no-cache JSON must be bit-for-bit identical");
@@ -1420,11 +1382,7 @@ pub fn is_blake3_hex(s: &str) -> bool {
         "pub struct Payload { pub label: String }\npub fn clean(s: &str) -> bool { !s.is_empty() }\n",
     );
     let after_edit = run_seams(&["--cache-dir", cache_str]);
-    assert!(
-        after_edit.status.success(),
-        "post-edit run failed: {}",
-        String::from_utf8_lossy(&after_edit.stderr)
-    );
+    assert!(after_edit.status.success(), "post-edit run failed: {}", String::from_utf8_lossy(&after_edit.stderr));
     let after_json: serde_json::Value = serde_json::from_slice(&after_edit.stdout).expect("parse post-edit JSON");
     assert!(after_json["diagnostics"].as_array().expect("diagnostics").is_empty(), "{after_json:#}");
 }
@@ -1506,11 +1464,7 @@ fn cli_seams_nickel_drift_detects_uppercase_hex_in_json_and_sarif_with_witness_a
     assert_eq!(diag["relation"], "strictly-weaker", "{diag:#}");
     assert_eq!(diag["witness"], expected_witness, "{diag:#}");
     let suggested_fix = diag["suggested_fix"].as_object().expect("suggested_fix object");
-    assert_eq!(
-        suggested_fix["replacement_snippet"].as_str(),
-        Some("\"^[0-9a-f]{64}$\""),
-        "{diag:#}"
-    );
+    assert_eq!(suggested_fix["replacement_snippet"].as_str(), Some("\"^[0-9a-f]{64}$\""), "{diag:#}");
     assert!(suggested_fix["byte_start"].as_u64().is_some(), "{diag:#}");
     assert!(suggested_fix["byte_end"].as_u64().is_some(), "{diag:#}");
 
@@ -1538,10 +1492,7 @@ fn cli_seams_nickel_drift_detects_uppercase_hex_in_json_and_sarif_with_witness_a
     let sarif: serde_json::Value = serde_json::from_slice(&sarif_out.stdout).expect("parse nickel-drift SARIF");
     assert_eq!(sarif["version"], "2.1.0");
     let results = sarif["runs"][0]["results"].as_array().expect("SARIF results");
-    let result = results
-        .iter()
-        .find(|r| r["ruleId"] == "vein/nickel-drift")
-        .expect("vein/nickel-drift SARIF result");
+    let result = results.iter().find(|r| r["ruleId"] == "vein/nickel-drift").expect("vein/nickel-drift SARIF result");
     let props = result["properties"].as_object().expect("SARIF properties");
     assert_eq!(props["drift_symbol"], "Blake3HexContract", "{result:#}");
     assert_eq!(props["drift_path"], "contracts.ncl", "{result:#}");
@@ -1552,8 +1503,63 @@ fn cli_seams_nickel_drift_detects_uppercase_hex_in_json_and_sarif_with_witness_a
     let fixes = result["fixes"].as_array().expect("SARIF fixes[]");
     assert_eq!(fixes.len(), 1, "{result:#}");
     assert_eq!(
-        fixes[0]["artifactChanges"][0]["replacements"][0]["insertedContent"]["text"],
-        "\"^[0-9a-f]{64}$\"",
+        fixes[0]["artifactChanges"][0]["replacements"][0]["insertedContent"]["text"], "\"^[0-9a-f]{64}$\"",
         "{result:#}"
+    );
+}
+
+#[test]
+fn seams_skips_external_test_module_files_unless_include_tests() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("external-tests-skip");
+    write_source(&repo, "src/lib.rs", "pub fn ok() -> i32 { 1 }\n");
+    write_source(
+        &repo,
+        "src/ink/tests.rs",
+        r#"
+fn helper_a(x: i32) -> i32 {
+    let a = x + 1;
+    let b = a * 2;
+    let c = b + 3;
+    let d = c * 4;
+    let e = d + 5;
+    let f = e * 6;
+    f + a + b + c + d + e
+}
+
+fn helper_b(x: i32) -> i32 {
+    let a = x + 1;
+    let b = a * 2;
+    let c = b + 3;
+    let d = c * 4;
+    let e = d + 5;
+    let f = e * 6;
+    f + a + b + c + d + e
+}
+"#,
+    );
+
+    let default_out = Command::new(CARGO_OCTET_BIN)
+        .args(["octet", "seams", "--output-format", "json"])
+        .arg(&repo)
+        .output()
+        .expect("run seams default");
+    assert!(default_out.status.success(), "{}", String::from_utf8_lossy(&default_out.stderr));
+    let default_report: serde_json::Value = serde_json::from_slice(&default_out.stdout).expect("parse default json");
+    assert_eq!(
+        default_report["files_scanned"], 1,
+        "src/ink/tests.rs must be skipped by default: {default_report:#}"
+    );
+
+    let include_out = Command::new(CARGO_OCTET_BIN)
+        .args(["octet", "seams", "--include-tests", "--output-format", "json"])
+        .arg(&repo)
+        .output()
+        .expect("run seams --include-tests");
+    assert!(include_out.status.success(), "{}", String::from_utf8_lossy(&include_out.stderr));
+    let include_report: serde_json::Value = serde_json::from_slice(&include_out.stdout).expect("parse include json");
+    assert_eq!(
+        include_report["files_scanned"], 2,
+        "src/ink/tests.rs must be scanned with --include-tests: {include_report:#}"
     );
 }

@@ -64,6 +64,7 @@ pub enum IdeProfile {
     Robust,
     BoundedSystems,
     DeterministicCore,
+    Workspace,
 }
 
 impl IdeProfile {
@@ -72,8 +73,9 @@ impl IdeProfile {
             "robust" => Ok(Self::Robust),
             "bounded-systems" => Ok(Self::BoundedSystems),
             "deterministic-core" => Ok(Self::DeterministicCore),
+            "workspace" => Ok(Self::Workspace),
             other => Err(format!(
-                "unsupported `--profile` value `{other}`; expected `robust`, `bounded-systems`, or `deterministic-core`"
+                "unsupported `--profile` value `{other}`; expected `robust`, `bounded-systems`, `deterministic-core`, or `workspace`"
             )),
         }
     }
@@ -84,6 +86,7 @@ impl IdeProfile {
             Self::Robust => "robust",
             Self::BoundedSystems => "bounded-systems",
             Self::DeterministicCore => "deterministic-core",
+            Self::Workspace => "workspace",
         }
     }
 }
@@ -102,14 +105,13 @@ pub struct IdeConfigDocument {
 
 #[must_use]
 pub fn override_command(profile: IdeProfile) -> Vec<String> {
-    vec![
-        "cargo".to_owned(),
-        "octet".to_owned(),
-        "check".to_owned(),
-        "--profile".to_owned(),
-        profile.as_str().to_owned(),
-        CargoMessageFormat::JsonDiagnosticRenderedAnsi.cargo_flag().to_owned(),
-    ]
+    let mut command = vec!["cargo".to_owned(), "octet".to_owned(), "check".to_owned()];
+    if profile != IdeProfile::Workspace {
+        command.push("--profile".to_owned());
+        command.push(profile.as_str().to_owned());
+    }
+    command.push(CargoMessageFormat::JsonDiagnosticRenderedAnsi.cargo_flag().to_owned());
+    command
 }
 
 #[must_use]
@@ -135,8 +137,8 @@ pub fn render_editor_snippet(editor: IdeEditor, profile: IdeProfile) -> Result<S
             let value = serde_json::json!({
                 "rust-analyzer.check.overrideCommand": command,
             });
-            let mut rendered = serde_json::to_string_pretty(&value)
-                .map_err(|error| format!("serialize vscode config: {error}"))?;
+            let mut rendered =
+                serde_json::to_string_pretty(&value).map_err(|error| format!("serialize vscode config: {error}"))?;
             rendered.push('\n');
             Ok(rendered)
         }
@@ -158,8 +160,8 @@ pub fn render_editor_snippet(editor: IdeEditor, profile: IdeProfile) -> Result<S
                     }
                 }
             });
-            let mut rendered = serde_json::to_string_pretty(&value)
-                .map_err(|error| format!("serialize zed config: {error}"))?;
+            let mut rendered =
+                serde_json::to_string_pretty(&value).map_err(|error| format!("serialize zed config: {error}"))?;
             rendered.push('\n');
             Ok(rendered)
         }
@@ -202,7 +204,9 @@ pub fn render_output(args: &IdeConfigArgs) -> Result<String, String> {
             rendered.push('\n');
             Ok(rendered)
         }
-        OutputFormat::Sarif => Err("`--output-format sarif` is not supported for `ide-config`; use `human` or `json`".to_owned()),
+        OutputFormat::Sarif => {
+            Err("`--output-format sarif` is not supported for `ide-config`; use `human` or `json`".to_owned())
+        }
     }
 }
 
@@ -221,17 +225,14 @@ mod tests {
 
     #[test]
     fn override_command_pins_profile_and_ansi_json_format() {
-        assert_eq!(
-            override_command(IdeProfile::DeterministicCore),
-            vec![
-                "cargo",
-                "octet",
-                "check",
-                "--profile",
-                "deterministic-core",
-                "--message-format=json-diagnostic-rendered-ansi",
-            ]
-        );
+        assert_eq!(override_command(IdeProfile::DeterministicCore), vec![
+            "cargo",
+            "octet",
+            "check",
+            "--profile",
+            "deterministic-core",
+            "--message-format=json-diagnostic-rendered-ansi",
+        ]);
     }
 
     #[test]
@@ -272,17 +273,14 @@ mod tests {
             .and_then(toml::Value::as_array)
             .expect("overrideCommand array");
         let strings: Vec<&str> = cmd.iter().filter_map(toml::Value::as_str).collect();
-        assert_eq!(
-            strings,
-            vec![
-                "cargo",
-                "octet",
-                "check",
-                "--profile",
-                "robust",
-                "--message-format=json-diagnostic-rendered-ansi",
-            ]
-        );
+        assert_eq!(strings, vec![
+            "cargo",
+            "octet",
+            "check",
+            "--profile",
+            "robust",
+            "--message-format=json-diagnostic-rendered-ansi",
+        ]);
     }
 
     #[test]
@@ -324,9 +322,17 @@ mod tests {
         ];
 
         for (raw, expected, is_json) in formats {
-            let split_argv = ["cargo", "octet", "check", "--profile", "robust", "--message-format", raw]
-                .into_iter()
-                .map(std::ffi::OsString::from);
+            let split_argv = [
+                "cargo",
+                "octet",
+                "check",
+                "--profile",
+                "robust",
+                "--message-format",
+                raw,
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from);
             let parsed_split = crate::cli::parse(split_argv).expect("split message-format parses");
             let crate::cli::CommandArgs::Check(check_split) = parsed_split else {
                 panic!("expected Check command");
@@ -351,5 +357,20 @@ mod tests {
                 .map(std::ffi::OsString::from),
         );
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn workspace_profile_omits_profile_flag_to_honor_consumer_dylint_toml() {
+        assert_eq!(IdeProfile::parse("workspace").expect("workspace parses"), IdeProfile::Workspace);
+        assert_eq!(override_command(IdeProfile::Workspace), vec![
+            "cargo".to_owned(),
+            "octet".to_owned(),
+            "check".to_owned(),
+            "--message-format=json-diagnostic-rendered-ansi".to_owned(),
+        ]);
+        let snippet = render_editor_snippet(IdeEditor::RustAnalyzer, IdeProfile::Workspace).expect("snippet renders");
+        let parsed: serde_json::Value = serde_json::from_str(&snippet).expect("valid json");
+        let cmd = parsed["check"]["overrideCommand"].as_array().expect("overrideCommand");
+        assert!(!cmd.iter().any(|v| v == "--profile"), "workspace mode must omit --profile: {parsed:#}");
     }
 }

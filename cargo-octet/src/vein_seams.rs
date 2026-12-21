@@ -564,15 +564,12 @@ fn collect_nickel_drift_diagnostics(
             continue;
         }
         let relation = drift_relation_label(finding.relation);
-        let canonical_import = format!(
-            "{}/{}:{}",
-            finding.canonical_repo, finding.canonical_path, finding.canonical_symbol
-        );
+        let canonical_import =
+            format!("{}/{}:{}", finding.canonical_repo, finding.canonical_path, finding.canonical_symbol);
         let newtype_recommendation =
             format!("Tighten `{}` regex to `{}`", finding.drift_symbol, finding.canonical_regex);
-        let repair = source_by_key
-            .get(&(finding.drift_repo.as_str(), finding.drift_path.as_str()))
-            .and_then(|source| {
+        let repair =
+            source_by_key.get(&(finding.drift_repo.as_str(), finding.drift_path.as_str())).and_then(|source| {
                 plan_nickel_regex_repair(source, &finding.drift_symbol, finding.drift_line, &finding.canonical_regex)
                     .map(|planned| (*source, planned))
             });
@@ -782,7 +779,12 @@ const BUILTIN_DOMAIN_VALIDATORS: &[BuiltinDomainValidator] = &[
         canonical_repo: "content-identity-core",
         canonical_path: "src/lib.rs",
         newtype_name: "Blake3Hex",
-        aliases: &["is_blake3_hex", "valid_blake3_hex", "is_valid_blake3_hex", "check_blake3_hex"],
+        aliases: &[
+            "is_blake3_hex",
+            "valid_blake3_hex",
+            "is_valid_blake3_hex",
+            "check_blake3_hex",
+        ],
         canonical_source: "pub fn is_blake3_hex(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) }",
     },
     BuiltinDomainValidator {
@@ -791,7 +793,12 @@ const BUILTIN_DOMAIN_VALIDATORS: &[BuiltinDomainValidator] = &[
         canonical_repo: "content-identity-core",
         canonical_path: "src/lib.rs",
         newtype_name: "B3Digest",
-        aliases: &["is_b3_digest", "valid_b3_digest", "is_valid_b3_digest", "is_prefixed_blake3"],
+        aliases: &[
+            "is_b3_digest",
+            "valid_b3_digest",
+            "is_valid_b3_digest",
+            "is_prefixed_blake3",
+        ],
         canonical_source: "pub fn is_b3_digest(s: &str) -> bool { s.strip_prefix(\"b3:\").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())) }",
     },
     BuiltinDomainValidator {
@@ -800,7 +807,13 @@ const BUILTIN_DOMAIN_VALIDATORS: &[BuiltinDomainValidator] = &[
         canonical_repo: "content-identity-core",
         canonical_path: "src/lib.rs",
         newtype_name: "GitRevision",
-        aliases: &["is_git_revision", "valid_git_revision", "is_valid_git_revision", "is_git_sha", "is_git_oid"],
+        aliases: &[
+            "is_git_revision",
+            "valid_git_revision",
+            "is_valid_git_revision",
+            "is_git_sha",
+            "is_git_oid",
+        ],
         canonical_source: "pub fn is_git_revision(s: &str) -> bool { s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) }",
     },
     BuiltinDomainValidator {
@@ -1054,9 +1067,7 @@ fn collect_raw_domain_validator_diagnostics_for_file(
         let ident_line = item_fn.sig.ident.span().start().line.max(1);
         let end_line = item_fn.block.brace_token.span.close().end().line.max(start_line);
         let param_name = single_str_param_name(&item_fn.sig).unwrap_or_else(|| "value".to_owned());
-        let algo_hash = lower_item_fn(item_fn)
-            .and_then(|expr| canonicalize_algo_expr(&expr))
-            .map(|(_, hash)| hash);
+        let algo_hash = lower_item_fn(item_fn).and_then(|expr| canonicalize_algo_expr(&expr)).map(|(_, hash)| hash);
         let lit_hash = literal_hashes
             .get(&(symbol.clone(), start_line))
             .or_else(|| literal_hashes.get(&(symbol.clone(), ident_line)))
@@ -1273,12 +1284,9 @@ fn parse_kamacite_receipt_bytes(bytes: &[u8], label: &str) -> Result<Vec<Registe
         if envelope.passed == Some(false) {
             return Err(format!("Kamacite receipt `{label}` reports `passed: false`"));
         }
-        envelope
-            .receipt
-            .ok_or_else(|| format!("Kamacite receipt `{label}` has null `receipt` payload"))?
+        envelope.receipt.ok_or_else(|| format!("Kamacite receipt `{label}` has null `receipt` payload"))?
     } else {
-        serde_json::from_value(value)
-            .map_err(|error| format!("invalid Kamacite receipt `{label}`: {error}"))?
+        serde_json::from_value(value).map_err(|error| format!("invalid Kamacite receipt `{label}`: {error}"))?
     };
     if receipt.schema_version != KAMACITE_DOMAIN_TYPES_SCHEMA {
         return Err(format!(
@@ -1561,11 +1569,7 @@ fn collect_public_boundary_sites<'a>(
                 }
                 let self_ty = &item_impl.self_ty;
                 let self_ty_name = quote::quote!(#self_ty).to_string();
-                let type_prefix = self_ty_name
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("impl")
-                    .to_owned();
+                let type_prefix = self_ty_name.split_whitespace().next().unwrap_or("impl").to_owned();
                 for impl_item in &item_impl.items {
                     if let syn::ImplItem::Fn(method) = impl_item {
                         if !include_tests && method.attrs.iter().any(is_cfg_test_attr) {
@@ -1592,11 +1596,7 @@ fn collect_public_boundary_sites<'a>(
     }
 }
 
-fn collect_fn_param_sites<'a>(
-    sig: &'a syn::Signature,
-    fn_symbol: &str,
-    out: &mut Vec<RawDomainBoundarySite<'a>>,
-) {
+fn collect_fn_param_sites<'a>(sig: &'a syn::Signature, fn_symbol: &str, out: &mut Vec<RawDomainBoundarySite<'a>>) {
     for arg in &sig.inputs {
         let syn::FnArg::Typed(pat_type) = arg else {
             continue;
@@ -1636,9 +1636,7 @@ fn collect_raw_domain_string_diagnostics_for_file(
     for site in sites {
         let lower_name = site.ident_name.to_ascii_lowercase();
         let Some(reg) = registry.iter().find(|entry| {
-            repo != entry.canonical_repo
-                && repo != entry.canonical_crate
-                && entry.field_names.contains(&lower_name)
+            repo != entry.canonical_repo && repo != entry.canonical_crate && entry.field_names.contains(&lower_name)
         }) else {
             continue;
         };
@@ -2065,6 +2063,11 @@ fn is_skipped_dir(name: &str, include_tests: bool) -> bool {
         || (!include_tests && TEST_DIRS.contains(&name))
 }
 
+fn is_skipped_rust_test_file(name: &str, include_tests: bool) -> bool {
+    !include_tests
+        && (name == "tests.rs" || name == "test.rs" || name.ends_with("_tests.rs") || name.ends_with("_test.rs"))
+}
+
 /// Bounded, symlink-free walk of one target directory.
 struct Walker<'a> {
     root: SourceRoot,
@@ -2098,7 +2101,10 @@ impl Walker<'_> {
                         ));
                     }
                     RootEntryKind::Dir => pending.push((child, depth + 1)),
-                    RootEntryKind::File if name.ends_with(RUST_SOURCE_SUFFIX) => {
+                    RootEntryKind::File
+                        if name.ends_with(RUST_SOURCE_SUFFIX)
+                            && !is_skipped_rust_test_file(name, self.include_tests) =>
+                    {
                         self.read_source(corpus, &child, entry.len, SourceKind::Rust, single_file)?;
                     }
                     RootEntryKind::File if self.include_nickel && name.ends_with(NICKEL_SOURCE_SUFFIX) => {
@@ -2136,11 +2142,8 @@ impl Walker<'_> {
     }
 
     fn classify_changed_path(&self, relative: &RootRelativePath) -> Result<Option<SourceKind>, String> {
-        let components: Vec<&str> = relative
-            .as_path()
-            .components()
-            .filter_map(|component| component.as_os_str().to_str())
-            .collect();
+        let components: Vec<&str> =
+            relative.as_path().components().filter_map(|component| component.as_os_str().to_str()).collect();
         if components.is_empty() || components.len() != relative.as_path().components().count() {
             return Ok(None);
         }
@@ -2163,7 +2166,11 @@ impl Walker<'_> {
             return Ok(None);
         }
         if file_name.ends_with(RUST_SOURCE_SUFFIX) {
-            Ok(Some(SourceKind::Rust))
+            if is_skipped_rust_test_file(file_name, self.include_tests) {
+                Ok(None)
+            } else {
+                Ok(Some(SourceKind::Rust))
+            }
         } else if self.include_nickel && file_name.ends_with(NICKEL_SOURCE_SUFFIX) {
             Ok(Some(SourceKind::Nickel))
         } else {
@@ -2196,9 +2203,7 @@ impl Walker<'_> {
             Ok(source) => {
                 if kind == SourceKind::Rust {
                     let rel_path = relative.display();
-                    let file_blake3 = single_file
-                        .cache
-                        .map(|_| blake3::hash(source.as_bytes()).to_hex().to_string());
+                    let file_blake3 = single_file.cache.map(|_| blake3::hash(source.as_bytes()).to_hex().to_string());
                     if let (Some(cache), Some(hash)) = (single_file.cache, file_blake3.as_deref())
                         && let Some(mut cached) = cache.get(hash, &single_file.rule_flags_fingerprint, self.repo)?
                     {
@@ -2308,10 +2313,7 @@ fn render_human(
             diagnostic.message
         ));
         if let Some(fix) = &entry.suggested_fix {
-            out.push_str(&format!(
-                "  suggested fix: {} | {}\n",
-                fix.canonical_import, fix.newtype_recommendation
-            ));
+            out.push_str(&format!("  suggested fix: {} | {}\n", fix.canonical_import, fix.newtype_recommendation));
         }
     }
     for skipped in &corpus.skipped {
@@ -2486,33 +2488,16 @@ fn extra_diagnostic_sarif_result(entry: &SeamDiagnostic, rule_index: usize) -> s
     ]);
     let mut properties = serde_json::Map::new();
     properties.insert("symbol".to_owned(), serde_json::Value::String(diagnostic.symbol.clone()));
-    properties.insert(
-        "counterpartSymbol".to_owned(),
-        serde_json::Value::String(diagnostic.counterpart_symbol.clone()),
-    );
-    properties.insert(
-        "similarity".to_owned(),
-        serde_json::Value::String(format!("{:.3}", diagnostic.jaccard)),
-    );
+    properties.insert("counterpartSymbol".to_owned(), serde_json::Value::String(diagnostic.counterpart_symbol.clone()));
+    properties.insert("similarity".to_owned(), serde_json::Value::String(format!("{:.3}", diagnostic.jaccard)));
     if let Some(fix) = &entry.suggested_fix {
         let mut fix_obj = serde_json::Map::new();
-        fix_obj.insert(
-            "canonical_import".to_owned(),
-            serde_json::Value::String(fix.canonical_import.clone()),
-        );
-        fix_obj.insert(
-            "newtype_recommendation".to_owned(),
-            serde_json::Value::String(fix.newtype_recommendation.clone()),
-        );
-        fix_obj.insert(
-            "replacement_snippet".to_owned(),
-            serde_json::Value::String(fix.replacement_snippet.clone()),
-        );
+        fix_obj.insert("canonical_import".to_owned(), serde_json::Value::String(fix.canonical_import.clone()));
+        fix_obj
+            .insert("newtype_recommendation".to_owned(), serde_json::Value::String(fix.newtype_recommendation.clone()));
+        fix_obj.insert("replacement_snippet".to_owned(), serde_json::Value::String(fix.replacement_snippet.clone()));
         if let Some(replacement_type) = &fix.replacement_type {
-            fix_obj.insert(
-                "replacement_type".to_owned(),
-                serde_json::Value::String(replacement_type.clone()),
-            );
+            fix_obj.insert("replacement_type".to_owned(), serde_json::Value::String(replacement_type.clone()));
         }
         if let Some(byte_start) = fix.byte_start {
             fix_obj.insert("byte_start".to_owned(), serde_json::json!(byte_start));
@@ -2531,10 +2516,7 @@ fn extra_diagnostic_sarif_result(entry: &SeamDiagnostic, rule_index: usize) -> s
         if let Some(rev) = &nd.reverse_witness {
             properties.insert("reverse_witness".to_owned(), serde_json::Value::String(rev.clone()));
         }
-        properties.insert(
-            "canonical_regex".to_owned(),
-            serde_json::Value::String(nd.canonical_regex.clone()),
-        );
+        properties.insert("canonical_regex".to_owned(), serde_json::Value::String(nd.canonical_regex.clone()));
         properties.insert("drift_regex".to_owned(), serde_json::Value::String(nd.drift_regex.clone()));
     }
     let primary_region = sarif_region(start_line, end_line, entry.suggested_fix.as_ref());
@@ -2679,8 +2661,8 @@ fn resolve_diff_ranges_by_repo(
     let git = git_program()?;
     let mut by_repo = DiffRangesByRepo::new();
     for (target, path) in targets.iter().zip(paths) {
-        let canonical =
-            std::fs::canonicalize(path).map_err(|error| format!("resolve seams target `{}`: {error}", path.display()))?;
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|error| format!("resolve seams target `{}`: {error}", path.display()))?;
         let prefix = run_git_command(&git, &canonical, &["rev-parse", "--show-prefix"])?;
         let prefix = prefix.trim().trim_start_matches("./");
         let range_spec = format!("{diff_base}...HEAD");
@@ -2798,10 +2780,7 @@ fn parse_plus_header(line: &str, repo_prefix: &str) -> Option<Option<String>> {
     if trimmed == "/dev/null" {
         return Some(None);
     }
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|inner| inner.strip_suffix('"'))
-        .unwrap_or(trimmed);
+    let unquoted = trimmed.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')).unwrap_or(trimmed);
     let normalized = unquoted.strip_prefix("b/").unwrap_or(unquoted).trim_start_matches("./");
     if normalized.is_empty() {
         return Some(None);
@@ -3805,10 +3784,7 @@ fn private_helper(b3_digest: &str) -> bool {
         assert_eq!(exit_code(&args, &outcome), SEAMS_FOUND_EXIT);
 
         let report: serde_json::Value = serde_json::from_str(&outcome.rendered).expect("valid json");
-        assert_eq!(
-            report["rule_counts"]["octet.seams.raw_domain_string_field"], 6,
-            "{report:#}"
-        );
+        assert_eq!(report["rule_counts"]["octet.seams.raw_domain_string_field"], 6, "{report:#}");
         let diags = diagnostics_of(&report);
         assert_eq!(diags.len(), 6, "{report:#}");
 
@@ -3916,10 +3892,7 @@ fn private_helper(b3_digest: &str) -> bool {
             "json",
             repo.to_str().expect("utf8"),
         ]);
-        assert_eq!(
-            report["rule_counts"]["octet.seams.raw_domain_string_field"], 2,
-            "{report:#}"
-        );
+        assert_eq!(report["rule_counts"]["octet.seams.raw_domain_string_field"], 2, "{report:#}");
         let diags = diagnostics_of(&report);
         assert_eq!(diags[0]["symbol"], "TenantRequest::tenant_slug");
         assert_eq!(diags[0]["suggested_fix"]["canonical_import"], "use onix_domain_types::TenantSlug;");
@@ -3930,11 +3903,8 @@ fn private_helper(b3_digest: &str) -> bool {
 
         // Fail closed on wrong schema_version or passed=false.
         let bad_receipt = temp.path().join("bad-receipt.json");
-        std::fs::write(
-            &bad_receipt,
-            serde_json::json!({ "passed": false, "receipt": null }).to_string(),
-        )
-        .expect("write bad receipt");
+        std::fs::write(&bad_receipt, serde_json::json!({ "passed": false, "receipt": null }).to_string())
+            .expect("write bad receipt");
         let bad_args = parse_args(&[
             "--kamacite-receipt",
             bad_receipt.to_str().expect("utf8"),
@@ -4054,11 +4024,9 @@ pub fn is_blake3_hex(s: &str) -> bool {
             fs::create_dir_all(&real_dir).expect("create real target");
             let symlink_dir = temp.path().join("symlink-cache");
             std::os::unix::fs::symlink(&real_dir, &symlink_dir).expect("create symlink");
-            let err = execute(
-                &parse_args(&["--cache-dir", symlink_dir.to_str().expect("utf8"), repo_str]),
-                DEFAULT_LIMITS,
-            )
-            .expect_err("symlink cache dir must be refused");
+            let err =
+                execute(&parse_args(&["--cache-dir", symlink_dir.to_str().expect("utf8"), repo_str]), DEFAULT_LIMITS)
+                    .expect_err("symlink cache dir must be refused");
             assert!(err.contains("symlink"), "{err}");
 
             // Symlinked cache entry also fails closed.
@@ -4087,11 +4055,7 @@ pub fn is_blake3_hex(s: &str) -> bool {
     fn vein_seams_changed_only_scans_only_changed_files_and_keeps_diff_base_intact() {
         let temp = tempfile::tempdir().expect("tempdir");
         let repo = temp.path().join("changed-only-repo");
-        write(
-            &repo,
-            "src/untouched_a.rs",
-            "pub struct UntouchedA { pub blake3_hex: String }\n",
-        );
+        write(&repo, "src/untouched_a.rs", "pub struct UntouchedA { pub blake3_hex: String }\n");
         write(
             &repo,
             "src/untouched_b.rs",
@@ -4134,10 +4098,7 @@ pub fn is_blake3_hex(s: &str) -> bool {
         assert_eq!(fast_report["files_scanned"], 1, "{fast_report:#}");
         assert_eq!(fast_report["rule_counts"]["octet.seams.raw_domain_validator"], 1, "{fast_report:#}");
         assert_eq!(fast_report["rule_counts"]["octet.seams.raw_domain_string_field"], 1, "{fast_report:#}");
-        assert!(
-            diagnostics_of(&fast_report).iter().all(|d| d["path"] == "src/touched.rs"),
-            "{fast_report:#}"
-        );
+        assert!(diagnostics_of(&fast_report).iter().all(|d| d["path"] == "src/touched.rs"), "{fast_report:#}");
 
         // Without `--changed-only`, `--diff-base HEAD` still scans all 3 files (preserving
         // cross-file clone detection against untouched files) and filters to the diff range.
@@ -4154,9 +4115,6 @@ pub fn is_blake3_hex(s: &str) -> bool {
         assert_eq!(full_report["rule_counts"]["vein/exact-clone"], 1, "{full_report:#}");
         assert_eq!(full_report["rule_counts"]["octet.seams.raw_domain_validator"], 1, "{full_report:#}");
         assert_eq!(full_report["rule_counts"]["octet.seams.raw_domain_string_field"], 1, "{full_report:#}");
-        assert!(
-            diagnostics_of(&full_report).iter().all(|d| d["path"] == "src/touched.rs"),
-            "{full_report:#}"
-        );
+        assert!(diagnostics_of(&full_report).iter().all(|d| d["path"] == "src/touched.rs"), "{full_report:#}");
     }
 }

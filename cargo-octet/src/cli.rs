@@ -760,10 +760,10 @@ Usage:
   cargo octet evidence-index codebase html --index PATH [--output PATH]
   cargo octet fingerprint [--check|--update|--diff] [PATHS...]
   cargo octet fix --plan PATH [--root PATH] [--dry-run] [--output-format human|json]
-  cargo octet guard <FILE> [--stdin] [--pure-core] [--kamacite-receipt PATH]... [--quantity-receipt PATH]... [--daemon-socket PATH] [--fix] [--fail-on-findings] [--output-format human|json]
+  cargo octet guard [PATHS...] [--changed-only] [--diff-base REV] [--stdin] [--pure-core] [--kamacite-receipt PATH]... [--quantity-receipt PATH]... [--daemon-socket PATH] [--fix] [--fail-on-findings] [--fail-on-errors] [--output-format human|json]
   cargo octet lsp [--repo DIR] [--quantity-receipt PATH] [--domain-receipt PATH] [--mneme-guards PATH]
   cargo octet mcp
-  cargo octet ide-config --editor rust-analyzer|vscode|helix|zed [--profile robust|bounded-systems|deterministic-core] [--output-format human|json]
+  cargo octet ide-config --editor rust-analyzer|vscode|helix|zed [--profile robust|bounded-systems|deterministic-core|workspace] [--output-format human|json]
   cargo octet init [--repo PATH] [--profile robust|bounded-systems|deterministic-core] [--dry-run] [--force] [--output-format human|json]
   cargo octet migrate <start|status|apply-safe> [--manifest PATH]
   cargo octet migrate session plan|status|verify --session PATH [--output-format human|json]
@@ -872,7 +872,7 @@ Modes (mutually exclusive; default --check): --check, --write, --update, --diff.
 const IDE_CONFIG_HELP: &str = "cargo octet ide-config
 
 Usage:
-  cargo octet ide-config --editor rust-analyzer|vscode|helix|zed [--profile robust|bounded-systems|deterministic-core] [--output-format human|json]
+  cargo octet ide-config --editor rust-analyzer|vscode|helix|zed [--profile robust|bounded-systems|deterministic-core|workspace] [--output-format human|json]
 
 Emits deterministic editor configuration wiring rust-analyzer's check.overrideCommand to `cargo octet check --profile <profile> --message-format=json-diagnostic-rendered-ansi`, alongside `cargo octet lsp` for instant <2ms diagnostics and quick-fixes.
 ";
@@ -3847,12 +3847,7 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
                 };
                 cross_repo = Some((flag, policy));
             }
-            "--output-format"
-            | "--min-tokens"
-            | "--fleet-index"
-            | "--mir-json"
-            | "--diff-base"
-            | "--emit-rustfix"
+            "--output-format" | "--min-tokens" | "--fleet-index" | "--mir-json" | "--diff-base" | "--emit-rustfix"
             | "--cache-dir" => {
                 return Err(format!("`{flag}` may be provided only once"));
             }
@@ -3921,9 +3916,7 @@ fn parse_init(args: &[String]) -> Result<InitArgs, String> {
                 return Ok(value);
             }
             index += 1;
-            args.get(index)
-                .map(String::as_str)
-                .ok_or_else(|| format!("missing value after `{flag}`"))
+            args.get(index).map(String::as_str).ok_or_else(|| format!("missing value after `{flag}`"))
         };
 
         match flag {
@@ -3945,7 +3938,7 @@ fn parse_init(args: &[String]) -> Result<InitArgs, String> {
                 let parsed = parse_output_format(take_value()?)?;
                 if parsed == OutputFormat::Sarif {
                     return Err(
-                        "`cargo octet init` does not support `--output-format sarif`; use `human` or `json`".to_owned(),
+                        "`cargo octet init` does not support `--output-format sarif`; use `human` or `json`".to_owned()
                     );
                 }
                 output_format = Some(parsed);
@@ -5250,10 +5243,10 @@ mod tests {
         assert!(args.nickel_drift);
         assert!(args.ban_raw_domain_validators);
         assert!(args.ban_raw_domain_strings);
-        assert_eq!(
-            args.kamacite_receipts,
-            vec![Path::new("receipt-a.json").to_path_buf(), Path::new("receipt-b.json").to_path_buf()]
-        );
+        assert_eq!(args.kamacite_receipts, vec![
+            Path::new("receipt-a.json").to_path_buf(),
+            Path::new("receipt-b.json").to_path_buf()
+        ]);
         assert_eq!(args.emit_rustfix, Some(Path::new("fixes.json").to_path_buf()));
         assert_eq!(args.mir_json, Some(Path::new("mir-manifest.json").to_path_buf()));
         assert_eq!(args.diff_base.as_deref(), Some("origin/main"));
@@ -5312,7 +5305,10 @@ mod tests {
             (&["--diff-base=-bad"][..], "`--diff-base` expects a git revision"),
             (&["--diff-base=main", "--diff-base=HEAD"][..], "`--diff-base` may be provided only once"),
             (&["--changed-only"][..], "`--changed-only` requires `--diff-base <REV>`"),
-            (&["--diff-base=HEAD", "--changed-only", "--changed-only"][..], "`--changed-only` may be provided only once"),
+            (
+                &["--diff-base=HEAD", "--changed-only", "--changed-only"][..],
+                "`--changed-only` may be provided only once",
+            ),
             (&["--diff-base=HEAD", "--changed-only=yes"][..], "unsupported seams argument `--changed-only=yes`"),
             (&["--cache-dir"][..], "missing value after `--cache-dir`"),
             (&["--cache-dir="][..], "`--cache-dir` expects a non-empty directory path"),
@@ -5329,10 +5325,7 @@ mod tests {
                 &["--rust-nickel-drift", "--rust-nickel-drift"][..],
                 "`--rust-nickel-drift` may be provided only once",
             ),
-            (
-                &["--nickel-drift", "--nickel-drift"][..],
-                "`--nickel-drift` may be provided only once",
-            ),
+            (&["--nickel-drift", "--nickel-drift"][..], "`--nickel-drift` may be provided only once"),
             (&["--nickel-drift=yes"][..], "unsupported seams argument `--nickel-drift=yes`"),
             (
                 &["--ban-raw-domain-validators", "--ban-raw-domain-validators"][..],
@@ -5357,10 +5350,7 @@ mod tests {
                 &["--ban-raw-domain-validators=yes"][..],
                 "unsupported seams argument `--ban-raw-domain-validators=yes`",
             ),
-            (
-                &["--ban-raw-domain-strings=yes"][..],
-                "unsupported seams argument `--ban-raw-domain-strings=yes`",
-            ),
+            (&["--ban-raw-domain-strings=yes"][..], "unsupported seams argument `--ban-raw-domain-strings=yes`"),
             (&["--output-format=json", "--output-format=json"][..], "`--output-format` may be provided only once"),
             (&["--include-tests=yes"][..], "unsupported seams argument `--include-tests=yes`"),
             (&["--exclude", "x"][..], "unsupported seams argument `--exclude`"),
