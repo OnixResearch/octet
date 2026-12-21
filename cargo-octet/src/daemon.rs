@@ -26,8 +26,8 @@ use crate::guard::{
     GUARD_SCHEMA_VERSION, GuardFinding, GuardReport, LineIndex, MnemeCompiledGuards, MnemeGuardRule, QuantityReceipt,
     RegisteredDomainType, analyze_nickel_source_with_context, analyze_nssa_source, analyze_rust_source_with_context,
     build_domain_type_registry, collect_mneme_guard_findings, load_sibling_nickel_sources,
-    parse_kamacite_receipt_bytes, parse_mneme_guards_bytes, parse_quantity_receipt_bytes, path_is_pure_core,
-    sort_findings,
+    parse_core_source_scopes_bytes, parse_kamacite_receipt_bytes, parse_mneme_guards_bytes,
+    parse_quantity_receipt_bytes, path_is_pure_core, sort_findings,
 };
 
 pub const DAEMON_RPC_SCHEMA: &str = "octet.daemon.rpc.v1";
@@ -799,23 +799,7 @@ fn auto_discover_file(repo: &Path, candidates: &[&str]) -> Option<PathBuf> {
 }
 
 fn parse_dylint_hot_config(bytes: &[u8], label: &str) -> Result<DylintHotConfig, String> {
-    let text = std::str::from_utf8(bytes).map_err(|error| format!("UTF-8 decode `{label}`: {error}"))?;
-    let doc: toml::Table = text.parse().map_err(|error| format!("parse `{label}`: {error}"))?;
-    let mut core_source_scopes = Vec::new();
-    for section in ["octet", "slotcar", "tigerstyle"] {
-        if let Some(table) = doc.get(section).and_then(toml::Value::as_table)
-            && let Some(items) = table.get("core_source_scopes").and_then(toml::Value::as_array)
-        {
-            for item in items {
-                if let Some(s) = item.as_str() {
-                    core_source_scopes.push(s.to_owned());
-                }
-            }
-            if !core_source_scopes.is_empty() {
-                break;
-            }
-        }
-    }
+    let core_source_scopes = parse_core_source_scopes_bytes(bytes, label)?;
     Ok(DylintHotConfig { core_source_scopes })
 }
 

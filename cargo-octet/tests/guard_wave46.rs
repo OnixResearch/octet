@@ -10,7 +10,14 @@ fn cargo_octet_bin() -> &'static str {
 }
 
 fn run_guard(args: &[&str], stdin_payload: Option<&str>) -> Output {
+    run_guard_in_dir(None, args, stdin_payload)
+}
+
+fn run_guard_in_dir(cwd: Option<&std::path::Path>, args: &[&str], stdin_payload: Option<&str>) -> Output {
     let mut cmd = Command::new(cargo_octet_bin());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
     cmd.arg("octet").arg("guard").args(args);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin_payload.is_some() {
@@ -515,4 +522,93 @@ fn guard_changed_only_defaults_to_head_and_fails_closed_outside_git() {
     assert_eq!(report["schema"], "octet.guard.batch.v1");
     assert_eq!(report["files_scanned"], 1, "{report:#}");
     assert_eq!(report["error_count"], 1, "{report:#}");
+}
+
+#[test]
+fn guard_auto_discovers_dylint_core_source_scopes_without_pure_core_flag() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        repo.path().join("dylint.toml"),
+        "[octet]\ncore_source_scopes = [\"crates/mneme-notes/src/\"]\n",
+    )
+    .expect("write dylint.toml");
+
+    let impure_src = r#"
+use std::fs::read_to_string;
+use std::time::SystemTime;
+
+pub fn impure() {
+    let _ = read_to_string("x");
+    let _ = SystemTime::now();
+}
+"#;
+
+    let in_scope_file = repo.path().join("crates/mneme-notes/src/foo.rs");
+    let out_of_scope_file = repo.path().join("crates/mneme-cli/src/bar.rs");
+    let sibling_prefix_file = repo.path().join("crates/mneme-notes/src_extra/baz.rs");
+    for file in [&in_scope_file, &out_of_scope_file, &sibling_prefix_file] {
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(file, impure_src).expect("write rs");
+    }
+
+    // 1. Non-`*-core/` file listed in dylint.toml's core_source_scopes triggers pure-core findings
+    //    under one-shot guard WITHOUT `--pure-core` (tested both with absolute path from external cwd
+    //    and relative path from repo root).
+    let in_scope_abs = in_scope_file.to_string_lossy().into_owned();
+    let out_in_scope = run_guard(&[&in_scope_abs, "--output-format=json", "--fail-on-findings"], None);
+    assert_eq!(out_in_scope.status.code(), Some(1), "{out_in_scope:?}");
+    let report_in_scope = parse_json_stdout(&out_in_scope);
+    let rules_in_scope = finding_rules(&report_in_scope);
+    assert!(rules_in_scope.iter().any(|r| r == "octet.guard.impure_core_io"), "{rules_in_scope:?}");
+    assert!(rules_in_scope.iter().any(|r| r == "octet.guard.ambient_clock"), "{rules_in_scope:?}");
+
+    let out_in_scope_rel = run_guard_in_dir(
+        Some(repo.path()),
+        &["crates/mneme-notes/src/foo.rs", "--output-format=json", "--fail-on-findings"],
+        None,
+    );
+    assert_eq!(out_in_scope_rel.status.code(), Some(1));
+    let rules_in_scope_rel = finding_rules(&parse_json_stdout(&out_in_scope_rel));
+    assert!(rules_in_scope_rel.iter().any(|r| r == "octet.guard.impure_core_io"), "{rules_in_scope_rel:?}");
+    assert!(rules_in_scope_rel.iter().any(|r| r == "octet.guard.ambient_clock"), "{rules_in_scope_rel:?}");
+
+    // 2. Files outside core_source_scopes (including sibling directory prefix `src_extra`) do NOT
+    //    trigger pure-core findings without `--pure-core`.
+    for outside in [&out_of_scope_file, &sibling_prefix_file] {
+        let outside_str = outside.to_string_lossy().into_owned();
+        let out_outside = run_guard(&[&outside_str, "--output-format=json", "--fail-on-findings"], None);
+        assert_eq!(out_outside.status.code(), Some(0), "{}", outside.display());
+        let report_outside = parse_json_stdout(&out_outside);
+        assert_eq!(report_outside["finding_count"], 0, "{report_outside:#}");
+    }
+
+    // 3. Explicit `--pure-core` still forces pure-core checks on all scanned paths.
+    let out_of_scope_str = out_of_scope_file.to_string_lossy().into_owned();
+    let out_forced = run_guard(&[&out_of_scope_str, "--pure-core", "--output-format=json", "--fail-on-findings"], None);
+    assert_eq!(out_forced.status.code(), Some(1));
+    let rules_forced = finding_rules(&parse_json_stdout(&out_forced));
+    assert!(rules_forced.iter().any(|r| r == "octet.guard.impure_core_io"), "{rules_forced:?}");
+    assert!(rules_forced.iter().any(|r| r == "octet.guard.ambient_clock"), "{rules_forced:?}");
+
+    // 4. Batch directory scan applies core_source_scopes per file.
+    let repo_str = repo.path().to_string_lossy().into_owned();
+    let batch_out = run_guard(&[&repo_str, "--output-format=json", "--fail-on-errors"], None);
+    assert_eq!(batch_out.status.code(), Some(1));
+    let batch_report = parse_json_stdout(&batch_out);
+    assert_eq!(batch_report["schema"], "octet.guard.batch.v1");
+    assert_eq!(batch_report["files_scanned"], 3, "{batch_report:#}");
+    let flagged_files = batch_report["files"].as_array().expect("files array");
+    assert_eq!(flagged_files.len(), 1, "{batch_report:#}");
+    assert_eq!(flagged_files[0]["file"], in_scope_abs);
+
+    // 5. `--stdin` with a non-existent logical path inside `core_source_scopes` also auto-discovers dylint.toml.
+    let stdin_out = run_guard_in_dir(
+        Some(repo.path()),
+        &["crates/mneme-notes/src/unwritten.rs", "--stdin", "--output-format=json", "--fail-on-findings"],
+        Some(impure_src),
+    );
+    assert_eq!(stdin_out.status.code(), Some(1));
+    let stdin_rules = finding_rules(&parse_json_stdout(&stdin_out));
+    assert!(stdin_rules.iter().any(|r| r == "octet.guard.impure_core_io"), "{stdin_rules:?}");
+    assert!(stdin_rules.iter().any(|r| r == "octet.guard.ambient_clock"), "{stdin_rules:?}");
 }

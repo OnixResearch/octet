@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -81,7 +82,7 @@ Options:
   --changed-only              Scan git-changed and untracked .rs/.ncl/.nssa files (defaults --diff-base to HEAD)
   --diff-base REV             Base git revision for --changed-only (default: HEAD)
   --stdin                     Read source from stdin using single <FILE> as logical path (rejects --fix/--changed-only)
-  --pure-core                 Enable FCIS pure-core I/O and ambient-clock checks (auto for *-core/)
+  --pure-core                 Enable FCIS pure-core I/O and ambient-clock checks (auto for *-core/ and dylint.toml core_source_scopes)
   --kamacite-receipt PATH     Register Kamacite domain newtypes from a receipt JSON (repeatable)
   --quantity-receipt PATH     Register Kamacite quantity newtypes from a quantities receipt JSON (repeatable)
   --daemon-socket PATH        Forward request to a resident `cargo octet daemon` Unix socket (falls back locally if unreachable)
@@ -409,6 +410,7 @@ fn guard_one_file(
     args: &GuardArgs,
     domain_registry: &[RegisteredDomainType],
     quantity_receipts: &[QuantityReceipt],
+    scope_cache: &mut DylintScopeCache,
 ) -> Result<GuardReport, String> {
     let started = Instant::now();
     let source = if args.stdin {
@@ -419,7 +421,7 @@ fn guard_one_file(
 
     let extension = file.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
 
-    let pure_core = args.pure_core || path_is_pure_core(file);
+    let pure_core = args.pure_core || path_is_pure_core(file) || scope_cache.path_is_in_core_scope(file);
 
     let mut findings = if let Some(ref socket_path) = args.daemon_socket
         && args.kamacite_receipts.is_empty()
@@ -474,11 +476,12 @@ pub(crate) fn run(args: &GuardArgs) -> Result<i32, String> {
     let kamacite_types = load_kamacite_receipts(&args.kamacite_receipts)?;
     let domain_registry = build_domain_type_registry(&kamacite_types);
     let quantity_receipts = load_quantity_receipts(&args.quantity_receipts)?;
+    let mut scope_cache = DylintScopeCache::new(std::env::current_dir().ok());
 
     let is_single_file_mode = !args.changed_only && args.files.len() == 1 && (args.stdin || !args.files[0].is_dir());
 
     if is_single_file_mode {
-        let report = guard_one_file(&args.files[0], args, &domain_registry, &quantity_receipts)?;
+        let report = guard_one_file(&args.files[0], args, &domain_registry, &quantity_receipts, &mut scope_cache)?;
         let error_count = report.findings.iter().filter(|f| f.severity == "error").count();
 
         match args.output_format {
@@ -524,7 +527,7 @@ pub(crate) fn run(args: &GuardArgs) -> Result<i32, String> {
     let mut reports_with_findings: Vec<GuardReport> = Vec::new();
 
     for target in &targets {
-        let report = guard_one_file(target, args, &domain_registry, &quantity_receipts)?;
+        let report = guard_one_file(target, args, &domain_registry, &quantity_receipts, &mut scope_cache)?;
         finding_count += report.finding_count;
         error_count += report.findings.iter().filter(|f| f.severity == "error").count();
         applied_fixes += report.applied_fixes;
@@ -587,6 +590,173 @@ pub(crate) fn path_is_pure_core(path: &Path) -> bool {
     }
     path.components()
         .any(|component| component.as_os_str().to_str().is_some_and(|segment| segment.ends_with("-core")))
+}
+
+/// Extracts `core_source_scopes` from `dylint.toml` bytes using Octet section precedence
+/// (`[octet]`, then `[slotcar]`, then `[tigerstyle]`).
+pub(crate) fn parse_core_source_scopes_bytes(bytes: &[u8], label: &str) -> Result<Vec<String>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|error| format!("UTF-8 decode `{label}`: {error}"))?;
+    let doc: toml::Table = text.parse().map_err(|error| format!("parse `{label}`: {error}"))?;
+    let mut core_source_scopes = Vec::new();
+    for section in ["octet", "slotcar", "tigerstyle"] {
+        if let Some(table) = doc.get(section).and_then(toml::Value::as_table)
+            && let Some(items) = table.get("core_source_scopes").and_then(toml::Value::as_array)
+        {
+            for item in items {
+                if let Some(scope) = item.as_str() {
+                    core_source_scopes.push(scope.to_owned());
+                }
+            }
+            if !core_source_scopes.is_empty() {
+                break;
+            }
+        }
+    }
+    Ok(core_source_scopes)
+}
+
+fn clean_core_source_scope(scope: &str) -> String {
+    let mut cleaned = scope.trim().replace('\\', "/");
+    while let Some(rest) = cleaned.strip_prefix("./") {
+        cleaned = rest.to_owned();
+    }
+    let trimmed = cleaned.trim_matches('/');
+    if trimmed.is_empty() || trimmed == "." || trimmed.split('/').any(|seg| seg == "..") {
+        return String::new();
+    }
+    trimmed.to_owned()
+}
+
+fn normalize_scope_path(path: &Path) -> String {
+    let mut cleaned = path.to_string_lossy().replace('\\', "/");
+    while let Some(rest) = cleaned.strip_prefix("./") {
+        cleaned = rest.to_owned();
+    }
+    cleaned.trim_matches('/').to_owned()
+}
+
+pub(crate) fn path_matches_core_source_scopes(relative_path: &Path, scopes: &[String]) -> bool {
+    let normalized = normalize_scope_path(relative_path);
+    if normalized.is_empty() {
+        return false;
+    }
+    scopes.iter().any(|scope| {
+        let clean = clean_core_source_scope(scope);
+        !clean.is_empty()
+            && (normalized == clean || normalized.strip_prefix(clean.as_str()).is_some_and(|rest| rest.starts_with('/')))
+    })
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => {
+                    out.push(component.as_os_str());
+                }
+            },
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Default)]
+struct DylintScopeCache {
+    cwd: Option<PathBuf>,
+    dir_to_root: BTreeMap<PathBuf, Option<PathBuf>>,
+    root_to_scopes: BTreeMap<PathBuf, Vec<String>>,
+}
+
+impl DylintScopeCache {
+    fn new(cwd: Option<PathBuf>) -> Self {
+        Self {
+            cwd: cwd.map(|dir| normalize_lexical_path(&dir)),
+            dir_to_root: BTreeMap::new(),
+            root_to_scopes: BTreeMap::new(),
+        }
+    }
+
+    fn resolve_target_path(&self, target: &Path) -> PathBuf {
+        if target.is_absolute() {
+            normalize_lexical_path(target)
+        } else if let Some(ref cwd) = self.cwd {
+            normalize_lexical_path(&cwd.join(target))
+        } else {
+            normalize_lexical_path(target)
+        }
+    }
+
+    fn discover_dylint_root(&mut self, start_dir: &Path) -> Option<PathBuf> {
+        if let Some(cached) = self.dir_to_root.get(start_dir) {
+            return cached.clone();
+        }
+
+        let mut visited: Vec<PathBuf> = Vec::new();
+        let mut found: Option<PathBuf> = None;
+
+        for ancestor in start_dir.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            if let Some(cached) = self.dir_to_root.get(ancestor) {
+                found.clone_from(cached);
+                break;
+            }
+            visited.push(ancestor.to_path_buf());
+            if ancestor.join("dylint.toml").is_file() {
+                found = Some(ancestor.to_path_buf());
+                break;
+            }
+        }
+
+        for dir in visited {
+            self.dir_to_root.insert(dir, found.clone());
+        }
+        found
+    }
+
+    fn scopes_for_root(&mut self, root: &Path) -> &[String] {
+        if !self.root_to_scopes.contains_key(root) {
+            let dylint_path = root.join("dylint.toml");
+            let parsed = std::fs::metadata(&dylint_path)
+                .ok()
+                .filter(|meta| meta.is_file() && meta.len() <= MAX_SOURCE_BYTES as u64)
+                .and_then(|_| std::fs::read(&dylint_path).ok())
+                .and_then(|bytes| parse_core_source_scopes_bytes(&bytes, &dylint_path.display().to_string()).ok())
+                .unwrap_or_default();
+            self.root_to_scopes.insert(root.to_path_buf(), parsed);
+        }
+        self.root_to_scopes.get(root).map_or(&[], Vec::as_slice)
+    }
+
+    fn path_is_in_core_scope(&mut self, target: &Path) -> bool {
+        let abs_target = self.resolve_target_path(target);
+        let start_dir = if abs_target.is_dir() {
+            abs_target.as_path()
+        } else {
+            let Some(parent) = abs_target.parent() else {
+                return false;
+            };
+            parent
+        };
+        let Some(root) = self.discover_dylint_root(start_dir) else {
+            return false;
+        };
+        let Ok(rel_path) = abs_target.strip_prefix(&root) else {
+            return false;
+        };
+        let scopes = self.scopes_for_root(&root);
+        path_matches_core_source_scopes(rel_path, scopes)
+    }
 }
 
 pub(crate) fn path_is_test_module(path: &Path) -> bool {
@@ -3071,5 +3241,49 @@ pub fn bad() {
         let (patched, applied) = apply_fixes_in_memory(Some("ncl"), src, &findings).expect("apply nickel fix");
         assert_eq!(applied, 1);
         assert!(patched.contains("\"^[0-9a-f]{64}$\""), "{patched}");
+    }
+
+    #[test]
+    fn parse_and_match_dylint_core_source_scopes_handles_boundaries_and_ancestors() {
+        let scopes = parse_core_source_scopes_bytes(
+            b"[octet]\ncore_source_scopes = [\"crates/mneme-notes/src/\", \"./src/core.rs\", \".\", \"../escape\"]\n",
+            "dylint.toml",
+        )
+        .expect("parse scopes");
+        assert_eq!(scopes, vec!["crates/mneme-notes/src/", "./src/core.rs", ".", "../escape"]);
+
+        assert!(path_matches_core_source_scopes(Path::new("crates/mneme-notes/src/foo.rs"), &scopes));
+        assert!(path_matches_core_source_scopes(Path::new("crates/mneme-notes/src/nested/bar.rs"), &scopes));
+        assert!(path_matches_core_source_scopes(Path::new("src/core.rs"), &scopes));
+        assert!(!path_matches_core_source_scopes(Path::new("crates/mneme-notes/src_extra/foo.rs"), &scopes));
+        assert!(!path_matches_core_source_scopes(Path::new("crates/mneme-cli/src/foo.rs"), &scopes));
+        assert!(!path_matches_core_source_scopes(Path::new("crates/other/src/core.rs"), &scopes));
+
+        let legacy_scopes = parse_core_source_scopes_bytes(
+            b"[slotcar]\ncore_source_scopes = [\"crates/notes/src\"]\n",
+            "dylint.toml",
+        )
+        .expect("parse legacy scopes");
+        assert_eq!(legacy_scopes, vec!["crates/notes/src"]);
+
+        let repo = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            repo.path().join("dylint.toml"),
+            "[octet]\ncore_source_scopes = [\"crates/mneme-notes/src/\"]\n",
+        )
+        .expect("write dylint.toml");
+        let notes_dir = repo.path().join("crates/mneme-notes/src");
+        let cli_dir = repo.path().join("crates/mneme-cli/src");
+        std::fs::create_dir_all(&notes_dir).expect("mkdir notes");
+        std::fs::create_dir_all(&cli_dir).expect("mkdir cli");
+
+        let mut cache = DylintScopeCache::new(Some(repo.path().to_path_buf()));
+        assert!(cache.path_is_in_core_scope(Path::new("crates/mneme-notes/src/foo.rs")));
+        assert!(cache.path_is_in_core_scope(&notes_dir.join("new_dir/not_yet_created.rs")));
+        assert!(!cache.path_is_in_core_scope(Path::new("crates/mneme-cli/src/foo.rs")));
+
+        let mut sub_cache = DylintScopeCache::new(Some(cli_dir));
+        assert!(sub_cache.path_is_in_core_scope(Path::new("../../mneme-notes/src/foo.rs")));
+        assert!(!sub_cache.path_is_in_core_scope(Path::new("foo.rs")));
     }
 }
