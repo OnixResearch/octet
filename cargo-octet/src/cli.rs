@@ -29,6 +29,7 @@ pub enum CommandArgs {
     EvidenceRail(EvidenceRailArgs),
     Fingerprint(FingerprintArgs),
     Fix(FixArgs),
+    Guard(crate::guard::GuardArgs),
     Migrate(MigrateArgs),
     Object(ObjectArgs),
     ProviderManifest(ProviderManifestArgs),
@@ -53,6 +54,7 @@ pub enum HelpTopic {
     EvidenceRail,
     Fingerprint,
     Fix,
+    Guard,
     Migrate,
     Object,
     ProviderManifest,
@@ -584,6 +586,8 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<CommandArgs, St
         Some("fingerprint") => parse_fingerprint(&argv[1..]).map(CommandArgs::Fingerprint),
         Some("fix") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Fix)),
         Some("fix") => parse_fix(&argv[1..]).map(CommandArgs::Fix),
+        Some("guard") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Guard)),
+        Some("guard") => crate::guard::parse_cli(&argv[1..]).map(CommandArgs::Guard),
         Some("migrate") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Migrate)),
         Some("migrate") => parse_migrate(&argv[1..]).map(CommandArgs::Migrate),
         Some("object") if object_wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Object)),
@@ -603,10 +607,10 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<CommandArgs, St
         Some("transcript") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Transcript)),
         Some("transcript") => parse_transcript(&argv[1..]).map(CommandArgs::Transcript),
         Some(other) => Err(format!(
-            "unknown subcommand `{other}`; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `migrate`, `object`, `provider-manifest`, `prove`, `proof-ref`, `requirements`, `roadmap`, `seams`, or `transcript`"
+            "unknown subcommand `{other}`; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
         )),
         None => Err(
-            "missing subcommand; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `migrate`, `object`, `provider-manifest`, `prove`, `proof-ref`, `requirements`, `roadmap`, `seams`, or `transcript`"
+            "missing subcommand; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
                 .to_owned(),
         ),
     }
@@ -635,6 +639,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::EvidenceRail => EVIDENCE_RAIL_HELP,
         HelpTopic::Fingerprint => FINGERPRINT_HELP,
         HelpTopic::Fix => FIX_HELP,
+        HelpTopic::Guard => crate::guard::HELP_TEXT,
         HelpTopic::Migrate => MIGRATE_HELP,
         HelpTopic::Object => OBJECT_HELP,
         HelpTopic::ProviderManifest => PROVIDER_MANIFEST_HELP,
@@ -663,6 +668,7 @@ Usage:
   cargo octet evidence-index codebase html --index PATH [--output PATH]
   cargo octet fingerprint [--check|--update|--diff] [PATHS...]
   cargo octet fix --plan PATH [--root PATH] [--dry-run] [--output-format human|json]
+  cargo octet guard <FILE> [--stdin] [--pure-core] [--kamacite-receipt PATH]... [--fix] [--fail-on-findings] [--output-format human|json]
   cargo octet migrate <start|status|apply-safe> [--manifest PATH]
   cargo octet migrate session plan|status|verify --session PATH [--output-format human|json]
   cargo octet migrate session apply --session PATH --operation-manifest PATH [--dry-run]

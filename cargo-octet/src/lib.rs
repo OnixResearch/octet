@@ -45,6 +45,7 @@ mod fix;
 #[cfg(test)]
 mod formal_proof_valence_export_fixture;
 mod function_address;
+pub mod guard;
 mod hegel;
 mod imported_proof;
 mod kamacite_effect_closure;
@@ -134,6 +135,7 @@ fn try_main() -> Result<i32, String> {
         cli::CommandArgs::EvidenceRail(args) => evidence_rails::run_with_environment(&args, &process_env),
         cli::CommandArgs::Fingerprint(args) => fingerprint::run(&args),
         cli::CommandArgs::Fix(args) => fix::run(&args),
+        cli::CommandArgs::Guard(args) => guard::run(&args),
         cli::CommandArgs::Migrate(args) => migrate::run(args),
         cli::CommandArgs::Object(args) => object::run(&args),
         cli::CommandArgs::ProviderManifest(args) => provider_manifest::run(args),
