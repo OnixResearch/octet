@@ -27,6 +27,7 @@ use crate::cap_fs::ArtifactRoot;
 use crate::cap_fs::CacheRoot;
 use crate::cap_fs::RootRelativePath;
 use crate::cap_fs::resolve_through_existing_ancestor;
+use crate::cli::CargoMessageFormat;
 use crate::cli::CheckArgs;
 use crate::cli::OutputFormat;
 use crate::config;
@@ -200,7 +201,9 @@ fn prepare_run_context(check: &CheckArgs) -> Result<PreparedRunContext, String> 
     };
     let cargo_check_args = check.cargo_check_args.clone().unwrap_or(cfg.cargo_check_args.clone());
     if cargo_check_args.iter().any(|arg| arg.starts_with("--message-format")) {
-        return Err("`--message-format` is managed by `--output-format`; remove it from passthrough args".to_owned());
+        return Err(
+            "`--message-format` must be passed before `--` on `cargo octet check`, not in passthrough args".to_owned(),
+        );
     }
     let admission_binding = cfg.architecture_policy.as_ref().and_then(|policy| policy.policy.admission.as_ref());
     let selected_profile_id = selected_strict_profile_id(check.profile.as_deref(), admission_binding)?;
@@ -355,9 +358,15 @@ struct SpawnBuildOutput {
 fn spawn_and_read_build(input: &SpawnBuildInput<'_>) -> Result<SpawnBuildOutput, String> {
     let dylint_libs = serde_json::to_string(&vec![input.lint_lib_path.to_owned()])
         .map_err(|error| format!("encode DYLINT_LIBS: {error}"))?;
+    let is_cargo_json_passthrough = input.check.message_format.is_some_and(CargoMessageFormat::is_json_passthrough);
+    let cargo_message_format_flag = match input.check.message_format {
+        Some(format) if format.is_json_passthrough() => format.cargo_flag(),
+        _ => CARGO_MESSAGE_FORMAT_JSON,
+    };
     let mut cmd = Command::new(CARGO_COMMAND);
-    cmd.arg(CARGO_CHECK_SUBCOMMAND).arg(CARGO_MESSAGE_FORMAT_JSON);
-    if input.check.output_format == OutputFormat::Human
+    cmd.arg(CARGO_CHECK_SUBCOMMAND).arg(cargo_message_format_flag);
+    if !is_cargo_json_passthrough
+        && input.check.output_format == OutputFormat::Human
         && std::io::stderr().is_terminal()
         && !input.ctx.cargo_check_args.iter().any(|argument| argument.starts_with("--color"))
     {
@@ -384,7 +393,7 @@ fn spawn_and_read_build(input: &SpawnBuildInput<'_>) -> Result<SpawnBuildOutput,
     let mut child = cmd.spawn().map_err(|error| format!("run cargo check: {error}"))?;
     let child_stdout = child.stdout.take().expect("stdout piped");
     let child_stderr = child.stderr.take().ok_or_else(|| "stderr piped".to_owned())?;
-    let should_echo_stderr = input.check.output_format == OutputFormat::Human;
+    let should_echo_stderr = input.check.output_format == OutputFormat::Human && !is_cargo_json_passthrough;
     let stderr_handle =
         std::thread::spawn(move || crate::cargo::lints::stream::read_bounded_stderr(child_stderr, should_echo_stderr));
     let streamed_findings = read_cargo_messages(
@@ -558,7 +567,11 @@ fn emit_finalized_run(
         &inputs.base_outcome,
         run_error,
     )?;
-    if let Some(structured_output) = finalized_run.run_artifacts.structured_output.as_ref() {
+    let is_cargo_json_passthrough =
+        inputs.post.check.message_format.is_some_and(CargoMessageFormat::is_json_passthrough);
+    if !is_cargo_json_passthrough
+        && let Some(structured_output) = finalized_run.run_artifacts.structured_output.as_ref()
+    {
         stdout_lock
             .write_all(structured_output.contents.as_bytes())
             .map_err(|error| format!("write stdout: {error}"))?;
@@ -1432,18 +1445,36 @@ fn read_cargo_messages(
     run_metadata: &RunMetadata,
     diagnostic_paths: &DiagnosticPaths,
 ) -> Result<Vec<Finding>, String> {
+    let mut stdout_lock = std::io::stdout().lock();
+    read_cargo_messages_with_passthrough(reader, Some(&mut stdout_lock), check, meta_map, run_metadata, diagnostic_paths)
+}
+
+fn read_cargo_messages_with_passthrough(
+    reader: impl BufRead,
+    mut passthrough_stdout: Option<&mut dyn Write>,
+    check: &CheckArgs,
+    meta_map: &std::collections::HashMap<&str, output::LintMeta>,
+    run_metadata: &RunMetadata,
+    diagnostic_paths: &DiagnosticPaths,
+) -> Result<Vec<Finding>, String> {
     let mut findings: Vec<Finding> = Vec::new();
     let mut finding_counter: usize = 0;
+    let is_cargo_json_passthrough = check.message_format.is_some_and(CargoMessageFormat::is_json_passthrough);
+    let echo_human = check.output_format == OutputFormat::Human && !is_cargo_json_passthrough;
 
     for line in reader.lines() {
         let line = line.map_err(|error| format!("read cargo stdout: {error}"))?;
         let Some(json) = serde_json::from_str::<serde_json::Value>(&line).ok().filter(serde_json::Value::is_object)
         else {
-            if check.output_format == OutputFormat::Human {
+            if echo_human {
                 echo_human_stderr_line(&line);
             }
             continue;
         };
+
+        if is_cargo_json_passthrough && let Some(out) = passthrough_stdout.as_deref_mut() {
+            writeln!(out, "{line}").map_err(|error| format!("write cargo json stdout: {error}"))?;
+        }
 
         let reason = json["reason"].as_str().unwrap_or("");
 
@@ -1451,9 +1482,7 @@ fn read_cargo_messages(
             "compiler-message" => {
                 let message = &json["message"];
 
-                if check.output_format == OutputFormat::Human
-                    && let Some(rendered) = message["rendered"].as_str()
-                {
+                if echo_human && let Some(rendered) = message["rendered"].as_str() {
                     echo_human_stderr_raw(rendered);
                 }
 
@@ -1476,12 +1505,12 @@ fn read_cargo_messages(
                     diagnostic_paths,
                 )?);
             }
-            "compiler-artifact" if check.output_format == OutputFormat::Human => {
+            "compiler-artifact" if echo_human => {
                 if let Some(banner) = format_compiling_banner(&json) {
                     echo_human_stderr_line(&banner);
                 }
             }
-            "build-finished" if check.output_format == OutputFormat::Human => {
+            "build-finished" if echo_human => {
                 let success = json["success"].as_bool().unwrap_or(false);
                 if success {
                     echo_human_stderr_line("    Finished checking");
@@ -3255,6 +3284,7 @@ mod tests {
             cargo_check_args: None,
             profile: None,
             output_format: crate::cli::OutputFormat::Json,
+            message_format: None,
             artifact_dir: None,
             baseline: None,
             write_baseline: None,
@@ -3300,6 +3330,87 @@ mod tests {
             2,
             "findings at different locations keep their shared stable ID"
         );
+    }
+
+    #[test]
+    fn cargo_json_message_format_streams_pure_json_lines_to_stdout() {
+        let temporary = tempfile::tempdir().expect("single package fixture");
+        std::fs::write(
+            temporary.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("package manifest");
+        std::fs::create_dir(temporary.path().join("src")).expect("source directory");
+        std::fs::write(temporary.path().join("src/lib.rs"), "pub fn value() {}\n").expect("source file");
+        let toolchain = std::env::var("RUSTUP_TOOLCHAIN").unwrap_or_else(|_| "stable".to_owned());
+        let paths = super::DiagnosticPaths::from_cargo_metadata(temporary.path(), &toolchain, &[], &[])
+            .expect("package Cargo metadata");
+        let package_id = paths.package_dirs.keys().next().expect("package ID").clone();
+        let diag_line = serde_json::json!({
+            "reason": "compiler-message",
+            "package_id": package_id,
+            "target": { "name": "app", "kind": ["lib"], "crate_types": ["lib"] },
+            "message": {
+                "rendered": "warning: use of `.unwrap()`\n",
+                "message": "use of `.unwrap()`",
+                "code": { "code": "octet::no_unwrap", "explanation": null },
+                "level": "warning",
+                "spans": [{
+                    "file_name": "src/lib.rs",
+                    "line_start": 7,
+                    "column_start": 5,
+                    "is_primary": true
+                }],
+                "children": []
+            }
+        })
+        .to_string();
+        let finished_line = serde_json::json!({
+            "reason": "build-finished",
+            "success": true
+        })
+        .to_string();
+        let stream = ["proc-macro stdout noise", diag_line.as_str(), finished_line.as_str()].join("\n");
+        let check = crate::cli::CheckArgs {
+            scope_args: Vec::new(),
+            cargo_check_args: None,
+            profile: Some("robust".to_owned()),
+            output_format: crate::cli::OutputFormat::Human,
+            message_format: Some(crate::cli::CargoMessageFormat::JsonDiagnosticRenderedAnsi),
+            artifact_dir: None,
+            baseline: None,
+            write_baseline: None,
+            cache: false,
+            function_addresses: crate::function_address::FunctionAddressCheck::off(),
+            command_line: "cargo octet check --profile robust --message-format=json-diagnostic-rendered-ansi".to_owned(),
+        };
+        let metadata = crate::determinism::RunMetadata {
+            tool_name: "cargo-octet",
+            tool_version: "0.1.0",
+            rustc_version: "rustc-test".to_owned(),
+            toolchain: "test".to_owned(),
+            profile_name: "robust".to_owned(),
+            profile_hash: "b3:profile".to_owned(),
+            config_hash: "b3:config".to_owned(),
+        };
+        let mut passthrough_buf: Vec<u8> = Vec::new();
+        let findings = super::read_cargo_messages_with_passthrough(
+            std::io::Cursor::new(stream),
+            Some(&mut passthrough_buf),
+            &check,
+            &crate::output::lint_meta_map(),
+            &metadata,
+            &paths,
+        )
+        .expect("read passthrough cargo stream");
+        assert_eq!(findings.len(), 1);
+        let stdout_text = String::from_utf8(passthrough_buf).expect("utf8 stdout");
+        let emitted_lines: Vec<&str> = stdout_text.lines().collect();
+        assert_eq!(emitted_lines, vec![diag_line.as_str(), finished_line.as_str()]);
+        for line in emitted_lines {
+            let parsed: serde_json::Value = serde_json::from_str(line).expect("each stdout line is valid cargo json");
+            assert!(parsed.is_object());
+        }
     }
 
     #[cfg(unix)]

@@ -755,6 +755,7 @@ fn build_admission_check_args(
         cargo_check_args: spec.cargo_check_args.map(<[String]>::to_vec),
         profile: Some(spec.profile.to_owned()),
         output_format: OutputFormat::Human,
+        message_format: None,
         artifact_dir: Some(check_dir.to_path_buf()),
         baseline: None,
         write_baseline: None,

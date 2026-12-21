@@ -18,6 +18,54 @@ impl OutputFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CargoMessageFormat {
+    Human,
+    Short,
+    Json,
+    JsonDiagnosticRenderedAnsi,
+    JsonRenderDiagnostics,
+}
+
+impl CargoMessageFormat {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "human" => Ok(Self::Human),
+            "short" => Ok(Self::Short),
+            "json" => Ok(Self::Json),
+            "json-diagnostic-rendered-ansi" => Ok(Self::JsonDiagnosticRenderedAnsi),
+            "json-render-diagnostics" => Ok(Self::JsonRenderDiagnostics),
+            other => Err(format!(
+                "unsupported `--message-format` value `{other}`; expected `human`, `short`, `json`, \
+                 `json-diagnostic-rendered-ansi`, or `json-render-diagnostics`"
+            )),
+        }
+    }
+
+    #[must_use]
+    pub fn cargo_flag(self) -> &'static str {
+        match self {
+            Self::Human => "--message-format=human",
+            Self::Short => "--message-format=short",
+            Self::Json => "--message-format=json",
+            Self::JsonDiagnosticRenderedAnsi => "--message-format=json-diagnostic-rendered-ansi",
+            Self::JsonRenderDiagnostics => "--message-format=json-render-diagnostics",
+        }
+    }
+
+    #[must_use]
+    pub fn is_json_passthrough(self) -> bool {
+        matches!(self, Self::Json | Self::JsonDiagnosticRenderedAnsi | Self::JsonRenderDiagnostics)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdeConfigArgs {
+    pub editor: crate::ide_config::IdeEditor,
+    pub profile: crate::ide_config::IdeProfile,
+    pub output_format: OutputFormat,
+}
+
 #[derive(Debug)]
 pub enum CommandArgs {
     Admit(AdmissionArgs),
@@ -31,6 +79,7 @@ pub enum CommandArgs {
     Fix(FixArgs),
     Guard(crate::guard::GuardArgs),
     Mcp,
+    IdeConfig(IdeConfigArgs),
     Migrate(MigrateArgs),
     Object(ObjectArgs),
     ProviderManifest(ProviderManifestArgs),
@@ -57,6 +106,7 @@ pub enum HelpTopic {
     Fix,
     Guard,
     Mcp,
+    IdeConfig,
     Migrate,
     Object,
     ProviderManifest,
@@ -206,6 +256,7 @@ pub struct CheckArgs {
     pub cargo_check_args: Option<Vec<String>>,
     pub profile: Option<String>,
     pub output_format: OutputFormat,
+    pub message_format: Option<CargoMessageFormat>,
     pub artifact_dir: Option<PathBuf>,
     pub baseline: Option<PathBuf>,
     pub write_baseline: Option<PathBuf>,
@@ -592,6 +643,8 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<CommandArgs, St
         Some("guard") => crate::guard::parse_cli(&argv[1..]).map(CommandArgs::Guard),
         Some("mcp") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Mcp)),
         Some("mcp") => parse_mcp(&argv[1..]).map(|()| CommandArgs::Mcp),
+        Some("ide-config") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::IdeConfig)),
+        Some("ide-config") => parse_ide_config(&argv[1..]).map(CommandArgs::IdeConfig),
         Some("migrate") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Migrate)),
         Some("migrate") => parse_migrate(&argv[1..]).map(CommandArgs::Migrate),
         Some("object") if object_wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Object)),
@@ -611,10 +664,10 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<CommandArgs, St
         Some("transcript") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Transcript)),
         Some("transcript") => parse_transcript(&argv[1..]).map(CommandArgs::Transcript),
         Some(other) => Err(format!(
-            "unknown subcommand `{other}`; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `mcp`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
+            "unknown subcommand `{other}`; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `ide-config`, `mcp`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
         )),
         None => Err(
-            "missing subcommand; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `mcp`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
+            "missing subcommand; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `ide-config`, `mcp`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
                 .to_owned(),
         ),
     }
@@ -645,6 +698,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::Fix => FIX_HELP,
         HelpTopic::Guard => crate::guard::HELP_TEXT,
         HelpTopic::Mcp => MCP_HELP,
+        HelpTopic::IdeConfig => IDE_CONFIG_HELP,
         HelpTopic::Migrate => MIGRATE_HELP,
         HelpTopic::Object => OBJECT_HELP,
         HelpTopic::ProviderManifest => PROVIDER_MANIFEST_HELP,
@@ -664,7 +718,7 @@ Usage:
   cargo octet admit verify --artifact-dir PATH [--auth-policy PATH --auth-evidence PATH] [--output-format human|json]
   cargo octet artifact verify --artifact-dir PATH [--output-format human|json] [--emit-valence-provenance PATH]
   cargo octet benchmark experiment (--input PATH | --execute | --verify [--artifact PATH]) [--profile ID] [--workspace-root PATH] [--artifact-dir PATH] [--output-format human|json]
-  cargo octet check [SCOPE] [--profile robust|bounded-systems|deterministic-core] [--function-addresses off|observe|warn|deny] [--function-address-path PATH] [-- CARGO_CHECK_ARGS]
+  cargo octet check [SCOPE] [--profile robust|bounded-systems|deterministic-core] [--message-format human|short|json|json-diagnostic-rendered-ansi|json-render-diagnostics] [--function-addresses off|observe|warn|deny] [--function-address-path PATH] [-- CARGO_CHECK_ARGS]
   cargo octet evidence collect --rail RAIL --input PATH --artifact-dir PATH [--output-format human|json]
   cargo octet evidence-index render --payload-commit HASH --capture-time RFC3339
   cargo octet evidence-index check [--page PATH]
@@ -675,6 +729,7 @@ Usage:
   cargo octet fix --plan PATH [--root PATH] [--dry-run] [--output-format human|json]
   cargo octet guard <FILE> [--stdin] [--pure-core] [--kamacite-receipt PATH]... [--fix] [--fail-on-findings] [--output-format human|json]
   cargo octet mcp
+  cargo octet ide-config --editor rust-analyzer|vscode|helix|zed [--profile robust|bounded-systems|deterministic-core] [--output-format human|json]
   cargo octet migrate <start|status|apply-safe> [--manifest PATH]
   cargo octet migrate session plan|status|verify --session PATH [--output-format human|json]
   cargo octet migrate session apply --session PATH --operation-manifest PATH [--dry-run]
@@ -746,7 +801,7 @@ Unavailable tools are recorded as unavailable/unsupported, never clean evidence.
 
 const CHECK_HELP: &str = "cargo octet check
 
-Options: --profile robust|bounded-systems|deterministic-core, --output-format human|json|sarif, --artifact-dir PATH, --baseline PATH, --write-baseline PATH, --cache, --function-addresses off|observe|warn|deny, --function-address-path PATH, --function-address-baseline PATH.
+Options: --profile robust|bounded-systems|deterministic-core, --output-format human|json|sarif, --message-format human|short|json|json-diagnostic-rendered-ansi|json-render-diagnostics, --artifact-dir PATH, --baseline PATH, --write-baseline PATH, --cache, --function-addresses off|observe|warn|deny, --function-address-path PATH, --function-address-baseline PATH.
 
 Strict profiles activate reviewed deny-level lint floors and minimum function-address modes. They validate direct source-shape policy only; they do not prove transitive effects, whole-program correctness, or release eligibility. Artifacts include summary.txt effect-summary output, findings JSON/SARIF, cache_status fields when --cache enables the lint-cache, and optional function-address diagnostics for gradual content-address adoption.
 ";
@@ -777,6 +832,14 @@ SARIF import remains `--rail sarif-import --profile codeql-local|semgrep-local -
 const FINGERPRINT_HELP: &str = "cargo octet fingerprint
 
 Modes (mutually exclusive; default --check): --check, --write, --update, --diff. Use --review-manifest PATH to save review records. Fingerprint receipts use stable semantic identity and BLAKE3 hashes.
+";
+
+const IDE_CONFIG_HELP: &str = "cargo octet ide-config
+
+Usage:
+  cargo octet ide-config --editor rust-analyzer|vscode|helix|zed [--profile robust|bounded-systems|deterministic-core] [--output-format human|json]
+
+Emits deterministic editor configuration wiring rust-analyzer's check.overrideCommand to `cargo octet check --profile <profile> --message-format=json-diagnostic-rendered-ansi`.
 ";
 
 const MIGRATE_HELP: &str = "cargo octet migrate
@@ -1508,6 +1571,7 @@ fn parse_check(args: &[String], command_line: String) -> Result<CheckArgs, Strin
     let mut cargo_check_args = None;
     let mut profile = None;
     let mut output_format = OutputFormat::Human;
+    let mut message_format = None;
     let mut artifact_dir = None;
     let mut baseline = None;
     let mut write_baseline = None;
@@ -1546,6 +1610,16 @@ fn parse_check(args: &[String], command_line: String) -> Result<CheckArgs, Strin
             index += 2;
         } else if let Some(value) = arg.strip_prefix("--output-format=") {
             output_format = parse_output_format(value)?;
+            index += 1;
+        } else if arg == "--message-format" {
+            let value = args.get(index + 1).ok_or_else(|| "missing value after `--message-format`".to_owned())?;
+            message_format = Some(CargoMessageFormat::parse(value)?);
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--message-format=") {
+            if value.is_empty() {
+                return Err("missing value after `--message-format`".to_owned());
+            }
+            message_format = Some(CargoMessageFormat::parse(value)?);
             index += 1;
         } else if arg == "--artifact-dir" {
             let value = args.get(index + 1).ok_or_else(|| "missing value after `--artifact-dir`".to_owned())?;
@@ -1616,6 +1690,7 @@ fn parse_check(args: &[String], command_line: String) -> Result<CheckArgs, Strin
         cargo_check_args,
         profile,
         output_format,
+        message_format,
         artifact_dir,
         baseline,
         write_baseline,
@@ -1626,6 +1701,73 @@ fn parse_check(args: &[String], command_line: String) -> Result<CheckArgs, Strin
             baseline: function_address_baseline,
         },
         command_line,
+    })
+}
+
+fn parse_ide_config(args: &[String]) -> Result<IdeConfigArgs, String> {
+    let mut editor = None;
+    let mut profile = None;
+    let mut output_format = OutputFormat::Human;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--editor" {
+            if editor.is_some() {
+                return Err("`--editor` may be provided only once".to_owned());
+            }
+            let value = args.get(index + 1).ok_or_else(|| "missing value after `--editor`".to_owned())?;
+            editor = Some(crate::ide_config::IdeEditor::parse(value)?);
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--editor=") {
+            if editor.is_some() {
+                return Err("`--editor` may be provided only once".to_owned());
+            }
+            if value.is_empty() {
+                return Err("missing value after `--editor`".to_owned());
+            }
+            editor = Some(crate::ide_config::IdeEditor::parse(value)?);
+            index += 1;
+        } else if arg == "--profile" {
+            if profile.is_some() {
+                return Err("`--profile` may be provided only once".to_owned());
+            }
+            let value = args.get(index + 1).ok_or_else(|| "missing value after `--profile`".to_owned())?;
+            profile = Some(crate::ide_config::IdeProfile::parse(value)?);
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--profile=") {
+            if profile.is_some() {
+                return Err("`--profile` may be provided only once".to_owned());
+            }
+            if value.is_empty() {
+                return Err("missing value after `--profile`".to_owned());
+            }
+            profile = Some(crate::ide_config::IdeProfile::parse(value)?);
+            index += 1;
+        } else if arg == "--output-format" {
+            let value = args.get(index + 1).ok_or_else(|| "missing value after `--output-format`".to_owned())?;
+            output_format = parse_output_format(value)?;
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--output-format=") {
+            output_format = parse_output_format(value)?;
+            index += 1;
+        } else {
+            return Err(format!("unsupported ide-config argument `{arg}`"));
+        }
+    }
+
+    if output_format == OutputFormat::Sarif {
+        return Err("`--output-format sarif` is not supported for `ide-config`; use `human` or `json`".to_owned());
+    }
+
+    let editor = editor.ok_or_else(|| {
+        "missing required `--editor` flag; expected `rust-analyzer`, `vscode`, `helix`, or `zed`".to_owned()
+    })?;
+
+    Ok(IdeConfigArgs {
+        editor,
+        profile: profile.unwrap_or_default(),
+        output_format,
     })
 }
 
