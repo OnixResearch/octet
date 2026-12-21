@@ -93,7 +93,7 @@ pub fn execute_init(args: &InitArgs) -> Result<InitReport, String> {
         }
     };
 
-    let needs_metadata_section = !has_octet_metadata(&cargo_document, is_workspace);
+    let needs_metadata_section = !has_octet_metadata(&cargo_document);
     let cargo_toml_updated = if needs_metadata_section {
         let updated_cargo_toml = append_octet_metadata(&cargo_toml_source, is_workspace)?;
         if args.dry_run {
@@ -222,10 +222,9 @@ fn detect_core_source_scopes(repo: &Path, cargo_document: &toml::Table) -> Vec<S
     scopes
 }
 
-fn has_octet_metadata(cargo_document: &toml::Table, is_workspace: bool) -> bool {
-    let section_key = if is_workspace { "workspace" } else { "package" };
+fn has_octet_metadata(cargo_document: &toml::Table) -> bool {
     cargo_document
-        .get(section_key)
+        .get("workspace")
         .and_then(toml::Value::as_table)
         .and_then(|section| section.get("metadata"))
         .and_then(toml::Value::as_table)
@@ -239,8 +238,9 @@ pub fn append_octet_metadata(cargo_toml_source: &str, is_workspace: bool) -> Res
          default_scope = [\"--workspace\"]\n\
          cargo_check_args = [\"--all-targets\"]\n"
     } else {
-        "[package.metadata.octet]\n\
-         default_scope = []\n\
+        "[workspace]\n\n\
+         [workspace.metadata.octet]\n\
+         default_scope = [\"--workspace\"]\n\
          cargo_check_args = [\"--all-targets\"]\n"
     };
 
@@ -289,6 +289,7 @@ pub struct DiscoveredDriverEnv {
     pub lint_lib: Option<String>,
     pub toolchain: Option<String>,
     pub ld_library_path: Option<String>,
+    pub runtime_path: Option<String>,
 }
 
 impl DiscoveredDriverEnv {
@@ -305,6 +306,9 @@ impl DiscoveredDriverEnv {
         if self.ld_library_path.is_none() {
             self.ld_library_path = other.ld_library_path;
         }
+        if self.runtime_path.is_none() {
+            self.runtime_path = other.runtime_path;
+        }
     }
 
     pub fn is_complete(&self) -> bool {
@@ -312,6 +316,7 @@ impl DiscoveredDriverEnv {
             && self.lint_lib.is_some()
             && self.toolchain.is_some()
             && self.ld_library_path.is_some()
+            && self.runtime_path.is_some()
     }
 }
 
@@ -338,8 +343,8 @@ pub fn parse_driver_env_text(content: &str) -> DiscoveredDriverEnv {
 }
 
 /// Pure parser for small Nix `makeWrapper` shell scripts (`cargo-octet` wrappers).
-/// Never executes any shell code; extracts `export OCTET_*='...'` assignments and
-/// `LD_LIBRARY_PATH='...'$LD_LIBRARY_PATH` prepends.
+/// Never executes any shell code; extracts `export OCTET_*='...'` assignments plus
+/// `PATH='...'$PATH` and `LD_LIBRARY_PATH='...'$LD_LIBRARY_PATH` prepends.
 #[must_use]
 pub fn parse_nix_wrapper_text(content: &str) -> DiscoveredDriverEnv {
     if content.len() > MAX_WRAPPER_SCRIPT_BYTES || content.as_bytes().contains(&0) {
@@ -349,6 +354,14 @@ pub fn parse_nix_wrapper_text(content: &str) -> DiscoveredDriverEnv {
     for raw_line in content.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("PATH=") {
+            if let Some(dir) = extract_ld_library_path_literal(rest.trim())
+                && env.runtime_path.is_none()
+            {
+                env.runtime_path = Some(dir);
+            }
             continue;
         }
         if let Some(rest) = line.strip_prefix("LD_LIBRARY_PATH=") {
@@ -364,6 +377,12 @@ pub fn parse_nix_wrapper_text(content: &str) -> DiscoveredDriverEnv {
             continue;
         };
         let key = raw_key.trim();
+        if key == "PATH" {
+            if let Some(dir) = extract_ld_library_path_literal(raw_value.trim()) {
+                env.runtime_path = Some(dir);
+            }
+            continue;
+        }
         if key == "LD_LIBRARY_PATH" {
             if let Some(dir) = extract_ld_library_path_literal(raw_value.trim()) {
                 env.ld_library_path = Some(dir);
@@ -376,6 +395,20 @@ pub fn parse_nix_wrapper_text(content: &str) -> DiscoveredDriverEnv {
         assign_discovered_key(&mut env, key, value);
     }
     env
+}
+
+fn filter_existing_dirs(raw: Option<String>, dir_exists: &impl Fn(&Path) -> bool) -> Option<String> {
+    raw.and_then(|value| {
+        let existing = value
+            .split(':')
+            .filter(|entry| !entry.is_empty() && dir_exists(Path::new(entry)))
+            .collect::<Vec<_>>();
+        if existing.is_empty() {
+            None
+        } else {
+            Some(existing.join(":"))
+        }
+    })
 }
 
 /// Filters discovered filesystem paths so only paths that actually exist are accepted.
@@ -391,22 +424,14 @@ pub fn filter_existing_paths(
     let lint_lib = discovered
         .lint_lib
         .filter(|path| file_exists(Path::new(path)));
-    let ld_library_path = discovered.ld_library_path.and_then(|raw| {
-        let existing = raw
-            .split(':')
-            .filter(|entry| !entry.is_empty() && dir_exists(Path::new(entry)))
-            .collect::<Vec<_>>();
-        if existing.is_empty() {
-            None
-        } else {
-            Some(existing.join(":"))
-        }
-    });
+    let ld_library_path = filter_existing_dirs(discovered.ld_library_path, dir_exists);
+    let runtime_path = filter_existing_dirs(discovered.runtime_path, dir_exists);
     DiscoveredDriverEnv {
         driver_path,
         lint_lib,
         toolchain: discovered.toolchain.filter(|value| !value.is_empty()),
         ld_library_path,
+        runtime_path,
     }
 }
 
@@ -475,6 +500,9 @@ pub fn resolve_driver_env_with_precedence(
     let explicit_ld = lookup("LD_LIBRARY_PATH")
         .and_then(|v| v.into_string().ok())
         .filter(|v| !v.is_empty());
+    let explicit_runtime_path = lookup("OCTET_RUNTIME_PATH")
+        .and_then(|v| v.into_string().ok())
+        .filter(|v| !v.is_empty());
 
     let ld_library_path = match (explicit_ld.as_deref(), discovered.ld_library_path.as_deref()) {
         (Some(existing), Some(found)) => Some(merge_ld_library_path(Some(existing), found)),
@@ -488,6 +516,7 @@ pub fn resolve_driver_env_with_precedence(
         lint_lib: explicit_lint_lib.or_else(|| discovered.lint_lib.clone()),
         toolchain: explicit_toolchain.or_else(|| discovered.toolchain.clone()),
         ld_library_path,
+        runtime_path: explicit_runtime_path.or_else(|| discovered.runtime_path.clone()),
     }
 }
 
@@ -502,6 +531,26 @@ pub fn merge_ld_library_path(existing: Option<&str>, discovered_dir: &str) -> St
     } else {
         format!("{discovered_dir}:{existing}")
     }
+}
+
+/// Prepends every entry in `prefix_dirs` to the front of a colon-separated `PATH` value,
+/// deduplicating any entries that already appeared later in `existing`.
+#[must_use]
+pub fn prepend_colon_path(existing: Option<&str>, prefix_dirs: &str) -> String {
+    let mut entries: Vec<&str> = Vec::new();
+    for entry in prefix_dirs.split(':').filter(|entry| !entry.is_empty()) {
+        if !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    }
+    if let Some(existing) = existing {
+        for entry in existing.split(':').filter(|entry| !entry.is_empty()) {
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+    }
+    entries.join(":")
 }
 
 fn driver_env_candidate_path(lookup: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
@@ -622,6 +671,7 @@ fn assign_discovered_key(env: &mut DiscoveredDriverEnv, key: &str, value: String
         "OCTET_LINT_LIB" => env.lint_lib = Some(value),
         "OCTET_TOOLCHAIN" => env.toolchain = Some(value),
         "LD_LIBRARY_PATH" => env.ld_library_path = Some(value),
+        "OCTET_RUNTIME_PATH" | "PATH" => env.runtime_path = Some(value),
         _ => {}
     }
 }
@@ -650,6 +700,12 @@ IGNORED_KEY=value
     #[test]
     fn parse_nix_wrapper_extracts_exports_and_ld_library_path_prepend() {
         let wrapper = r#"#! /nix/store/bash/bin/bash -e
+PATH=${PATH:+':'$PATH':'}
+PATH=${PATH/':''/nix/store/runtime-path/bin'':'/':'}
+PATH='/nix/store/runtime-path/bin'$PATH
+PATH=${PATH#':'}
+PATH=${PATH%':'}
+export PATH
 LD_LIBRARY_PATH=${LD_LIBRARY_PATH:+':'$LD_LIBRARY_PATH':'}
 LD_LIBRARY_PATH=${LD_LIBRARY_PATH/':''/nix/store/rust-nightly/lib'':'/':'}
 LD_LIBRARY_PATH='/nix/store/rust-nightly/lib'$LD_LIBRARY_PATH
@@ -669,6 +725,7 @@ exec -a "$0" "/nix/store/cargo-octet/bin/.cargo-octet-wrapped" "$@"
         );
         assert_eq!(parsed.toolchain.as_deref(), Some("nightly-2026-03-21-x86_64-unknown-linux-gnu"));
         assert_eq!(parsed.ld_library_path.as_deref(), Some("/nix/store/rust-nightly/lib"));
+        assert_eq!(parsed.runtime_path.as_deref(), Some("/nix/store/runtime-path/bin"));
     }
 
     #[test]
@@ -678,16 +735,18 @@ exec -a "$0" "/nix/store/cargo-octet/bin/.cargo-octet-wrapped" "$@"
             lint_lib: Some("/missing/liboctet.so".to_owned()),
             toolchain: Some("nightly-2026-03-21".to_owned()),
             ld_library_path: Some("/missing/lib:/exists/lib".to_owned()),
+            runtime_path: Some("/missing/bin:/exists/bin".to_owned()),
         };
         let filtered = filter_existing_paths(
             raw,
             &|p| p == Path::new("/exists/dylint-driver"),
-            &|p| p == Path::new("/exists/lib"),
+            &|p| p == Path::new("/exists/lib") || p == Path::new("/exists/bin"),
         );
         assert_eq!(filtered.driver_path.as_deref(), Some("/exists/dylint-driver"));
         assert_eq!(filtered.lint_lib, None);
         assert_eq!(filtered.toolchain.as_deref(), Some("nightly-2026-03-21"));
         assert_eq!(filtered.ld_library_path.as_deref(), Some("/exists/lib"));
+        assert_eq!(filtered.runtime_path.as_deref(), Some("/exists/bin"));
     }
 
     #[test]
@@ -709,5 +768,19 @@ exec -a "$0" "/nix/store/cargo-octet/bin/.cargo-octet-wrapped" "$@"
         assert_eq!(merge_ld_library_path(Some(""), "/nix/lib"), "/nix/lib");
         assert_eq!(merge_ld_library_path(Some("/usr/lib"), "/nix/lib"), "/nix/lib:/usr/lib");
         assert_eq!(merge_ld_library_path(Some("/usr/lib:/nix/lib"), "/nix/lib"), "/usr/lib:/nix/lib");
+    }
+
+    #[test]
+    fn prepend_colon_path_places_runtime_path_first_without_duplicates() {
+        assert_eq!(prepend_colon_path(None, "/nix/bin"), "/nix/bin");
+        assert_eq!(prepend_colon_path(Some(""), "/nix/bin"), "/nix/bin");
+        assert_eq!(
+            prepend_colon_path(Some("/home/.cargo/bin:/usr/bin"), "/nix/bin"),
+            "/nix/bin:/home/.cargo/bin:/usr/bin"
+        );
+        assert_eq!(
+            prepend_colon_path(Some("/home/.cargo/bin:/nix/bin:/usr/bin"), "/nix/bin"),
+            "/nix/bin:/home/.cargo/bin:/usr/bin"
+        );
     }
 }

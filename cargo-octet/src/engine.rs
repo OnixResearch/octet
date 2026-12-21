@@ -323,6 +323,7 @@ fn execute_run_core(check: &CheckArgs, ctx: &PreparedRunContext, is_semantic_ena
         driver_path: driver.path(),
         lint_lib_path: lint_lib.path(),
         discovered_ld_library_path: discovered.ld_library_path.as_deref(),
+        discovered_runtime_path: discovered.runtime_path.as_deref(),
         collector: collector.as_ref(),
         meta_map: &meta_map,
         run_metadata: &run_metadata,
@@ -346,10 +347,23 @@ struct SpawnBuildInput<'a> {
     driver_path: &'a str,
     lint_lib_path: &'a str,
     discovered_ld_library_path: Option<&'a str>,
+    discovered_runtime_path: Option<&'a str>,
     collector: Option<&'a crate::architecture_ir::PreparedCollector>,
     meta_map: &'a std::collections::HashMap<&'a str, output::LintMeta>,
     run_metadata: &'a RunMetadata,
     diagnostic_paths: &'a DiagnosticPaths,
+}
+
+fn resolve_cargo_program(discovered_runtime_path: Option<&str>) -> PathBuf {
+    if let Some(runtime_path) = discovered_runtime_path {
+        for dir in runtime_path.split(':').filter(|entry| !entry.is_empty()) {
+            let candidate = Path::new(dir).join(CARGO_COMMAND);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(CARGO_COMMAND)
 }
 
 struct SpawnBuildOutput {
@@ -366,7 +380,8 @@ fn spawn_and_read_build(input: &SpawnBuildInput<'_>) -> Result<SpawnBuildOutput,
         Some(format) if format.is_json_passthrough() => format.cargo_flag(),
         _ => CARGO_MESSAGE_FORMAT_JSON,
     };
-    let mut cmd = Command::new(CARGO_COMMAND);
+    let cargo_program = resolve_cargo_program(input.discovered_runtime_path);
+    let mut cmd = Command::new(cargo_program);
     cmd.arg(CARGO_CHECK_SUBCOMMAND).arg(cargo_message_format_flag);
     if !is_cargo_json_passthrough
         && input.check.output_format == OutputFormat::Human
@@ -384,6 +399,11 @@ fn spawn_and_read_build(input: &SpawnBuildInput<'_>) -> Result<SpawnBuildOutput,
         .env("RUSTUP_TOOLCHAIN", input.toolchain)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(runtime_path) = input.discovered_runtime_path {
+        let existing_path = env::var("PATH").ok();
+        let merged_path = crate::init::prepend_colon_path(existing_path.as_deref(), runtime_path);
+        cmd.env("PATH", merged_path);
+    }
     if let Some(lib_dir) = input.discovered_ld_library_path {
         let existing_ld = env::var("LD_LIBRARY_PATH").ok();
         let merged = crate::init::merge_ld_library_path(existing_ld.as_deref(), lib_dir);

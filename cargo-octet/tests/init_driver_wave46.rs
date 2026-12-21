@@ -86,7 +86,8 @@ fn init_e2e_dry_run_create_idempotent_and_force_overwrite() {
         "dry-run must not modify Cargo.toml"
     );
 
-    // 2. Real write creates valid dylint.toml and appends [package.metadata.octet].
+    // 2. Real write creates valid dylint.toml and appends [workspace] + [workspace.metadata.octet]
+    // so `cargo octet check` works out of the box on standalone single-crate repositories.
     let create = Command::new(cargo_octet_bin())
         .args([
             "octet",
@@ -121,8 +122,8 @@ fn init_e2e_dry_run_create_idempotent_and_force_overwrite() {
     let updated_cargo_toml = fs::read_to_string(repo_path.join("Cargo.toml")).expect("read updated Cargo.toml");
     let cargo_table = updated_cargo_toml.parse::<toml::Table>().expect("valid updated Cargo.toml");
     assert!(
-        cargo_table["package"]["metadata"]["octet"].is_table(),
-        "expected [package.metadata.octet] in:\n{updated_cargo_toml}"
+        cargo_table["workspace"]["metadata"]["octet"].is_table(),
+        "expected [workspace.metadata.octet] in:\n{updated_cargo_toml}"
     );
 
     // 3. Customize dylint.toml and re-run without --force: must be idempotent and preserve user edits.
@@ -259,10 +260,12 @@ fn driver_env_and_nix_wrapper_parsers_validate_paths_and_respect_order() {
     let driver_b = dir.path().join("dylint-driver-b");
     let lint_lib_b = dir.path().join("liboctet-b.so");
     let rust_lib_dir = dir.path().join("rust-nightly-lib");
+    let runtime_bin_dir = dir.path().join("runtime-bin");
     fs::write(&driver_a, b"fake-driver-a").expect("write driver a");
     fs::write(&driver_b, b"fake-driver-b").expect("write driver b");
     fs::write(&lint_lib_b, b"fake-lint-lib-b").expect("write lint lib b");
     fs::create_dir_all(&rust_lib_dir).expect("create rust lib dir");
+    fs::create_dir_all(&runtime_bin_dir).expect("create runtime bin dir");
 
     // driver.env has a valid driver_path, a NON-EXISTENT lint_lib, and no LD_LIBRARY_PATH.
     let driver_env_file = dir.path().join("driver.env");
@@ -277,18 +280,22 @@ fn driver_env_and_nix_wrapper_parsers_validate_paths_and_respect_order() {
     )
     .expect("write driver.env");
 
-    // Nix wrapper has driver_b, valid lint_lib_b, toolchain, and valid rust_lib_dir.
+    // Nix wrapper has driver_b, valid lint_lib_b, toolchain, runtime_bin_dir, and valid rust_lib_dir.
     let nix_wrapper = dir.path().join("cargo-octet-wrapper");
     fs::write(
         &nix_wrapper,
         format!(
             "#! /nix/store/bash/bin/bash -e\n\
+             PATH=${{PATH:+':'$PATH':'}}\n\
+             PATH='{}'$PATH\n\
+             export PATH\n\
              LD_LIBRARY_PATH=${{LD_LIBRARY_PATH:+':'$LD_LIBRARY_PATH':'}}\n\
              LD_LIBRARY_PATH='{}'$LD_LIBRARY_PATH\n\
              export LD_LIBRARY_PATH\n\
              export OCTET_TOOLCHAIN='nightly-2026-03-21-x86_64-unknown-linux-gnu'\n\
              export OCTET_DRIVER_PATH='{}'\n\
              export OCTET_LINT_LIB='{}'\n",
+            runtime_bin_dir.display(),
             rust_lib_dir.display(),
             driver_b.display(),
             lint_lib_b.display(),
@@ -306,6 +313,7 @@ fn driver_env_and_nix_wrapper_parsers_validate_paths_and_respect_order() {
         Some("nightly-2026-03-21-x86_64-unknown-linux-gnu")
     );
     assert_eq!(discovered.ld_library_path.as_deref(), rust_lib_dir.to_str());
+    assert_eq!(discovered.runtime_path.as_deref(), runtime_bin_dir.to_str());
 }
 
 #[test]
@@ -334,6 +342,7 @@ fn explicit_env_variables_always_take_precedence_over_discovered_values() {
         lint_lib: Some("/discovered/liboctet.so".to_owned()),
         toolchain: Some("nightly-discovered".to_owned()),
         ld_library_path: Some("/discovered/lib".to_owned()),
+        runtime_path: Some("/discovered/bin".to_owned()),
     };
 
     let lookup = |name: &str| match name {
@@ -341,6 +350,7 @@ fn explicit_env_variables_always_take_precedence_over_discovered_values() {
         "OCTET_LINT_LIB" => Some(OsString::from("/explicit/liboctet.so")),
         "OCTET_TOOLCHAIN" => Some(OsString::from("nightly-explicit")),
         "LD_LIBRARY_PATH" => Some(OsString::from("/explicit/lib")),
+        "OCTET_RUNTIME_PATH" => Some(OsString::from("/explicit/bin")),
         _ => None,
     };
 
@@ -349,6 +359,7 @@ fn explicit_env_variables_always_take_precedence_over_discovered_values() {
     assert_eq!(resolved.lint_lib.as_deref(), Some("/explicit/liboctet.so"));
     assert_eq!(resolved.toolchain.as_deref(), Some("nightly-explicit"));
     assert_eq!(resolved.ld_library_path.as_deref(), Some("/discovered/lib:/explicit/lib"));
+    assert_eq!(resolved.runtime_path.as_deref(), Some("/explicit/bin"));
 
     let empty_lookup = |_: &str| None;
     let fallback = resolve_driver_env_with_precedence(&empty_lookup, &discovered);
