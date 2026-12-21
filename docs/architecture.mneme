@@ -1,0 +1,33 @@
+# OnixResearch/octet architectural contracts, crate layers, and static-analysis invariants.
+# Checked zero-write via `mneme check docs/architecture.mneme --strict --json`.
+
+scope project:octet-architecture
+
+declare functional crate_layer
+declare functional default_policy
+declare inertial unsafe_policy
+
+propose c_octet_arch_ir: octet-architecture-ir crate_layer pure-core source "Cargo.toml"
+ratify c_octet_arch_ir by architecture-owner because "Pure architecture IR, dependency boundary graph, and policy verifier"
+
+propose c_octet_lint_meta: octet-lint-metadata crate_layer pure-core source "Cargo.toml"
+ratify c_octet_lint_meta by architecture-owner because "Pure lint catalog metadata and severity definitions"
+
+propose c_octet_merge_rail: octet-merge-rail crate_layer pure-core source "Cargo.toml"
+ratify c_octet_merge_rail by architecture-owner because "Pure merge-rail verification and receipt logic"
+
+propose c_octet_standards: octet-standards crate_layer standards-pack source "Cargo.toml"
+ratify c_octet_standards by architecture-owner because "Tracked OnixResearch engineering standards and architecture specs"
+
+propose c_octet_cdylib: octet crate_layer rustc-driver-lints source "Cargo.toml"
+ratify c_octet_cdylib by architecture-owner because "Dylint rustc semantic lint library"
+
+propose c_cargo_octet: cargo-octet crate_layer cli-and-guard source "Cargo.toml"
+ratify c_cargo_octet by architecture-owner because "Fast Tier-0 pure-syn guard, seams analyzer, and dylint orchestrator"
+
+propose c_default_policy: repo default_policy deny-all source "Cargo.toml"
+ratify c_default_policy by architecture-owner because "All Octet lints default to deny with zero bug-class suppressions"
+
+event e_unsafe_forbid at 2026-12-21T00:00:00Z accepted { sets repo unsafe_policy forbidden; }
+
+rule pure_core_crate(C) :- assertion(C, crate_layer, "pure-core", A).
