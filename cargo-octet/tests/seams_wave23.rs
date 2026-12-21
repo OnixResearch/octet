@@ -1428,3 +1428,132 @@ pub fn is_blake3_hex(s: &str) -> bool {
     let after_json: serde_json::Value = serde_json::from_slice(&after_edit.stdout).expect("parse post-edit JSON");
     assert!(after_json["diagnostics"].as_array().expect("diagnostics").is_empty(), "{after_json:#}");
 }
+
+#[test]
+fn cli_seams_nickel_drift_detects_uppercase_hex_in_json_and_sarif_with_witness_and_fix() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_canon = temp.path().join("canon-policy");
+    let repo_drift = temp.path().join("drift-policy");
+
+    write_source(
+        &repo_canon,
+        "contracts.ncl",
+        r#"let Blake3HexContract = std.contract.from_predicate (fun value =>
+  std.is_string value && std.string.is_match "^[0-9a-f]{64}$" value
+) in
+{ Blake3HexContract }
+"#,
+    );
+    write_source(
+        &repo_drift,
+        "contracts.ncl",
+        r#"let Blake3HexContract = std.contract.from_predicate (fun value =>
+  std.is_string value && std.string.is_match "^[0-9a-fA-F]{64}$" value
+) in
+{ Blake3HexContract }
+"#,
+    );
+
+    // Without `--nickel-drift`, default seams stays clean (exit 0).
+    let default_out = Command::new(CARGO_OCTET_BIN)
+        .args(["octet", "seams", "--output-format", "json", "--fail-on-seams"])
+        .arg(&repo_canon)
+        .arg(&repo_drift)
+        .output()
+        .expect("run default seams");
+    assert!(
+        default_out.status.success(),
+        "default seams should exit 0; stdout={} stderr={}",
+        String::from_utf8_lossy(&default_out.stdout),
+        String::from_utf8_lossy(&default_out.stderr),
+    );
+
+    let expected_witness = "A".repeat(64);
+
+    // JSON output (`octet-seams/v1`) with `--nickel-drift --fail-on-seams`.
+    let json_out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--nickel-drift",
+            "--output-format",
+            "json",
+            "--fail-on-seams",
+        ])
+        .arg(&repo_canon)
+        .arg(&repo_drift)
+        .output()
+        .expect("run nickel-drift json");
+    assert_eq!(
+        json_out.status.code(),
+        Some(1),
+        "nickel-drift --fail-on-seams should exit 1; stdout={} stderr={}",
+        String::from_utf8_lossy(&json_out.stdout),
+        String::from_utf8_lossy(&json_out.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("parse nickel-drift JSON");
+    assert_eq!(report["schema_version"], "octet-seams/v1");
+    assert_eq!(report["rule_counts"]["vein/nickel-drift"], 1, "{report:#}");
+    let diag = report["diagnostics"]
+        .as_array()
+        .expect("diagnostics array")
+        .iter()
+        .find(|d| d["rule_id"] == "vein/nickel-drift")
+        .expect("vein/nickel-drift diagnostic");
+    assert_eq!(diag["drift_symbol"], "Blake3HexContract", "{diag:#}");
+    assert_eq!(diag["drift_path"], "contracts.ncl", "{diag:#}");
+    assert_eq!(diag["drift_line"], 1, "{diag:#}");
+    assert_eq!(diag["relation"], "strictly-weaker", "{diag:#}");
+    assert_eq!(diag["witness"], expected_witness, "{diag:#}");
+    let suggested_fix = diag["suggested_fix"].as_object().expect("suggested_fix object");
+    assert_eq!(
+        suggested_fix["replacement_snippet"].as_str(),
+        Some("\"^[0-9a-f]{64}$\""),
+        "{diag:#}"
+    );
+    assert!(suggested_fix["byte_start"].as_u64().is_some(), "{diag:#}");
+    assert!(suggested_fix["byte_end"].as_u64().is_some(), "{diag:#}");
+
+    // SARIF 2.1.0 output with `--nickel-drift --fail-on-seams`.
+    let sarif_out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--nickel-drift",
+            "--output-format",
+            "sarif",
+            "--fail-on-seams",
+        ])
+        .arg(&repo_canon)
+        .arg(&repo_drift)
+        .output()
+        .expect("run nickel-drift sarif");
+    assert_eq!(
+        sarif_out.status.code(),
+        Some(1),
+        "nickel-drift sarif --fail-on-seams should exit 1; stdout={} stderr={}",
+        String::from_utf8_lossy(&sarif_out.stdout),
+        String::from_utf8_lossy(&sarif_out.stderr),
+    );
+    let sarif: serde_json::Value = serde_json::from_slice(&sarif_out.stdout).expect("parse nickel-drift SARIF");
+    assert_eq!(sarif["version"], "2.1.0");
+    let results = sarif["runs"][0]["results"].as_array().expect("SARIF results");
+    let result = results
+        .iter()
+        .find(|r| r["ruleId"] == "vein/nickel-drift")
+        .expect("vein/nickel-drift SARIF result");
+    let props = result["properties"].as_object().expect("SARIF properties");
+    assert_eq!(props["drift_symbol"], "Blake3HexContract", "{result:#}");
+    assert_eq!(props["drift_path"], "contracts.ncl", "{result:#}");
+    assert_eq!(props["drift_line"], 1, "{result:#}");
+    assert_eq!(props["relation"], "strictly-weaker", "{result:#}");
+    assert_eq!(props["witness"], expected_witness, "{result:#}");
+    assert!(props["suggested_fix"].is_object(), "{result:#}");
+    let fixes = result["fixes"].as_array().expect("SARIF fixes[]");
+    assert_eq!(fixes.len(), 1, "{result:#}");
+    assert_eq!(
+        fixes[0]["artifactChanges"][0]["replacements"][0]["insertedContent"]["text"],
+        "\"^[0-9a-f]{64}$\"",
+        "{result:#}"
+    );
+}

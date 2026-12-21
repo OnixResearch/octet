@@ -33,9 +33,9 @@ git = "ssh://git@github.com/OnixResearch/bounded-exec.git"
 rev = "44eb74eb639194665ee820562d5b2ce2c3ff6a94"
 replace-with = "octet-public-dependencies"
 
-[source."ssh://git@github.com/OnixResearch/vein.git?rev=aa865922dcebe2bbefccedee41aca6bbb9d47ff7"]
+[source."ssh://git@github.com/OnixResearch/vein.git?rev=63e4a9008b6b2ad82050c88a89796ecb95ef5be5"]
 git = "ssh://git@github.com/OnixResearch/vein.git"
-rev = "aa865922dcebe2bbefccedee41aca6bbb9d47ff7"
+rev = "63e4a9008b6b2ad82050c88a89796ecb95ef5be5"
 replace-with = "octet-public-dependencies"
 
 [source."https://github.com/OnixResearch/nickel-export?rev=257fafc1c746f1faf156207043a4c826bfb16d49"]
