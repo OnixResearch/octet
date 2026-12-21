@@ -52,6 +52,7 @@ mod kamacite_effect_closure;
 mod kani;
 #[cfg(test)]
 mod legacy_alias_contracts;
+mod mcp;
 mod migrate;
 mod migration_sessions;
 pub mod mirai_pilot;
@@ -136,6 +137,7 @@ fn try_main() -> Result<i32, String> {
         cli::CommandArgs::Fingerprint(args) => fingerprint::run(&args),
         cli::CommandArgs::Fix(args) => fix::run(&args),
         cli::CommandArgs::Guard(args) => guard::run(&args),
+        cli::CommandArgs::Mcp => mcp::run_mcp_stdio().map(|()| 0),
         cli::CommandArgs::Migrate(args) => migrate::run(args),
         cli::CommandArgs::Object(args) => object::run(&args),
         cli::CommandArgs::ProviderManifest(args) => provider_manifest::run(args),

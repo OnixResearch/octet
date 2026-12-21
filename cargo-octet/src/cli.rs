@@ -30,6 +30,7 @@ pub enum CommandArgs {
     Fingerprint(FingerprintArgs),
     Fix(FixArgs),
     Guard(crate::guard::GuardArgs),
+    Mcp,
     Migrate(MigrateArgs),
     Object(ObjectArgs),
     ProviderManifest(ProviderManifestArgs),
@@ -55,6 +56,7 @@ pub enum HelpTopic {
     Fingerprint,
     Fix,
     Guard,
+    Mcp,
     Migrate,
     Object,
     ProviderManifest,
@@ -588,6 +590,8 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<CommandArgs, St
         Some("fix") => parse_fix(&argv[1..]).map(CommandArgs::Fix),
         Some("guard") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Guard)),
         Some("guard") => crate::guard::parse_cli(&argv[1..]).map(CommandArgs::Guard),
+        Some("mcp") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Mcp)),
+        Some("mcp") => parse_mcp(&argv[1..]).map(|()| CommandArgs::Mcp),
         Some("migrate") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Migrate)),
         Some("migrate") => parse_migrate(&argv[1..]).map(CommandArgs::Migrate),
         Some("object") if object_wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Object)),
@@ -607,10 +611,10 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<CommandArgs, St
         Some("transcript") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Transcript)),
         Some("transcript") => parse_transcript(&argv[1..]).map(CommandArgs::Transcript),
         Some(other) => Err(format!(
-            "unknown subcommand `{other}`; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
+            "unknown subcommand `{other}`; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `mcp`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
         )),
         None => Err(
-            "missing subcommand; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
+            "missing subcommand; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `mcp`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
                 .to_owned(),
         ),
     }
@@ -640,6 +644,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::Fingerprint => FINGERPRINT_HELP,
         HelpTopic::Fix => FIX_HELP,
         HelpTopic::Guard => crate::guard::HELP_TEXT,
+        HelpTopic::Mcp => MCP_HELP,
         HelpTopic::Migrate => MIGRATE_HELP,
         HelpTopic::Object => OBJECT_HELP,
         HelpTopic::ProviderManifest => PROVIDER_MANIFEST_HELP,
@@ -669,6 +674,7 @@ Usage:
   cargo octet fingerprint [--check|--update|--diff] [PATHS...]
   cargo octet fix --plan PATH [--root PATH] [--dry-run] [--output-format human|json]
   cargo octet guard <FILE> [--stdin] [--pure-core] [--kamacite-receipt PATH]... [--fix] [--fail-on-findings] [--output-format human|json]
+  cargo octet mcp
   cargo octet migrate <start|status|apply-safe> [--manifest PATH]
   cargo octet migrate session plan|status|verify --session PATH [--output-format human|json]
   cargo octet migrate session apply --session PATH --operation-manifest PATH [--dry-run]
@@ -899,6 +905,15 @@ The walk reads `.rs` files (plus `.ncl` files when --rust-nickel-drift or --nick
 Findings are structural similarity evidence for review; they do not prove semantic equivalence or that a shared abstraction is correct.
 ";
 
+const MCP_HELP: &str = "cargo octet mcp
+
+Run the read-only JSON-RPC 2.0 stdio MCP server exposing T-0 shift-left tools:
+  - octet_policy_brief
+  - octet_guard_source
+  - octet_check_import
+  - octet_seams_summary
+";
+
 const TRANSCRIPT_HELP: &str = "cargo octet transcript <PATH>
 
 Checks transcript structure for docs-example and release smoke artifacts: every fence closes, fences with `$ ` command lines use octet-transcript, slotcar-transcript, console, or sh, and the transcript has at least one `$ ` command line and one `=> ` expected-output line. Records the transcript BLAKE3 identity. It does not run commands or compare their output.
@@ -911,6 +926,13 @@ enum RequirementAction {
 }
 // Flag parsing is one linear match over the subcommand's flags; splitting it would hide which flags
 // the command accepts.
+fn parse_mcp(args: &[String]) -> Result<(), String> {
+    if let Some(unexpected) = args.first() {
+        return Err(format!("unexpected argument `{unexpected}` for `cargo octet mcp`"));
+    }
+    Ok(())
+}
+
 fn parse_requirements(args: &[String]) -> Result<RequirementsArgs, String> {
     let (action, mode, rest) = match args.first().map(String::as_str) {
         Some("check") => (RequirementAction::Check, "check", &args[1..]),
