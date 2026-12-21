@@ -1261,3 +1261,170 @@ pub fn is_blake3_hex(s: &str) -> bool {
         "{report:#}"
     );
 }
+
+#[test]
+fn cli_seams_changed_only_scans_only_changed_files_and_rejects_missing_diff_base() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("changed-only-e2e");
+
+    // 1. `--changed-only` without `--diff-base` must fail closed with a clear CLI error.
+    let err_out = Command::new(CARGO_OCTET_BIN)
+        .args(["octet", "seams", "--changed-only"])
+        .arg(&repo)
+        .output()
+        .expect("run changed-only without diff-base");
+    assert!(
+        !err_out.status.success(),
+        "--changed-only without --diff-base must fail closed; stdout={} stderr={}",
+        String::from_utf8_lossy(&err_out.stdout),
+        String::from_utf8_lossy(&err_out.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&err_out.stderr);
+    assert!(stderr.contains("--diff-base"), "expected --diff-base hint in stderr: {stderr}");
+
+    // 2. Multi-file git repository where only 1 file is modified.
+    write_source(&repo, "src/untouched_1.rs", "pub struct U1 { pub blake3_hex: String }\n");
+    write_source(&repo, "src/untouched_2.rs", "pub struct U2 { pub git_rev: String }\n");
+    write_source(
+        &repo,
+        "src/untouched_3.rs",
+        "pub fn is_blake3_hex(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) }\n",
+    );
+    write_source(&repo, "src/changed.rs", "pub fn ok() -> u32 { 42 }\n");
+
+    let run_git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test User"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    write_source(
+        &repo,
+        "src/changed.rs",
+        r#"pub struct ChangedEnvelope {
+    pub blake3_hex: String,
+}
+
+pub fn is_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#,
+    );
+
+    let out = Command::new(CARGO_OCTET_BIN)
+        .args([
+            "octet",
+            "seams",
+            "--diff-base",
+            "HEAD",
+            "--changed-only",
+            "--ban-raw-domain-strings",
+            "--ban-raw-domain-validators",
+            "--output-format",
+            "json",
+            "--fail-on-seams",
+        ])
+        .arg(&repo)
+        .output()
+        .expect("run changed-only seams");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "changed-only seams should exit 1 on violations in changed file; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse changed-only JSON");
+    assert_eq!(report["files_scanned"], 1, "{report:#}");
+    assert_eq!(report["rule_counts"]["octet.seams.raw_domain_string_field"], 1, "{report:#}");
+    assert_eq!(report["rule_counts"]["octet.seams.raw_domain_validator"], 1, "{report:#}");
+    let diagnostics = report["diagnostics"].as_array().expect("diagnostics");
+    assert_eq!(diagnostics.len(), 2, "{report:#}");
+    assert!(
+        diagnostics.iter().all(|d| d["path"] == "src/changed.rs"),
+        "only changed file diagnostics should be reported: {report:#}"
+    );
+}
+
+#[test]
+fn cli_seams_cache_dir_is_bit_identical_across_cold_warm_and_invalidates_on_change() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("cached-e2e");
+    let cache_dir = temp.path().join("cache-store");
+
+    write_source(
+        &repo,
+        "src/lib.rs",
+        r#"pub struct Payload {
+    pub blake3_hex: String,
+}
+
+pub fn is_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#,
+    );
+    write_source(
+        &repo,
+        "src/generated.rs",
+        "// @generated\npub struct Gen { pub blake3_hex: String }\n",
+    );
+
+    let run_seams = |extra: &[&str]| {
+        Command::new(CARGO_OCTET_BIN)
+            .args([
+                "octet",
+                "seams",
+                "--ban-raw-domain-strings",
+                "--ban-raw-domain-validators",
+                "--output-format",
+                "json",
+            ])
+            .args(extra)
+            .arg(&repo)
+            .output()
+            .expect("run seams")
+    };
+
+    let cache_str = cache_dir.to_str().expect("utf8 cache dir");
+    let cold = run_seams(&["--cache-dir", cache_str]);
+    assert!(cold.status.success(), "cold run failed: {}", String::from_utf8_lossy(&cold.stderr));
+    let warm = run_seams(&["--cache-dir", cache_str]);
+    assert!(warm.status.success(), "warm run failed: {}", String::from_utf8_lossy(&warm.stderr));
+    let uncached = run_seams(&["--cache-dir", cache_str, "--no-cache"]);
+    assert!(
+        uncached.status.success(),
+        "uncached run failed: {}",
+        String::from_utf8_lossy(&uncached.stderr)
+    );
+
+    assert_eq!(cold.stdout, warm.stdout, "cold and warm JSON must be bit-for-bit identical");
+    assert_eq!(cold.stdout, uncached.stdout, "cached and --no-cache JSON must be bit-for-bit identical");
+    let cold_json: serde_json::Value = serde_json::from_slice(&cold.stdout).expect("parse cold JSON");
+    assert_eq!(cold_json["schema_version"], "octet-seams/v1");
+    assert_eq!(cold_json["rule_counts"]["octet.seams.raw_domain_string_field"], 1);
+    assert_eq!(cold_json["rule_counts"]["octet.seams.raw_domain_validator"], 1);
+
+    // Modify file -> cache invalidates and reflects new clean file.
+    write_source(
+        &repo,
+        "src/lib.rs",
+        "pub struct Payload { pub label: String }\npub fn clean(s: &str) -> bool { !s.is_empty() }\n",
+    );
+    let after_edit = run_seams(&["--cache-dir", cache_str]);
+    assert!(
+        after_edit.status.success(),
+        "post-edit run failed: {}",
+        String::from_utf8_lossy(&after_edit.stderr)
+    );
+    let after_json: serde_json::Value = serde_json::from_slice(&after_edit.stdout).expect("parse post-edit JSON");
+    assert!(after_json["diagnostics"].as_array().expect("diagnostics").is_empty(), "{after_json:#}");
+}

@@ -137,6 +137,10 @@ impl ArtifactRoot {
         self.root.is_file(relative)
     }
 
+    pub(crate) fn entry_kind_optional(&self, relative: &RootRelativePath) -> Result<Option<RootEntryKind>, String> {
+        self.root.entry_kind_optional(relative)
+    }
+
     pub(crate) fn create_dir_all(&self, relative: &RootRelativePath) -> Result<(), String> {
         self.root.create_dir_all(relative)
     }
@@ -202,6 +206,12 @@ impl SourceRoot {
     /// Lists the entries of an in-root directory, sorted by name, without following symlinks.
     pub(crate) fn read_entries(&self, relative: &RootRelativePath) -> Result<Vec<RootEntry>, String> {
         self.root.read_entries(relative)
+    }
+
+    /// Returns the length of an in-root regular file, or `None` if missing, non-regular, or
+    /// traversed through any symlink component.
+    pub(crate) fn regular_file_len_optional(&self, relative: &RootRelativePath) -> Result<Option<u64>, String> {
+        self.root.regular_file_len_optional(relative)
     }
 }
 
@@ -522,6 +532,60 @@ impl CapabilityRoot {
                 Err(format!("inspect {kind} path `{locator}`: {error}", kind = self.kind, locator = relative.display()))
             }
         }
+    }
+
+    fn entry_kind_optional(&self, relative: &RootRelativePath) -> Result<Option<RootEntryKind>, String> {
+        match self.dir.symlink_metadata(relative.as_path()) {
+            Ok(metadata) => {
+                let file_type = metadata.file_type();
+                let kind = if file_type.is_symlink() {
+                    RootEntryKind::Symlink
+                } else if file_type.is_dir() {
+                    RootEntryKind::Dir
+                } else if file_type.is_file() {
+                    RootEntryKind::File
+                } else {
+                    RootEntryKind::Other
+                };
+                Ok(Some(kind))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => {
+                Err(format!("inspect {kind} path `{locator}`: {error}", kind = self.kind, locator = relative.display()))
+            }
+        }
+    }
+
+    fn regular_file_len_optional(&self, relative: &RootRelativePath) -> Result<Option<u64>, String> {
+        let mut prefix = PathBuf::new();
+        let components: Vec<_> = relative.as_path().components().collect();
+        for (index, component) in components.iter().enumerate() {
+            prefix.push(component.as_os_str());
+            let is_last = index + 1 == components.len();
+            match self.dir.symlink_metadata(&prefix) {
+                Ok(metadata) => {
+                    let file_type = metadata.file_type();
+                    if file_type.is_symlink() {
+                        return Ok(None);
+                    }
+                    if is_last {
+                        return Ok(file_type.is_file().then_some(metadata.len()));
+                    }
+                    if !file_type.is_dir() {
+                        return Ok(None);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(format!(
+                        "inspect {kind} path `{locator}`: {error}",
+                        kind = self.kind,
+                        locator = relative.display()
+                    ));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn append_files_recursive(&self, relative: &RootRelativePath, files: &mut Vec<RootFile>) -> Result<(), String> {

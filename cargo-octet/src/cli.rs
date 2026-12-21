@@ -90,6 +90,13 @@ pub struct SeamsArgs {
     /// Optional git revision (e.g. `origin/main` or `HEAD~1`) to restrict seam and drift
     /// diagnostics to files and line ranges touched since that base revision.
     pub diff_base: Option<String>,
+    /// Fast path requiring `--diff-base`: read and parse ONLY files changed since `--diff-base`
+    /// instead of walking the entire repository.
+    pub changed_only: bool,
+    /// Optional directory for a bounded content-addressed per-file single-file seam cache.
+    pub cache_dir: Option<PathBuf>,
+    /// Explicitly disable the content-addressed per-file seam cache even if `--cache-dir` is set.
+    pub no_cache: bool,
     /// Flag ad-hoc `&str -> bool` functions that re-implement or weaken registered canonical
     /// domain validators (`octet.seams.raw_domain_validator`) with structured quick-fix spans.
     pub ban_raw_domain_validators: bool,
@@ -663,7 +670,7 @@ Usage:
   cargo octet requirements verify --contract PATH --evidence PATH --decision PATH [--source-root PATH] [--artifact-base PATH] [--output-format human|json]
   cargo octet requirements freshness --contract PATH --index PATH [--output-format human|json]
   cargo octet roadmap <artifact|capsule|ability|pointer|session|pure-cache> ...
-  cargo octet seams [PATHS...] [--output-format human|json|sarif] [--min-tokens N] [--include-tests] [--include-same-repo|--cross-repo-only] [--fleet-index PATH] [--algo-equiv] [--semantic-drift] [--rust-nickel-drift] [--ban-raw-domain-validators] [--ban-raw-domain-strings] [--kamacite-receipt PATH] [--emit-rustfix PATH] [--mir-json PATH] [--diff-base REV] [--fail-on-seams]
+  cargo octet seams [PATHS...] [--output-format human|json|sarif] [--min-tokens N] [--include-tests] [--include-same-repo|--cross-repo-only] [--fleet-index PATH] [--algo-equiv] [--semantic-drift] [--rust-nickel-drift] [--ban-raw-domain-validators] [--ban-raw-domain-strings] [--kamacite-receipt PATH] [--emit-rustfix PATH] [--mir-json PATH] [--diff-base REV] [--changed-only] [--cache-dir PATH] [--no-cache] [--fail-on-seams]
   cargo octet transcript <PATH>
   cargo octet --version
 
@@ -849,7 +856,7 @@ Actions:
 
 const SEAMS_HELP: &str = "cargo octet seams [PATHS...]
 
-Options: --output-format human|json|sarif, --min-tokens N, --include-tests, --include-same-repo, --cross-repo-only, --fleet-index PATH, --algo-equiv, --semantic-drift, --rust-nickel-drift, --ban-raw-domain-validators, --ban-raw-domain-strings, --kamacite-receipt PATH, --emit-rustfix PATH, --mir-json PATH, --diff-base REV, --fail-on-seams.
+Options: --output-format human|json|sarif, --min-tokens N, --include-tests, --include-same-repo, --cross-repo-only, --fleet-index PATH, --algo-equiv, --semantic-drift, --rust-nickel-drift, --ban-raw-domain-validators, --ban-raw-domain-strings, --kamacite-receipt PATH, --emit-rustfix PATH, --mir-json PATH, --diff-base REV, --changed-only, --cache-dir PATH, --no-cache, --fail-on-seams.
 
 Finds duplicated Rust code seams with vein-core: exact normalized-AST clones (vein/exact-clone), clones differing only in literal values (vein/literal-clone), near clones (vein/near-clone), struct/enum/trait declarations with identical structural shapes (vein/type-shape-clone), when --fleet-index PATH is given, duplicates of owned fleet leaf-crate helpers (vein/fleet-leaf-duplicate) with 1-line delegation suggestions, when --algo-equiv is given, non-syntactic algorithmically equivalent pure Rust functions via bounded e-graph saturation (vein/algo-equiv), when --semantic-drift is given, same-domain pure Rust functions that semantically diverge from their canonical family (vein/semantic-drift), when --rust-nickel-drift is given, domain-aligned Nickel contract predicates (.ncl) that may semantically diverge from paired pure Rust validators (vein/rust-nickel-drift), when --ban-raw-domain-validators is given (or when --fleet-index registers canonical domain validators), ad-hoc `&str -> bool` functions re-implementing or weakening canonical domain validators (octet.seams.raw_domain_validator) with structured quick-fix spans, when --ban-raw-domain-strings or --kamacite-receipt PATH is given, public struct fields and public function parameters using raw string types for registered domain boundary names (octet.seams.raw_domain_string_field) with exact UTF-8 byte-span quick fixes (and optional --emit-rustfix PATH deterministic fix plan), and when --mir-json PATH is given, MIR-level cross-crate equivalences via vein-core's MIR bridge (vein/mir-equiv). Each PATH is one repository or crate directory (default `.`). One path compares units within it (--include-same-repo); two or more compare only across paths (--cross-repo-only). Either flag overrides that default.
 
@@ -3428,6 +3435,9 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
     let mut semantic_drift = false;
     let mut rust_nickel_drift = false;
     let mut diff_base: Option<String> = None;
+    let mut changed_only = false;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut no_cache = false;
     let mut ban_raw_domain_validators = false;
     let mut mir_json: Option<PathBuf> = None;
     let mut ban_raw_domain_strings = false;
@@ -3501,6 +3511,15 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
                 }
                 diff_base = Some(value.to_owned());
             }
+            "--changed-only" if inline_value.is_none() && !changed_only => changed_only = true,
+            "--cache-dir" if cache_dir.is_none() => {
+                let value = take_value()?;
+                if value.is_empty() {
+                    return Err("`--cache-dir` expects a non-empty directory path".to_owned());
+                }
+                cache_dir = Some(PathBuf::from(value));
+            }
+            "--no-cache" if inline_value.is_none() && !no_cache => no_cache = true,
             "--include-same-repo" | "--cross-repo-only" if inline_value.is_none() => {
                 if let Some((previous, _)) = cross_repo {
                     return Err(if previous == flag {
@@ -3516,7 +3535,13 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
                 };
                 cross_repo = Some((flag, policy));
             }
-            "--output-format" | "--min-tokens" | "--fleet-index" | "--mir-json" | "--diff-base" | "--emit-rustfix" => {
+            "--output-format"
+            | "--min-tokens"
+            | "--fleet-index"
+            | "--mir-json"
+            | "--diff-base"
+            | "--emit-rustfix"
+            | "--cache-dir" => {
                 return Err(format!("`{flag}` may be provided only once"));
             }
             "--include-tests"
@@ -3526,6 +3551,8 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
             | "--rust-nickel-drift"
             | "--ban-raw-domain-validators"
             | "--ban-raw-domain-strings"
+            | "--changed-only"
+            | "--no-cache"
                 if inline_value.is_none() =>
             {
                 return Err(format!("`{flag}` may be provided only once"));
@@ -3534,6 +3561,9 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
             _ => paths.push(PathBuf::from(arg)),
         }
         index += 1;
+    }
+    if changed_only && diff_base.is_none() {
+        return Err("`--changed-only` requires `--diff-base <REV>`".to_owned());
     }
     if paths.is_empty() {
         paths.push(PathBuf::from("."));
@@ -3550,6 +3580,9 @@ fn parse_seams(args: &[String]) -> Result<SeamsArgs, String> {
         semantic_drift,
         rust_nickel_drift,
         diff_base,
+        changed_only,
+        cache_dir,
+        no_cache,
         ban_raw_domain_validators,
         mir_json,
         ban_raw_domain_strings,
@@ -4780,6 +4813,9 @@ mod tests {
         assert!(!args.semantic_drift);
         assert!(!args.rust_nickel_drift);
         assert_eq!(args.diff_base, None);
+        assert!(!args.changed_only);
+        assert_eq!(args.cache_dir, None);
+        assert!(!args.no_cache);
         assert!(!args.ban_raw_domain_validators);
         assert_eq!(args.mir_json, None);
         assert!(!args.ban_raw_domain_strings);
@@ -4813,6 +4849,10 @@ mod tests {
             "mir-manifest.json",
             "--diff-base",
             "origin/main",
+            "--changed-only",
+            "--cache-dir",
+            "target/seams-cache",
+            "--no-cache",
             "--fail-on-seams",
             "repo-b",
         ])
@@ -4835,6 +4875,9 @@ mod tests {
         assert_eq!(args.emit_rustfix, Some(Path::new("fixes.json").to_path_buf()));
         assert_eq!(args.mir_json, Some(Path::new("mir-manifest.json").to_path_buf()));
         assert_eq!(args.diff_base.as_deref(), Some("origin/main"));
+        assert!(args.changed_only);
+        assert_eq!(args.cache_dir, Some(Path::new("target/seams-cache").to_path_buf()));
+        assert!(args.no_cache);
         assert!(args.fail_on_seams);
 
         let args = parse_seams_argv(&[
@@ -4846,6 +4889,7 @@ mod tests {
             "--emit-rustfix=custom/rustfix.json",
             "--mir-json=custom/mir.json",
             "--diff-base=HEAD~1",
+            "--cache-dir=custom/cache",
             "x",
         ])
         .expect("parse inline seams flags");
@@ -4862,6 +4906,9 @@ mod tests {
         assert!(!args.ban_raw_domain_validators);
         assert!(!args.ban_raw_domain_strings);
         assert_eq!(args.diff_base.as_deref(), Some("HEAD~1"));
+        assert!(!args.changed_only);
+        assert_eq!(args.cache_dir, Some(Path::new("custom/cache").to_path_buf()));
+        assert!(!args.no_cache);
         assert_eq!(args.paths, vec![Path::new("x").to_path_buf()]);
     }
 
@@ -4881,6 +4928,14 @@ mod tests {
             (&["--diff-base="][..], "`--diff-base` expects a git revision"),
             (&["--diff-base=-bad"][..], "`--diff-base` expects a git revision"),
             (&["--diff-base=main", "--diff-base=HEAD"][..], "`--diff-base` may be provided only once"),
+            (&["--changed-only"][..], "`--changed-only` requires `--diff-base <REV>`"),
+            (&["--diff-base=HEAD", "--changed-only", "--changed-only"][..], "`--changed-only` may be provided only once"),
+            (&["--diff-base=HEAD", "--changed-only=yes"][..], "unsupported seams argument `--changed-only=yes`"),
+            (&["--cache-dir"][..], "missing value after `--cache-dir`"),
+            (&["--cache-dir="][..], "`--cache-dir` expects a non-empty directory path"),
+            (&["--cache-dir=a", "--cache-dir=b"][..], "`--cache-dir` may be provided only once"),
+            (&["--no-cache", "--no-cache"][..], "`--no-cache` may be provided only once"),
+            (&["--no-cache=yes"][..], "unsupported seams argument `--no-cache=yes`"),
             (&["--output-format", "xml"][..], "unsupported output format `xml`"),
             (&["--include-same-repo", "--cross-repo-only"][..], "conflicting seam pair policies"),
             (&["--cross-repo-only", "--cross-repo-only"][..], "`--cross-repo-only` may be provided only once"),
@@ -4950,6 +5005,9 @@ mod tests {
             "--emit-rustfix PATH",
             "--mir-json PATH",
             "--diff-base REV",
+            "--changed-only",
+            "--cache-dir PATH",
+            "--no-cache",
             "--fail-on-seams",
         ] {
             assert!(help.contains(flag), "seams help lacks `{flag}`");

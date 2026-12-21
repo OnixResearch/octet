@@ -79,6 +79,12 @@ const MAX_KAMACITE_RECEIPT_BYTES: u64 = 16 * 1024 * 1024;
 const KAMACITE_DOMAIN_TYPES_SCHEMA: &str = "kamacite.domain-types-codegen.v1";
 /// Schema identifier for deterministic machine-applicable fix plans (`--emit-rustfix`).
 const RUSTFIX_PLAN_SCHEMA: &str = "octet.seams.rustfix-plan.v1";
+/// Schema identifier for bounded content-addressed per-file single-file seam cache entries.
+const SEAM_CACHE_SCHEMA: &str = "octet.seams.file-cache.v1";
+/// Versioned subdirectory inside `--cache-dir` holding sharded cache entries.
+const SEAM_CACHE_VERSION_DIR: &str = "v1";
+/// Maximum allowed serialized size (1 MiB) for one per-file cache entry.
+const MAX_CACHE_ENTRY_BYTES: u64 = 1024 * 1024;
 /// Diagnostic code for ad-hoc `&str -> bool` raw domain validators re-implementing or weakening
 /// a canonical domain validator.
 const RULE_RAW_DOMAIN_VALIDATOR: &str = "octet.seams.raw_domain_validator";
@@ -125,6 +131,10 @@ struct Corpus {
     /// `(repo, path, source)` triples for Nickel files when `--rust-nickel-drift` is enabled.
     nickel_sources: Vec<(String, String, String)>,
     skipped: Vec<SkippedSource>,
+    /// Pre-computed per-file `octet.seams.raw_domain_validator` diagnostics.
+    raw_domain_validator_diagnostics: Vec<SeamDiagnostic>,
+    /// Pre-computed per-file `octet.seams.raw_domain_string_field` diagnostics.
+    raw_domain_string_diagnostics: Vec<SeamDiagnostic>,
 }
 
 impl Corpus {
@@ -133,7 +143,7 @@ impl Corpus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct SuggestedFix {
     canonical_import: String,
     newtype_recommendation: String,
@@ -167,7 +177,7 @@ struct RustfixPlan {
     replacements: Vec<RustfixReplacement>,
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct SeamDiagnostic {
     #[serde(flatten)]
     diagnostic: OctetSeamDiagnostic,
@@ -218,21 +228,10 @@ fn exit_code(args: &SeamsArgs, outcome: &SeamsOutcome) -> i32 {
 }
 
 fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String> {
-    let targets = resolve_targets(&args.paths)?;
-    let mut corpus = Corpus::default();
-    for (target, path) in targets.iter().zip(&args.paths) {
-        let walker = Walker {
-            root: SourceRoot::open_existing(path)?,
-            repo: &target.repo,
-            include_tests: args.include_tests,
-            include_nickel: args.rust_nickel_drift,
-            limits,
-        };
-        walker.collect(&mut corpus)?;
+    if args.changed_only && args.diff_base.is_none() {
+        return Err("`--changed-only` requires `--diff-base <REV>`".to_owned());
     }
-    corpus.sources.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
-    corpus.nickel_sources.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
-    corpus.skipped.sort_by(|left, right| (&left.repo, &left.path).cmp(&(&right.repo, &right.path)));
+    let targets = resolve_targets(&args.paths)?;
     let fleet_index = match &args.fleet_index {
         Some(path) if args.output_format == OutputFormat::Sarif => {
             return Err(
@@ -247,21 +246,78 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
         None => None,
     };
     let kamacite_types = load_kamacite_receipts(&args.kamacite_receipts)?;
-    let diff_ranges = match &args.diff_base {
-        Some(diff_base) => Some(resolve_diff_ranges_by_repo(&targets, &args.paths, diff_base)?),
-        None => None,
+    let file_cache = if !args.no_cache
+        && let Some(cache_dir) = &args.cache_dir
+    {
+        Some(SeamFileCache::open(cache_dir)?)
+    } else {
+        None
+    };
+    let validator_registry = if args.ban_raw_domain_validators || fleet_index.is_some() {
+        build_domain_validator_registry(fleet_index.as_ref(), args.ban_raw_domain_validators)
+    } else {
+        Vec::new()
+    };
+    let domain_type_registry = if args.ban_raw_domain_strings || !kamacite_types.is_empty() {
+        build_domain_type_registry(&kamacite_types, args.ban_raw_domain_strings)
+    } else {
+        Vec::new()
+    };
+    let rule_flags_fingerprint = compute_rule_flags_fingerprint(
+        args.include_tests,
+        args.ban_raw_domain_validators,
+        args.ban_raw_domain_strings,
+        &validator_registry,
+        &domain_type_registry,
+    );
+    let single_file = SingleFileScanContext {
+        cache: file_cache.as_ref(),
+        rule_flags_fingerprint,
+        validator_registry,
+        domain_type_registry,
+        include_tests: args.include_tests,
+    };
+    let diff_ranges = if args.changed_only {
+        let diff_base = args
+            .diff_base
+            .as_deref()
+            .ok_or_else(|| "`--changed-only` requires `--diff-base <REV>`".to_owned())?;
+        Some(resolve_diff_ranges_by_repo(&targets, &args.paths, diff_base)?)
+    } else {
+        None
+    };
+
+    let mut corpus = Corpus::default();
+    for (target, path) in targets.iter().zip(&args.paths) {
+        let walker = Walker {
+            root: SourceRoot::open_existing(path)?,
+            repo: &target.repo,
+            include_tests: args.include_tests,
+            include_nickel: args.rust_nickel_drift,
+            limits,
+        };
+        if let Some(ranges) = &diff_ranges {
+            walker.collect_changed_only(&mut corpus, ranges.get(&target.repo), &single_file)?;
+        } else {
+            walker.collect(&mut corpus, &single_file)?;
+        }
+    }
+    corpus.sources.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+    corpus.nickel_sources.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+    corpus.skipped.sort_by(|left, right| (&left.repo, &left.path).cmp(&(&right.repo, &right.path)));
+    sort_raw_domain_validator_diagnostics(&mut corpus.raw_domain_validator_diagnostics);
+    sort_raw_domain_string_diagnostics(&mut corpus.raw_domain_string_diagnostics);
+
+    let diff_ranges = match (diff_ranges, &args.diff_base) {
+        (Some(ranges), _) => Some(ranges),
+        (None, Some(diff_base)) => Some(resolve_diff_ranges_by_repo(&targets, &args.paths, diff_base)?),
+        (None, None) => None,
     };
     let config = seam_config(args);
     match args.output_format {
         OutputFormat::Human => {
-            let mut diagnostics = collect_diagnostics(
-                &corpus,
-                fleet_index.as_ref(),
-                mir_summaries.as_deref(),
-                &kamacite_types,
-                &config,
-                args,
-            );
+            let mut diagnostics =
+                collect_diagnostics(&corpus, fleet_index.as_ref(), mir_summaries.as_deref(), &config, args);
             if let Some(ranges) = &diff_ranges {
                 filter_diagnostics_by_diff(&mut diagnostics, ranges);
             }
@@ -275,14 +331,8 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
             })
         }
         OutputFormat::Json => {
-            let mut diagnostics = collect_diagnostics(
-                &corpus,
-                fleet_index.as_ref(),
-                mir_summaries.as_deref(),
-                &kamacite_types,
-                &config,
-                args,
-            );
+            let mut diagnostics =
+                collect_diagnostics(&corpus, fleet_index.as_ref(), mir_summaries.as_deref(), &config, args);
             if let Some(ranges) = &diff_ranges {
                 filter_diagnostics_by_diff(&mut diagnostics, ranges);
             }
@@ -302,7 +352,7 @@ fn execute(args: &SeamsArgs, limits: WalkLimits) -> Result<SeamsOutcome, String>
             }
             let mut report = analyzer.finish();
             let mut extra_diagnostics =
-                collect_sarif_extra_diagnostics(&corpus, mir_summaries.as_deref(), &kamacite_types, &config, args);
+                collect_sarif_extra_diagnostics(&corpus, mir_summaries.as_deref(), &config, args);
             if let Some(ranges) = &diff_ranges {
                 filter_report_by_diff(&mut report, ranges);
                 filter_diagnostics_by_diff(&mut extra_diagnostics, ranges);
@@ -327,7 +377,6 @@ fn collect_diagnostics(
     corpus: &Corpus,
     fleet_index: Option<&FleetLeafIndex>,
     mir_summaries: Option<&[MirFunctionSummary]>,
-    kamacite_types: &[RegisteredDomainType],
     config: &OctetSeamCheckConfig,
     args: &SeamsArgs,
 ) -> Vec<SeamDiagnostic> {
@@ -362,22 +411,8 @@ fn collect_diagnostics(
                 .map(SeamDiagnostic::plain),
         );
     }
-    if args.ban_raw_domain_validators || fleet_index.is_some() {
-        diagnostics.extend(collect_raw_domain_validator_diagnostics(
-            &corpus.sources,
-            fleet_index,
-            args.ban_raw_domain_validators,
-            args.include_tests,
-        ));
-    }
-    if args.ban_raw_domain_strings || !kamacite_types.is_empty() {
-        diagnostics.extend(collect_raw_domain_string_diagnostics(
-            &corpus.sources,
-            kamacite_types,
-            args.ban_raw_domain_strings,
-            args.include_tests,
-        ));
-    }
+    diagnostics.extend(corpus.raw_domain_validator_diagnostics.iter().cloned());
+    diagnostics.extend(corpus.raw_domain_string_diagnostics.iter().cloned());
     if let Some(summaries) = mir_summaries {
         diagnostics.extend(collect_mir_equiv_diagnostics(summaries, args.cross_repo));
     }
@@ -387,7 +422,6 @@ fn collect_diagnostics(
 fn collect_sarif_extra_diagnostics(
     corpus: &Corpus,
     mir_summaries: Option<&[MirFunctionSummary]>,
-    kamacite_types: &[RegisteredDomainType],
     config: &OctetSeamCheckConfig,
     args: &SeamsArgs,
 ) -> Vec<SeamDiagnostic> {
@@ -420,22 +454,8 @@ fn collect_sarif_extra_diagnostics(
                 .map(SeamDiagnostic::plain),
         );
     }
-    if args.ban_raw_domain_validators {
-        extra.extend(collect_raw_domain_validator_diagnostics(
-            &corpus.sources,
-            None,
-            true,
-            args.include_tests,
-        ));
-    }
-    if args.ban_raw_domain_strings || !kamacite_types.is_empty() {
-        extra.extend(collect_raw_domain_string_diagnostics(
-            &corpus.sources,
-            kamacite_types,
-            args.ban_raw_domain_strings,
-            args.include_tests,
-        ));
-    }
+    extra.extend(corpus.raw_domain_validator_diagnostics.iter().cloned());
+    extra.extend(corpus.raw_domain_string_diagnostics.iter().cloned());
     if let Some(summaries) = mir_summaries {
         extra.extend(collect_mir_equiv_diagnostics(summaries, args.cross_repo));
     }
@@ -854,122 +874,120 @@ fn is_direct_delegation_to_canonical(item_fn: &syn::ItemFn, reg: &RegisteredDoma
         || rendered.contains(&format!("{}::try_from(", reg.newtype_name))
 }
 
-fn collect_raw_domain_validator_diagnostics(
-    sources: &[(String, String, String)],
-    fleet_index: Option<&FleetLeafIndex>,
-    explicit_ban: bool,
+fn collect_raw_domain_validator_diagnostics_for_file(
+    repo: &str,
+    path: &str,
+    source: &str,
+    file: &syn::File,
+    registry: &[RegisteredDomainValidator],
     include_tests: bool,
 ) -> Vec<SeamDiagnostic> {
-    let registry = build_domain_validator_registry(fleet_index, explicit_ban);
     if registry.is_empty() {
         return Vec::new();
     }
-    let mut diagnostics = Vec::new();
-    for (repo, path, source) in sources {
-        let Ok(file) = syn::parse_file(source) else {
-            continue;
-        };
-        let mut candidates = Vec::new();
-        collect_str_to_bool_fns(&file.items, include_tests, &mut candidates);
-        if candidates.is_empty() {
-            continue;
-        }
-        let query_config = AnalysisConfig {
-            min_fn_tokens: 1,
-            ..AnalysisConfig::default()
-        };
-        let mut literal_hashes: BTreeMap<(String, usize), String> = BTreeMap::new();
-        if let Some(extracted) = extract_source_for_fleet_query(source, &query_config) {
-            for unit in extracted.units {
-                let short = unit.symbol_name.rsplit("::").next().unwrap_or(&unit.symbol_name).to_owned();
-                literal_hashes.insert((short, unit.start_line), unit.literal_blake3);
-            }
-        }
-        for item_fn in candidates {
-            let symbol = item_fn.sig.ident.to_string();
-            let lower_symbol = symbol.to_ascii_lowercase();
-            let start_line = item_fn.sig.fn_token.span.start().line.max(1);
-            let ident_line = item_fn.sig.ident.span().start().line.max(1);
-            let end_line = item_fn.block.brace_token.span.close().end().line.max(start_line);
-            let param_name = single_str_param_name(&item_fn.sig).unwrap_or_else(|| "value".to_owned());
-            let algo_hash = lower_item_fn(item_fn)
-                .and_then(|expr| canonicalize_algo_expr(&expr))
-                .map(|(_, hash)| hash);
-            let lit_hash = literal_hashes
-                .get(&(symbol.clone(), start_line))
-                .or_else(|| literal_hashes.get(&(symbol.clone(), ident_line)))
-                .cloned();
-
-            let matched = registry.iter().find_map(|reg| {
-                if repo == &reg.canonical_repo || repo == &reg.canonical_crate {
-                    return None;
-                }
-                if is_direct_delegation_to_canonical(item_fn, reg) {
-                    return None;
-                }
-                if let Some(hash) = &algo_hash
-                    && reg.algo_hashes.contains(hash)
-                {
-                    return Some((reg, "re-implements canonical domain validator (matching canonical algo_hash)"));
-                }
-                if let Some(hash) = &lit_hash
-                    && reg.literal_blind_hashes.contains(hash)
-                {
-                    return Some((reg, "re-implements canonical domain validator (matching literal_blind_hash)"));
-                }
-                if reg.aliases.iter().any(|alias| alias == &lower_symbol) {
-                    return Some((
-                        reg,
-                        "re-implements or weakens canonical domain validator (matching canonical domain symbol)",
-                    ));
-                }
-                None
-            });
-
-            if let Some((reg, reason)) = matched {
-                let canonical_import = format!("use {};", reg.qualified_path);
-                let newtype_recommendation = format!("{}::try_from({param_name})", reg.newtype_name);
-                let replacement_snippet = if lower_symbol == reg.canonical_symbol.to_ascii_lowercase() {
-                    format!(
-                        "{canonical_import}\n// Or adopt the Kamacite newtype: {newtype_recommendation}.is_ok()"
-                    )
-                } else {
-                    format!("{canonical_import}\n// Replace body with: {}({param_name})", reg.canonical_symbol)
-                };
-                diagnostics.push(SeamDiagnostic {
-                    diagnostic: OctetSeamDiagnostic {
-                        rule_id: RULE_RAW_DOMAIN_VALIDATOR.to_owned(),
-                        severity: SeamSeverity::Warning,
-                        repo: repo.clone(),
-                        path: path.clone(),
-                        start_line,
-                        end_line,
-                        symbol: symbol.clone(),
-                        counterpart_repo: reg.canonical_repo.clone(),
-                        counterpart_path: reg.canonical_path.clone(),
-                        counterpart_symbol: reg.qualified_path.clone(),
-                        counterpart_start_line: reg.canonical_line,
-                        jaccard: 1.0,
-                        message: format!(
-                            "ad-hoc `&str -> bool` validator `{symbol}` {reason} `{}`; \
-                             import `{canonical_import}` or adopt `{newtype_recommendation}`",
-                            reg.qualified_path,
-                        ),
-                    },
-                    suggested_fix: Some(SuggestedFix {
-                        canonical_import,
-                        newtype_recommendation,
-                        replacement_snippet,
-                        replacement_type: None,
-                        byte_start: None,
-                        byte_end: None,
-                        start_column: None,
-                        end_column: None,
-                    }),
-                });
-            }
+    let mut candidates = Vec::new();
+    collect_str_to_bool_fns(&file.items, include_tests, &mut candidates);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let query_config = AnalysisConfig {
+        min_fn_tokens: 1,
+        ..AnalysisConfig::default()
+    };
+    let mut literal_hashes: BTreeMap<(String, usize), String> = BTreeMap::new();
+    if let Some(extracted) = extract_source_for_fleet_query(source, &query_config) {
+        for unit in extracted.units {
+            let short = unit.symbol_name.rsplit("::").next().unwrap_or(&unit.symbol_name).to_owned();
+            literal_hashes.insert((short, unit.start_line), unit.literal_blake3);
         }
     }
+    let mut diagnostics = Vec::new();
+    for item_fn in candidates {
+        let symbol = item_fn.sig.ident.to_string();
+        let lower_symbol = symbol.to_ascii_lowercase();
+        let start_line = item_fn.sig.fn_token.span.start().line.max(1);
+        let ident_line = item_fn.sig.ident.span().start().line.max(1);
+        let end_line = item_fn.block.brace_token.span.close().end().line.max(start_line);
+        let param_name = single_str_param_name(&item_fn.sig).unwrap_or_else(|| "value".to_owned());
+        let algo_hash = lower_item_fn(item_fn)
+            .and_then(|expr| canonicalize_algo_expr(&expr))
+            .map(|(_, hash)| hash);
+        let lit_hash = literal_hashes
+            .get(&(symbol.clone(), start_line))
+            .or_else(|| literal_hashes.get(&(symbol.clone(), ident_line)))
+            .cloned();
+
+        let matched = registry.iter().find_map(|reg| {
+            if repo == reg.canonical_repo || repo == reg.canonical_crate {
+                return None;
+            }
+            if is_direct_delegation_to_canonical(item_fn, reg) {
+                return None;
+            }
+            if let Some(hash) = &algo_hash
+                && reg.algo_hashes.contains(hash)
+            {
+                return Some((reg, "re-implements canonical domain validator (matching canonical algo_hash)"));
+            }
+            if let Some(hash) = &lit_hash
+                && reg.literal_blind_hashes.contains(hash)
+            {
+                return Some((reg, "re-implements canonical domain validator (matching literal_blind_hash)"));
+            }
+            if reg.aliases.iter().any(|alias| alias == &lower_symbol) {
+                return Some((
+                    reg,
+                    "re-implements or weakens canonical domain validator (matching canonical domain symbol)",
+                ));
+            }
+            None
+        });
+
+        if let Some((reg, reason)) = matched {
+            let canonical_import = format!("use {};", reg.qualified_path);
+            let newtype_recommendation = format!("{}::try_from({param_name})", reg.newtype_name);
+            let replacement_snippet = if lower_symbol == reg.canonical_symbol.to_ascii_lowercase() {
+                format!("{canonical_import}\n// Or adopt the Kamacite newtype: {newtype_recommendation}.is_ok()")
+            } else {
+                format!("{canonical_import}\n// Replace body with: {}({param_name})", reg.canonical_symbol)
+            };
+            diagnostics.push(SeamDiagnostic {
+                diagnostic: OctetSeamDiagnostic {
+                    rule_id: RULE_RAW_DOMAIN_VALIDATOR.to_owned(),
+                    severity: SeamSeverity::Warning,
+                    repo: repo.to_owned(),
+                    path: path.to_owned(),
+                    start_line,
+                    end_line,
+                    symbol: symbol.clone(),
+                    counterpart_repo: reg.canonical_repo.clone(),
+                    counterpart_path: reg.canonical_path.clone(),
+                    counterpart_symbol: reg.qualified_path.clone(),
+                    counterpart_start_line: reg.canonical_line,
+                    jaccard: 1.0,
+                    message: format!(
+                        "ad-hoc `&str -> bool` validator `{symbol}` {reason} `{}`; \
+                         import `{canonical_import}` or adopt `{newtype_recommendation}`",
+                        reg.qualified_path,
+                    ),
+                },
+                suggested_fix: Some(SuggestedFix {
+                    canonical_import,
+                    newtype_recommendation,
+                    replacement_snippet,
+                    replacement_type: None,
+                    byte_start: None,
+                    byte_end: None,
+                    start_column: None,
+                    end_column: None,
+                }),
+            });
+        }
+    }
+    diagnostics
+}
+
+fn sort_raw_domain_validator_diagnostics(diagnostics: &mut [SeamDiagnostic]) {
     diagnostics.sort_by(|a, b| {
         (
             a.diagnostic.repo.as_str(),
@@ -984,7 +1002,6 @@ fn collect_raw_domain_validator_diagnostics(
                 b.diagnostic.symbol.as_str(),
             ))
     });
-    diagnostics
 }
 
 struct BuiltinDomainType {
@@ -1452,96 +1469,96 @@ fn collect_fn_param_sites<'a>(
     }
 }
 
-fn collect_raw_domain_string_diagnostics(
-    sources: &[(String, String, String)],
-    kamacite_types: &[RegisteredDomainType],
-    include_builtins: bool,
+fn collect_raw_domain_string_diagnostics_for_file(
+    repo: &str,
+    path: &str,
+    source: &str,
+    file: &syn::File,
+    registry: &[RegisteredDomainType],
     include_tests: bool,
 ) -> Vec<SeamDiagnostic> {
-    let registry = build_domain_type_registry(kamacite_types, include_builtins);
     if registry.is_empty() {
         return Vec::new();
     }
+    let mut sites = Vec::new();
+    collect_public_boundary_sites(&file.items, include_tests, &mut sites);
+    if sites.is_empty() {
+        return Vec::new();
+    }
+    let line_index = LineIndex::new(source);
     let mut diagnostics = Vec::new();
-    for (repo, path, source) in sources {
-        let Ok(file) = syn::parse_file(source) else {
+    for site in sites {
+        let lower_name = site.ident_name.to_ascii_lowercase();
+        let Some(reg) = registry.iter().find(|entry| {
+            repo != entry.canonical_repo
+                && repo != entry.canonical_crate
+                && entry.field_names.contains(&lower_name)
+        }) else {
             continue;
         };
-        let mut sites = Vec::new();
-        collect_public_boundary_sites(&file.items, include_tests, &mut sites);
-        if sites.is_empty() {
+        let Some(replacement_type) = classify_raw_string_type(site.ty, &reg.newtype_name) else {
+            continue;
+        };
+        let ty_span = site.ty.span();
+        let start = ty_span.start();
+        let end = ty_span.end();
+        let start_line = start.line.max(1);
+        let end_line = end.line.max(start_line);
+        let start_column = start.column + 1;
+        let end_column = end.column + 1;
+        let Some(byte_start) = line_index.byte_offset(source, start.line, start.column) else {
+            continue;
+        };
+        let Some(byte_end) = line_index.byte_offset(source, end.line, end.column) else {
+            continue;
+        };
+        if byte_start >= byte_end
+            || byte_end > source.len()
+            || !source.is_char_boundary(byte_start)
+            || !source.is_char_boundary(byte_end)
+        {
             continue;
         }
-        let line_index = LineIndex::new(source);
-        for site in sites {
-            let lower_name = site.ident_name.to_ascii_lowercase();
-            let Some(reg) = registry.iter().find(|entry| {
-                repo != &entry.canonical_repo
-                    && repo != &entry.canonical_crate
-                    && entry.field_names.contains(&lower_name)
-            }) else {
-                continue;
-            };
-            let Some(replacement_type) = classify_raw_string_type(site.ty, &reg.newtype_name) else {
-                continue;
-            };
-            let ty_span = site.ty.span();
-            let start = ty_span.start();
-            let end = ty_span.end();
-            let start_line = start.line.max(1);
-            let end_line = end.line.max(start_line);
-            let start_column = start.column + 1;
-            let end_column = end.column + 1;
-            let Some(byte_start) = line_index.byte_offset(source, start.line, start.column) else {
-                continue;
-            };
-            let Some(byte_end) = line_index.byte_offset(source, end.line, end.column) else {
-                continue;
-            };
-            if byte_start >= byte_end
-                || byte_end > source.len()
-                || !source.is_char_boundary(byte_start)
-                || !source.is_char_boundary(byte_end)
-            {
-                continue;
-            }
-            let raw_type_text = &source[byte_start..byte_end];
-            let canonical_import = format!("use {};", reg.qualified_type);
-            let newtype_recommendation = reg.newtype_name.clone();
-            let replacement_snippet = format!("{canonical_import}\n// Replace `{raw_type_text}` with `{replacement_type}`");
-            diagnostics.push(SeamDiagnostic {
-                diagnostic: OctetSeamDiagnostic {
-                    rule_id: RULE_RAW_DOMAIN_STRING_FIELD.to_owned(),
-                    severity: SeamSeverity::Warning,
-                    repo: repo.clone(),
-                    path: path.clone(),
-                    start_line,
-                    end_line,
-                    symbol: site.symbol.clone(),
-                    counterpart_repo: reg.canonical_repo.clone(),
-                    counterpart_path: reg.canonical_path.clone(),
-                    counterpart_symbol: reg.qualified_type.clone(),
-                    counterpart_start_line: 1,
-                    jaccard: 1.0,
-                    message: format!(
-                        "{} `{}` uses raw string type `{raw_type_text}` for registered domain boundary `{}`; \
-                         parse at the boundary using `{replacement_type}` (`{canonical_import}`)",
-                        site.kind_label, site.symbol, reg.newtype_name,
-                    ),
-                },
-                suggested_fix: Some(SuggestedFix {
-                    canonical_import,
-                    newtype_recommendation,
-                    replacement_snippet,
-                    replacement_type: Some(replacement_type),
-                    byte_start: Some(byte_start),
-                    byte_end: Some(byte_end),
-                    start_column: Some(start_column),
-                    end_column: Some(end_column),
-                }),
-            });
-        }
+        let raw_type_text = &source[byte_start..byte_end];
+        let canonical_import = format!("use {};", reg.qualified_type);
+        let newtype_recommendation = reg.newtype_name.clone();
+        let replacement_snippet = format!("{canonical_import}\n// Replace `{raw_type_text}` with `{replacement_type}`");
+        diagnostics.push(SeamDiagnostic {
+            diagnostic: OctetSeamDiagnostic {
+                rule_id: RULE_RAW_DOMAIN_STRING_FIELD.to_owned(),
+                severity: SeamSeverity::Warning,
+                repo: repo.to_owned(),
+                path: path.to_owned(),
+                start_line,
+                end_line,
+                symbol: site.symbol.clone(),
+                counterpart_repo: reg.canonical_repo.clone(),
+                counterpart_path: reg.canonical_path.clone(),
+                counterpart_symbol: reg.qualified_type.clone(),
+                counterpart_start_line: 1,
+                jaccard: 1.0,
+                message: format!(
+                    "{} `{}` uses raw string type `{raw_type_text}` for registered domain boundary `{}`; \
+                     parse at the boundary using `{replacement_type}` (`{canonical_import}`)",
+                    site.kind_label, site.symbol, reg.newtype_name,
+                ),
+            },
+            suggested_fix: Some(SuggestedFix {
+                canonical_import,
+                newtype_recommendation,
+                replacement_snippet,
+                replacement_type: Some(replacement_type),
+                byte_start: Some(byte_start),
+                byte_end: Some(byte_end),
+                start_column: Some(start_column),
+                end_column: Some(end_column),
+            }),
+        });
     }
+    diagnostics
+}
+
+fn sort_raw_domain_string_diagnostics(diagnostics: &mut [SeamDiagnostic]) {
     diagnostics.sort_by(|a, b| {
         (
             a.diagnostic.repo.as_str(),
@@ -1558,7 +1575,212 @@ fn collect_raw_domain_string_diagnostics(
                 b.diagnostic.symbol.as_str(),
             ))
     });
-    diagnostics
+}
+
+fn analyze_single_rust_file(
+    repo: &str,
+    path: &str,
+    source: &str,
+    single_file: &SingleFileScanContext<'_>,
+) -> (Vec<SeamDiagnostic>, Vec<SeamDiagnostic>) {
+    if single_file.validator_registry.is_empty() && single_file.domain_type_registry.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let Ok(file) = syn::parse_file(source) else {
+        return (Vec::new(), Vec::new());
+    };
+    let validators = collect_raw_domain_validator_diagnostics_for_file(
+        repo,
+        path,
+        source,
+        &file,
+        &single_file.validator_registry,
+        single_file.include_tests,
+    );
+    let strings = collect_raw_domain_string_diagnostics_for_file(
+        repo,
+        path,
+        source,
+        &file,
+        &single_file.domain_type_registry,
+        single_file.include_tests,
+    );
+    (validators, strings)
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct CachedFileAnalysis {
+    schema: String,
+    file_blake3: String,
+    rule_flags_fingerprint: String,
+    is_generated: bool,
+    #[serde(default)]
+    raw_domain_validators: Vec<SeamDiagnostic>,
+    #[serde(default)]
+    raw_domain_strings: Vec<SeamDiagnostic>,
+}
+
+struct SingleFileScanContext<'a> {
+    cache: Option<&'a SeamFileCache>,
+    rule_flags_fingerprint: String,
+    validator_registry: Vec<RegisteredDomainValidator>,
+    domain_type_registry: Vec<RegisteredDomainType>,
+    include_tests: bool,
+}
+
+struct SeamFileCache {
+    root: ArtifactRoot,
+}
+
+impl SeamFileCache {
+    fn open(dir: &Path) -> Result<Self, String> {
+        if let Ok(metadata) = std::fs::symlink_metadata(dir)
+            && metadata.file_type().is_symlink()
+        {
+            return Err(format!("seams cache directory `{}` is a symlink and is not allowed", dir.display()));
+        }
+        let root = ArtifactRoot::open_or_create(dir)?;
+        let version_dir = RootRelativePath::new(SEAM_CACHE_VERSION_DIR)?;
+        if root.entry_kind_optional(&version_dir)? == Some(RootEntryKind::Symlink) {
+            return Err(format!(
+                "seams cache version directory `{}` is a symlink and is not allowed",
+                version_dir.display()
+            ));
+        }
+        Ok(Self { root })
+    }
+
+    fn entry_paths(
+        file_blake3: &str,
+        rule_flags_fingerprint: &str,
+        repo: &str,
+    ) -> Result<(RootRelativePath, RootRelativePath), String> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(file_blake3.as_bytes());
+        hasher.update(&[0x1f]);
+        hasher.update(rule_flags_fingerprint.as_bytes());
+        hasher.update(&[0x1f]);
+        hasher.update(repo.as_bytes());
+        let key_hex = hasher.finalize().to_hex();
+        let prefix = &key_hex.as_str()[..2];
+        let bucket = RootRelativePath::new(format!("{SEAM_CACHE_VERSION_DIR}/{prefix}"))?;
+        let entry = RootRelativePath::new(format!("{SEAM_CACHE_VERSION_DIR}/{prefix}/{}.json", key_hex.as_str()))?;
+        Ok((bucket, entry))
+    }
+
+    fn get(
+        &self,
+        file_blake3: &str,
+        rule_flags_fingerprint: &str,
+        repo: &str,
+    ) -> Result<Option<CachedFileAnalysis>, String> {
+        let (bucket, entry_path) = Self::entry_paths(file_blake3, rule_flags_fingerprint, repo)?;
+        if self.root.entry_kind_optional(&bucket)? == Some(RootEntryKind::Symlink) {
+            return Err(format!("seams cache bucket `{}` is a symlink and is not allowed", bucket.display()));
+        }
+        match self.root.entry_kind_optional(&entry_path)? {
+            None => Ok(None),
+            Some(RootEntryKind::Symlink) => {
+                Err(format!("seams cache entry `{}` is a symlink and is not allowed", entry_path.display()))
+            }
+            Some(RootEntryKind::File) => {
+                let Ok(bytes) = self.root.read_bounded(&entry_path, MAX_CACHE_ENTRY_BYTES) else {
+                    return Ok(None);
+                };
+                let Ok(entry) = serde_json::from_slice::<CachedFileAnalysis>(&bytes) else {
+                    return Ok(None);
+                };
+                if entry.schema != SEAM_CACHE_SCHEMA
+                    || entry.file_blake3 != file_blake3
+                    || entry.rule_flags_fingerprint != rule_flags_fingerprint
+                {
+                    return Ok(None);
+                }
+                Ok(Some(entry))
+            }
+            Some(RootEntryKind::Dir | RootEntryKind::Other) => Ok(None),
+        }
+    }
+
+    fn put(&self, repo: &str, entry: &CachedFileAnalysis) -> Result<(), String> {
+        let (bucket, entry_path) = Self::entry_paths(&entry.file_blake3, &entry.rule_flags_fingerprint, repo)?;
+        if self.root.entry_kind_optional(&bucket)? == Some(RootEntryKind::Symlink) {
+            return Err(format!("seams cache bucket `{}` is a symlink and is not allowed", bucket.display()));
+        }
+        if self.root.entry_kind_optional(&entry_path)? == Some(RootEntryKind::Symlink) {
+            return Err(format!("seams cache entry `{}` is a symlink and is not allowed", entry_path.display()));
+        }
+        let bytes = serde_json::to_vec(entry).map_err(|error| format!("serialize seams cache entry: {error}"))?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_CACHE_ENTRY_BYTES {
+            return Ok(());
+        }
+        self.root.write_atomic(&entry_path, &bytes)
+    }
+}
+
+fn compute_rule_flags_fingerprint(
+    include_tests: bool,
+    ban_raw_domain_validators: bool,
+    ban_raw_domain_strings: bool,
+    validator_registry: &[RegisteredDomainValidator],
+    domain_type_registry: &[RegisteredDomainType],
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(SEAM_CACHE_SCHEMA.as_bytes());
+    hasher.update(&[
+        u8::from(include_tests),
+        u8::from(ban_raw_domain_validators),
+        u8::from(ban_raw_domain_strings),
+    ]);
+    hasher.update(&(validator_registry.len() as u64).to_le_bytes());
+    for reg in validator_registry {
+        for field in [
+            reg.canonical_symbol.as_str(),
+            reg.canonical_crate.as_str(),
+            reg.canonical_repo.as_str(),
+            reg.canonical_path.as_str(),
+            reg.qualified_path.as_str(),
+            reg.newtype_name.as_str(),
+        ] {
+            hasher.update(field.as_bytes());
+            hasher.update(&[0x1f]);
+        }
+        hasher.update(&(reg.canonical_line as u64).to_le_bytes());
+        hasher.update(&(reg.aliases.len() as u64).to_le_bytes());
+        for alias in &reg.aliases {
+            hasher.update(alias.as_bytes());
+            hasher.update(&[0x1f]);
+        }
+        hasher.update(&(reg.algo_hashes.len() as u64).to_le_bytes());
+        for hash in &reg.algo_hashes {
+            hasher.update(hash.as_bytes());
+            hasher.update(&[0x1f]);
+        }
+        hasher.update(&(reg.literal_blind_hashes.len() as u64).to_le_bytes());
+        for hash in &reg.literal_blind_hashes {
+            hasher.update(hash.as_bytes());
+            hasher.update(&[0x1f]);
+        }
+    }
+    hasher.update(&(domain_type_registry.len() as u64).to_le_bytes());
+    for reg in domain_type_registry {
+        for field in [
+            reg.newtype_name.as_str(),
+            reg.canonical_crate.as_str(),
+            reg.canonical_repo.as_str(),
+            reg.canonical_path.as_str(),
+            reg.qualified_type.as_str(),
+        ] {
+            hasher.update(field.as_bytes());
+            hasher.update(&[0x1f]);
+        }
+        hasher.update(&(reg.field_names.len() as u64).to_le_bytes());
+        for name in &reg.field_names {
+            hasher.update(name.as_bytes());
+            hasher.update(&[0x1f]);
+        }
+    }
+    hasher.finalize().to_hex().to_string()
 }
 
 fn build_rustfix_plan(diagnostics: &[SeamDiagnostic]) -> RustfixPlan {
@@ -1713,7 +1935,7 @@ struct Walker<'a> {
 }
 
 impl Walker<'_> {
-    fn collect(&self, corpus: &mut Corpus) -> Result<(), String> {
+    fn collect(&self, corpus: &mut Corpus, single_file: &SingleFileScanContext<'_>) -> Result<(), String> {
         let mut pending = vec![(RootRelativePath::current(), 0_usize)];
         while let Some((dir, depth)) = pending.pop() {
             for entry in self.root.read_entries(&dir)? {
@@ -1737,10 +1959,10 @@ impl Walker<'_> {
                     }
                     RootEntryKind::Dir => pending.push((child, depth + 1)),
                     RootEntryKind::File if name.ends_with(RUST_SOURCE_SUFFIX) => {
-                        self.read_source(corpus, &child, entry.len, SourceKind::Rust)?;
+                        self.read_source(corpus, &child, entry.len, SourceKind::Rust, single_file)?;
                     }
                     RootEntryKind::File if self.include_nickel && name.ends_with(NICKEL_SOURCE_SUFFIX) => {
-                        self.read_source(corpus, &child, entry.len, SourceKind::Nickel)?;
+                        self.read_source(corpus, &child, entry.len, SourceKind::Nickel, single_file)?;
                     }
                     RootEntryKind::File | RootEntryKind::Symlink | RootEntryKind::Other => {}
                 }
@@ -1749,12 +1971,73 @@ impl Walker<'_> {
         Ok(())
     }
 
+    fn collect_changed_only(
+        &self,
+        corpus: &mut Corpus,
+        changed_files: Option<&DiffRangesByFile>,
+        single_file: &SingleFileScanContext<'_>,
+    ) -> Result<(), String> {
+        let Some(changed_files) = changed_files else {
+            return Ok(());
+        };
+        for rel_path in changed_files.keys() {
+            let Ok(relative) = RootRelativePath::new(rel_path) else {
+                continue;
+            };
+            let Some(kind) = self.classify_changed_path(&relative)? else {
+                continue;
+            };
+            let Some(len) = self.root.regular_file_len_optional(&relative)? else {
+                continue;
+            };
+            self.read_source(corpus, &relative, len, kind, single_file)?;
+        }
+        Ok(())
+    }
+
+    fn classify_changed_path(&self, relative: &RootRelativePath) -> Result<Option<SourceKind>, String> {
+        let components: Vec<&str> = relative
+            .as_path()
+            .components()
+            .filter_map(|component| component.as_os_str().to_str())
+            .collect();
+        if components.is_empty() || components.len() != relative.as_path().components().count() {
+            return Ok(None);
+        }
+        let parent_dirs = &components[..components.len() - 1];
+        if parent_dirs.len() > self.limits.max_depth {
+            return Err(format!(
+                "seams walk of `{}` exceeds {} directory levels at `{}`",
+                self.repo,
+                self.limits.max_depth,
+                relative.display()
+            ));
+        }
+        for dir_name in parent_dirs {
+            if dir_name.starts_with('.') || is_skipped_dir(dir_name, self.include_tests) {
+                return Ok(None);
+            }
+        }
+        let file_name = components[components.len() - 1];
+        if file_name.starts_with('.') {
+            return Ok(None);
+        }
+        if file_name.ends_with(RUST_SOURCE_SUFFIX) {
+            Ok(Some(SourceKind::Rust))
+        } else if self.include_nickel && file_name.ends_with(NICKEL_SOURCE_SUFFIX) {
+            Ok(Some(SourceKind::Nickel))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn read_source(
         &self,
         corpus: &mut Corpus,
         relative: &RootRelativePath,
         len: u64,
         kind: SourceKind,
+        single_file: &SingleFileScanContext<'_>,
     ) -> Result<(), String> {
         if len > self.limits.max_file_bytes {
             self.skip(corpus, relative, SKIP_OVERSIZE);
@@ -1771,14 +2054,61 @@ impl Walker<'_> {
         let bytes = self.root.read_bounded(relative, self.limits.max_file_bytes)?;
         match String::from_utf8(bytes) {
             Ok(source) => {
-                if kind == SourceKind::Rust && is_generated_source(&source) {
-                    self.skip(corpus, relative, SKIP_GENERATED);
-                    return Ok(());
-                }
-                let triple = (self.repo.to_owned(), relative.display(), source);
-                match kind {
-                    SourceKind::Rust => corpus.sources.push(triple),
-                    SourceKind::Nickel => corpus.nickel_sources.push(triple),
+                if kind == SourceKind::Rust {
+                    let rel_path = relative.display();
+                    let file_blake3 = single_file
+                        .cache
+                        .map(|_| blake3::hash(source.as_bytes()).to_hex().to_string());
+                    if let (Some(cache), Some(hash)) = (single_file.cache, file_blake3.as_deref())
+                        && let Some(mut cached) = cache.get(hash, &single_file.rule_flags_fingerprint, self.repo)?
+                    {
+                        if cached.is_generated {
+                            self.skip(corpus, relative, SKIP_GENERATED);
+                            return Ok(());
+                        }
+                        for entry in &mut cached.raw_domain_validators {
+                            entry.diagnostic.repo = self.repo.to_owned();
+                            entry.diagnostic.path.clone_from(&rel_path);
+                        }
+                        for entry in &mut cached.raw_domain_strings {
+                            entry.diagnostic.repo = self.repo.to_owned();
+                            entry.diagnostic.path.clone_from(&rel_path);
+                        }
+                        corpus.raw_domain_validator_diagnostics.extend(cached.raw_domain_validators);
+                        corpus.raw_domain_string_diagnostics.extend(cached.raw_domain_strings);
+                        corpus.sources.push((self.repo.to_owned(), rel_path, source));
+                        return Ok(());
+                    }
+                    if is_generated_source(&source) {
+                        if let (Some(cache), Some(hash)) = (single_file.cache, file_blake3) {
+                            cache.put(self.repo, &CachedFileAnalysis {
+                                schema: SEAM_CACHE_SCHEMA.to_owned(),
+                                file_blake3: hash,
+                                rule_flags_fingerprint: single_file.rule_flags_fingerprint.clone(),
+                                is_generated: true,
+                                raw_domain_validators: Vec::new(),
+                                raw_domain_strings: Vec::new(),
+                            })?;
+                        }
+                        self.skip(corpus, relative, SKIP_GENERATED);
+                        return Ok(());
+                    }
+                    let (validators, strings) = analyze_single_rust_file(self.repo, &rel_path, &source, single_file);
+                    if let (Some(cache), Some(hash)) = (single_file.cache, file_blake3) {
+                        cache.put(self.repo, &CachedFileAnalysis {
+                            schema: SEAM_CACHE_SCHEMA.to_owned(),
+                            file_blake3: hash,
+                            rule_flags_fingerprint: single_file.rule_flags_fingerprint.clone(),
+                            is_generated: false,
+                            raw_domain_validators: validators.clone(),
+                            raw_domain_strings: strings.clone(),
+                        })?;
+                    }
+                    corpus.raw_domain_validator_diagnostics.extend(validators);
+                    corpus.raw_domain_string_diagnostics.extend(strings);
+                    corpus.sources.push((self.repo.to_owned(), rel_path, source));
+                } else {
+                    corpus.nickel_sources.push((self.repo.to_owned(), relative.display(), source));
                 }
             }
             Err(_) => self.skip(corpus, relative, SKIP_NOT_UTF8),
@@ -3451,5 +3781,221 @@ fn private_helper(b3_digest: &str) -> bool {
         ]);
         let err = execute(&bad_args, DEFAULT_LIMITS).expect_err("failed receipt must fail closed");
         assert!(err.contains("passed: false"), "{err}");
+    }
+
+    #[test]
+    fn vein_seams_file_cache_hits_invalidates_recovers_corrupt_and_refuses_symlinks() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("cache-app");
+        let initial_source = r#"pub struct Request {
+    pub blake3_hex: String,
+}
+
+pub fn is_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#;
+        write(&repo, "src/lib.rs", initial_source);
+        write(&repo, "src/generated.rs", "// @generated\npub struct Ignored { pub blake3_hex: String }\n");
+
+        let cache_dir = temp.path().join("seams-cache");
+        let repo_str = repo.to_str().expect("utf8");
+        let cache_str = cache_dir.to_str().expect("utf8");
+
+        // 1. `--no-cache` does not populate cache_dir even when `--cache-dir` is provided.
+        let no_cache_dir = temp.path().join("disabled-cache");
+        let no_cache_out = execute_argv(&[
+            "--ban-raw-domain-validators",
+            "--ban-raw-domain-strings",
+            "--cache-dir",
+            no_cache_dir.to_str().expect("utf8"),
+            "--no-cache",
+            "--output-format",
+            "json",
+            repo_str,
+        ]);
+        assert!(!no_cache_dir.exists(), "--no-cache must not create or populate cache dir");
+
+        // 2. Cold run populates cache; warm run matches bit-for-bit.
+        let cold_out = execute_argv(&[
+            "--ban-raw-domain-validators",
+            "--ban-raw-domain-strings",
+            "--cache-dir",
+            cache_str,
+            "--output-format",
+            "json",
+            repo_str,
+        ]);
+        assert_eq!(cold_out.rendered, no_cache_out.rendered);
+        let warm_out = execute_argv(&[
+            "--ban-raw-domain-validators",
+            "--ban-raw-domain-strings",
+            "--cache-dir",
+            cache_str,
+            "--output-format",
+            "json",
+            repo_str,
+        ]);
+        assert_eq!(cold_out.rendered, warm_out.rendered, "cold and warm JSON must match bit-for-bit");
+
+        // Locate written cache files under v1/<prefix>/*.json.
+        let v1_dir = cache_dir.join("v1");
+        let mut cache_files = Vec::new();
+        for bucket in fs::read_dir(&v1_dir).expect("read v1") {
+            let bucket_path = bucket.expect("bucket").path();
+            if bucket_path.is_dir() {
+                for entry in fs::read_dir(bucket_path).expect("read bucket") {
+                    let entry_path = entry.expect("entry").path();
+                    if entry_path.extension().and_then(|e| e.to_str()) == Some("json") {
+                        cache_files.push(entry_path);
+                    }
+                }
+            }
+        }
+        assert_eq!(cache_files.len(), 2, "expected 2 cached file entries (src/lib.rs + src/generated.rs)");
+
+        // 3. Corrupt/truncate every cache entry and verify graceful fail-safe recovery.
+        for path in &cache_files {
+            fs::write(path, b"{\"schema\":\"octet.seams.file-cache.v1\",\"truncated").expect("corrupt cache");
+        }
+        let recovered_out = execute_argv(&[
+            "--ban-raw-domain-validators",
+            "--ban-raw-domain-strings",
+            "--cache-dir",
+            cache_str,
+            "--output-format",
+            "json",
+            repo_str,
+        ]);
+        assert_eq!(cold_out.rendered, recovered_out.rendered, "corrupt cache must recover cleanly");
+
+        // 4. Content change invalidates cache entry and updates diagnostics.
+        write(
+            &repo,
+            "src/lib.rs",
+            "pub struct Request { pub label: String }\npub fn clean(s: &str) -> bool { !s.is_empty() }\n",
+        );
+        let changed_report = json_report(&[
+            "--ban-raw-domain-validators",
+            "--ban-raw-domain-strings",
+            "--cache-dir",
+            cache_str,
+            "--output-format",
+            "json",
+            repo_str,
+        ]);
+        assert!(diagnostics_of(&changed_report).is_empty(), "{changed_report:#}");
+
+        // 5. Symlink refusal: symlinked cache_dir fails closed.
+        #[cfg(unix)]
+        {
+            let real_dir = temp.path().join("real-cache-target");
+            fs::create_dir_all(&real_dir).expect("create real target");
+            let symlink_dir = temp.path().join("symlink-cache");
+            std::os::unix::fs::symlink(&real_dir, &symlink_dir).expect("create symlink");
+            let err = execute(
+                &parse_args(&["--cache-dir", symlink_dir.to_str().expect("utf8"), repo_str]),
+                DEFAULT_LIMITS,
+            )
+            .expect_err("symlink cache dir must be refused");
+            assert!(err.contains("symlink"), "{err}");
+
+            // Symlinked cache entry also fails closed.
+            let victim = temp.path().join("victim.json");
+            fs::write(&victim, b"{}").expect("write victim");
+            let target_entry = &cache_files[0];
+            fs::remove_file(target_entry).expect("remove entry");
+            std::os::unix::fs::symlink(&victim, target_entry).expect("symlink entry");
+            write(&repo, "src/lib.rs", initial_source);
+            let err = execute(
+                &parse_args(&[
+                    "--ban-raw-domain-validators",
+                    "--ban-raw-domain-strings",
+                    "--cache-dir",
+                    cache_str,
+                    repo_str,
+                ]),
+                DEFAULT_LIMITS,
+            )
+            .expect_err("symlink cache entry must be refused");
+            assert!(err.contains("symlink"), "{err}");
+        }
+    }
+
+    #[test]
+    fn vein_seams_changed_only_scans_only_changed_files_and_keeps_diff_base_intact() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("changed-only-repo");
+        write(
+            &repo,
+            "src/untouched_a.rs",
+            "pub struct UntouchedA { pub blake3_hex: String }\n",
+        );
+        write(
+            &repo,
+            "src/untouched_b.rs",
+            "pub fn is_blake3_hex(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) }\n",
+        );
+        write(&repo, "src/touched.rs", "pub fn clean() -> u32 { 1 }\n");
+
+        let git = git_program().expect("git on PATH");
+        run_git_command(&git, &repo, &["init", "-q"]).expect("git init");
+        run_git_command(&git, &repo, &["config", "user.email", "test@example.com"]).expect("git email");
+        run_git_command(&git, &repo, &["config", "user.name", "Test User"]).expect("git name");
+        run_git_command(&git, &repo, &["add", "."]).expect("git add");
+        run_git_command(&git, &repo, &["commit", "-q", "-m", "initial"]).expect("git commit");
+
+        // Modify only `src/touched.rs`.
+        write(
+            &repo,
+            "src/touched.rs",
+            r#"pub struct TouchedPayload {
+    pub blake3_hex: String,
+}
+
+pub fn is_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#,
+        );
+
+        let repo_str = repo.to_str().expect("utf8");
+        let fast_report = json_report(&[
+            "--diff-base",
+            "HEAD",
+            "--changed-only",
+            "--ban-raw-domain-validators",
+            "--ban-raw-domain-strings",
+            "--output-format",
+            "json",
+            repo_str,
+        ]);
+        assert_eq!(fast_report["files_scanned"], 1, "{fast_report:#}");
+        assert_eq!(fast_report["rule_counts"]["octet.seams.raw_domain_validator"], 1, "{fast_report:#}");
+        assert_eq!(fast_report["rule_counts"]["octet.seams.raw_domain_string_field"], 1, "{fast_report:#}");
+        assert!(
+            diagnostics_of(&fast_report).iter().all(|d| d["path"] == "src/touched.rs"),
+            "{fast_report:#}"
+        );
+
+        // Without `--changed-only`, `--diff-base HEAD` still scans all 3 files (preserving
+        // cross-file clone detection against untouched files) and filters to the diff range.
+        let full_report = json_report(&[
+            "--diff-base",
+            "HEAD",
+            "--ban-raw-domain-validators",
+            "--ban-raw-domain-strings",
+            "--output-format",
+            "json",
+            repo_str,
+        ]);
+        assert_eq!(full_report["files_scanned"], 3, "{full_report:#}");
+        assert_eq!(full_report["rule_counts"]["vein/exact-clone"], 1, "{full_report:#}");
+        assert_eq!(full_report["rule_counts"]["octet.seams.raw_domain_validator"], 1, "{full_report:#}");
+        assert_eq!(full_report["rule_counts"]["octet.seams.raw_domain_string_field"], 1, "{full_report:#}");
+        assert!(
+            diagnostics_of(&full_report).iter().all(|d| d["path"] == "src/touched.rs"),
+            "{full_report:#}"
+        );
     }
 }
