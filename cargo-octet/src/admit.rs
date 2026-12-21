@@ -760,6 +760,7 @@ fn build_admission_check_args(
         baseline: None,
         write_baseline: None,
         cache: false,
+        strict_driver_abi: false,
         function_addresses: FunctionAddressCheck {
             mode: FunctionAddressMode::Off,
             paths: Vec::new(),

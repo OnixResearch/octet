@@ -96,6 +96,7 @@ pub struct IdeConfigDocument {
     pub config_format: &'static str,
     pub target_path: &'static str,
     pub override_command: Vec<String>,
+    pub lsp_command: Vec<String>,
     pub snippet: String,
 }
 
@@ -109,6 +110,11 @@ pub fn override_command(profile: IdeProfile) -> Vec<String> {
         profile.as_str().to_owned(),
         CargoMessageFormat::JsonDiagnosticRenderedAnsi.cargo_flag().to_owned(),
     ]
+}
+
+#[must_use]
+pub fn lsp_command() -> Vec<String> {
+    vec!["cargo".to_owned(), "octet".to_owned(), "lsp".to_owned()]
 }
 
 pub fn render_editor_snippet(editor: IdeEditor, profile: IdeProfile) -> Result<String, String> {
@@ -143,6 +149,12 @@ pub fn render_editor_snippet(editor: IdeEditor, profile: IdeProfile) -> Result<S
                                 "overrideCommand": command,
                             }
                         }
+                    },
+                    "octet-lsp": {
+                        "binary": {
+                            "path": "cargo",
+                            "arguments": ["octet", "lsp"]
+                        }
                     }
                 }
             });
@@ -160,7 +172,7 @@ pub fn render_editor_snippet(editor: IdeEditor, profile: IdeProfile) -> Result<S
                 rendered.push_str(&encoded);
                 rendered.push_str(",\n");
             }
-            rendered.push_str("]\n");
+            rendered.push_str("]\n\n[language-server.octet-lsp]\ncommand = \"cargo\"\nargs = [\"octet\", \"lsp\"]\n");
             Ok(rendered)
         }
     }
@@ -175,6 +187,7 @@ pub fn build_document(editor: IdeEditor, profile: IdeProfile) -> Result<IdeConfi
         config_format: editor.config_format(),
         target_path: editor.target_path(),
         override_command: override_command(profile),
+        lsp_command: lsp_command(),
         snippet,
     })
 }

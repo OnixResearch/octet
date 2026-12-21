@@ -18,8 +18,10 @@ mod cli;
 mod clippy_restrictions;
 mod config;
 mod coverage;
+pub mod daemon;
 mod determinism;
 mod domain_types;
+pub mod driver_abi;
 mod dynamic;
 mod effect_closure;
 mod effect_ports;
@@ -134,11 +136,14 @@ fn try_main() -> Result<i32, String> {
         }
         cli::CommandArgs::BenchmarkSelfProfile(args) => benchmark::self_profile::run_cli(&args),
         cli::CommandArgs::Check(check) => engine::run(&check),
+        cli::CommandArgs::Daemon(args) => daemon::run_daemon(&args),
+        cli::CommandArgs::DriverAbi(args) => driver_abi::run(&args),
         cli::CommandArgs::EvidenceIndex(args) => evidence_index::run(args),
         cli::CommandArgs::EvidenceRail(args) => evidence_rails::run_with_environment(&args, &process_env),
         cli::CommandArgs::Fingerprint(args) => fingerprint::run(&args),
         cli::CommandArgs::Fix(args) => fix::run(&args),
         cli::CommandArgs::Guard(args) => guard::run(&args),
+        cli::CommandArgs::Lsp(args) => daemon::run_lsp(&args),
         cli::CommandArgs::Mcp => mcp::run_mcp_stdio().map(|()| 0),
         cli::CommandArgs::IdeConfig(args) => ide_config::run(&args),
         cli::CommandArgs::Init(args) => init::run(&args),

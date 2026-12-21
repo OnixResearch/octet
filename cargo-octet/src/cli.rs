@@ -73,11 +73,14 @@ pub enum CommandArgs {
     Benchmark(BenchmarkArgs),
     BenchmarkSelfProfile(BenchmarkSelfProfileArgs),
     Check(CheckArgs),
+    Daemon(crate::daemon::DaemonArgs),
+    DriverAbi(crate::driver_abi::DriverAbiArgs),
     EvidenceIndex(EvidenceIndexArgs),
     EvidenceRail(EvidenceRailArgs),
     Fingerprint(FingerprintArgs),
     Fix(FixArgs),
     Guard(crate::guard::GuardArgs),
+    Lsp(crate::daemon::LspArgs),
     Mcp,
     IdeConfig(IdeConfigArgs),
     Init(InitArgs),
@@ -101,11 +104,14 @@ pub enum HelpTopic {
     Artifact,
     Benchmark,
     Check,
+    Daemon,
+    DriverAbi,
     EvidenceIndex,
     EvidenceRail,
     Fingerprint,
     Fix,
     Guard,
+    Lsp,
     Mcp,
     IdeConfig,
     Init,
@@ -273,6 +279,7 @@ pub struct CheckArgs {
     pub baseline: Option<PathBuf>,
     pub write_baseline: Option<PathBuf>,
     pub cache: bool,
+    pub strict_driver_abi: bool,
     pub function_addresses: crate::function_address::FunctionAddressCheck,
     pub command_line: String,
 }
@@ -643,6 +650,10 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<CommandArgs, St
         Some("benchmark") => parse_benchmark_command(&argv[1..]),
         Some("check") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Check)),
         Some("check") => parse_check(&argv[1..], command_line).map(CommandArgs::Check),
+        Some("daemon") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Daemon)),
+        Some("daemon") => crate::daemon::parse_daemon_cli(&argv[1..]).map(CommandArgs::Daemon),
+        Some("driver-abi") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::DriverAbi)),
+        Some("driver-abi") => crate::driver_abi::parse_cli(&argv[1..]).map(CommandArgs::DriverAbi),
         Some("evidence-index") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::EvidenceIndex)),
         Some("evidence-index") => parse_evidence_index(&argv[1..]).map(CommandArgs::EvidenceIndex),
         Some("evidence") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::EvidenceRail)),
@@ -653,6 +664,8 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<CommandArgs, St
         Some("fix") => parse_fix(&argv[1..]).map(CommandArgs::Fix),
         Some("guard") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Guard)),
         Some("guard") => crate::guard::parse_cli(&argv[1..]).map(CommandArgs::Guard),
+        Some("lsp") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Lsp)),
+        Some("lsp") => crate::daemon::parse_lsp_cli(&argv[1..]).map(CommandArgs::Lsp),
         Some("mcp") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Mcp)),
         Some("mcp") => parse_mcp(&argv[1..]).map(|()| CommandArgs::Mcp),
         Some("ide-config") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::IdeConfig)),
@@ -678,10 +691,10 @@ pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<CommandArgs, St
         Some("transcript") if wants_help(&argv[1..]) => Ok(CommandArgs::Help(HelpTopic::Transcript)),
         Some("transcript") => parse_transcript(&argv[1..]).map(CommandArgs::Transcript),
         Some(other) => Err(format!(
-            "unknown subcommand `{other}`; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `ide-config`, `init`, `mcp`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
+            "unknown subcommand `{other}`; expected `admit`, `artifact`, `benchmark`, `check`, `daemon`, `driver-abi`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `ide-config`, `init`, `lsp`, `mcp`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
         )),
         None => Err(
-            "missing subcommand; expected `admit`, `artifact`, `benchmark`, `check`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `ide-config`, `init`, `mcp`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
+            "missing subcommand; expected `admit`, `artifact`, `benchmark`, `check`, `daemon`, `driver-abi`, `evidence`, `evidence-index`, `fingerprint`, `fix`, `guard`, `ide-config`, `init`, `lsp`, `mcp`, `migrate`, `object`, `proof-ref`, `prove`, `provider-manifest`, `requirements`, `roadmap`, `seams`, or `transcript`"
                 .to_owned(),
         ),
     }
@@ -706,11 +719,14 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::Artifact => ARTIFACT_HELP,
         HelpTopic::Benchmark => BENCHMARK_HELP,
         HelpTopic::Check => CHECK_HELP,
+        HelpTopic::Daemon => crate::daemon::DAEMON_HELP_TEXT,
+        HelpTopic::DriverAbi => crate::driver_abi::HELP_TEXT,
         HelpTopic::EvidenceIndex => EVIDENCE_INDEX_HELP,
         HelpTopic::EvidenceRail => EVIDENCE_RAIL_HELP,
         HelpTopic::Fingerprint => FINGERPRINT_HELP,
         HelpTopic::Fix => FIX_HELP,
         HelpTopic::Guard => crate::guard::HELP_TEXT,
+        HelpTopic::Lsp => crate::daemon::LSP_HELP_TEXT,
         HelpTopic::Mcp => MCP_HELP,
         HelpTopic::IdeConfig => IDE_CONFIG_HELP,
         HelpTopic::Init => INIT_HELP,
@@ -733,7 +749,9 @@ Usage:
   cargo octet admit verify --artifact-dir PATH [--auth-policy PATH --auth-evidence PATH] [--output-format human|json]
   cargo octet artifact verify --artifact-dir PATH [--output-format human|json] [--emit-valence-provenance PATH]
   cargo octet benchmark experiment (--input PATH | --execute | --verify [--artifact PATH]) [--profile ID] [--workspace-root PATH] [--artifact-dir PATH] [--output-format human|json]
-  cargo octet check [SCOPE] [--profile robust|bounded-systems|deterministic-core] [--message-format human|short|json|json-diagnostic-rendered-ansi|json-render-diagnostics] [--function-addresses off|observe|warn|deny] [--function-address-path PATH] [-- CARGO_CHECK_ARGS]
+  cargo octet check [SCOPE] [--profile robust|bounded-systems|deterministic-core] [--message-format human|short|json|json-diagnostic-rendered-ansi|json-render-diagnostics] [--strict-driver-abi] [--function-addresses off|observe|warn|deny] [--function-address-path PATH] [-- CARGO_CHECK_ARGS]
+  cargo octet daemon --socket PATH [--repo DIR] [--quantity-receipt PATH] [--domain-receipt PATH] [--mneme-guards PATH]
+  cargo octet driver-abi [--lint-lib PATH] [--json | --output-format human|json] [--strict | --strict-driver-abi] [--stamp PATH]
   cargo octet evidence collect --rail RAIL --input PATH --artifact-dir PATH [--output-format human|json]
   cargo octet evidence-index render --payload-commit HASH --capture-time RFC3339
   cargo octet evidence-index check [--page PATH]
@@ -742,7 +760,8 @@ Usage:
   cargo octet evidence-index codebase html --index PATH [--output PATH]
   cargo octet fingerprint [--check|--update|--diff] [PATHS...]
   cargo octet fix --plan PATH [--root PATH] [--dry-run] [--output-format human|json]
-  cargo octet guard <FILE> [--stdin] [--pure-core] [--kamacite-receipt PATH]... [--fix] [--fail-on-findings] [--output-format human|json]
+  cargo octet guard <FILE> [--stdin] [--pure-core] [--kamacite-receipt PATH]... [--quantity-receipt PATH]... [--daemon-socket PATH] [--fix] [--fail-on-findings] [--output-format human|json]
+  cargo octet lsp [--repo DIR] [--quantity-receipt PATH] [--domain-receipt PATH] [--mneme-guards PATH]
   cargo octet mcp
   cargo octet ide-config --editor rust-analyzer|vscode|helix|zed [--profile robust|bounded-systems|deterministic-core] [--output-format human|json]
   cargo octet init [--repo PATH] [--profile robust|bounded-systems|deterministic-core] [--dry-run] [--force] [--output-format human|json]
@@ -817,7 +836,7 @@ Unavailable tools are recorded as unavailable/unsupported, never clean evidence.
 
 const CHECK_HELP: &str = "cargo octet check
 
-Options: --profile robust|bounded-systems|deterministic-core, --output-format human|json|sarif, --message-format human|short|json|json-diagnostic-rendered-ansi|json-render-diagnostics, --artifact-dir PATH, --baseline PATH, --write-baseline PATH, --cache, --function-addresses off|observe|warn|deny, --function-address-path PATH, --function-address-baseline PATH.
+Options: --profile robust|bounded-systems|deterministic-core, --output-format human|json|sarif, --message-format human|short|json|json-diagnostic-rendered-ansi|json-render-diagnostics, --artifact-dir PATH, --baseline PATH, --write-baseline PATH, --cache, --strict-driver-abi, --function-addresses off|observe|warn|deny, --function-address-path PATH, --function-address-baseline PATH.
 
 Strict profiles activate reviewed deny-level lint floors and minimum function-address modes. They validate direct source-shape policy only; they do not prove transitive effects, whole-program correctness, or release eligibility. Artifacts include summary.txt effect-summary output, findings JSON/SARIF, cache_status fields when --cache enables the lint-cache, and optional function-address diagnostics for gradual content-address adoption.
 ";
@@ -855,7 +874,7 @@ const IDE_CONFIG_HELP: &str = "cargo octet ide-config
 Usage:
   cargo octet ide-config --editor rust-analyzer|vscode|helix|zed [--profile robust|bounded-systems|deterministic-core] [--output-format human|json]
 
-Emits deterministic editor configuration wiring rust-analyzer's check.overrideCommand to `cargo octet check --profile <profile> --message-format=json-diagnostic-rendered-ansi`.
+Emits deterministic editor configuration wiring rust-analyzer's check.overrideCommand to `cargo octet check --profile <profile> --message-format=json-diagnostic-rendered-ansi`, alongside `cargo octet lsp` for instant <2ms diagnostics and quick-fixes.
 ";
 
 const MIGRATE_HELP: &str = "cargo octet migrate
@@ -1604,6 +1623,7 @@ fn parse_check(args: &[String], command_line: String) -> Result<CheckArgs, Strin
     let mut baseline = None;
     let mut write_baseline = None;
     let mut cache = false;
+    let mut strict_driver_abi = false;
     let mut function_address_mode = crate::function_address::FunctionAddressMode::Off;
     let mut function_address_paths = Vec::new();
     let mut function_address_baseline = None;
@@ -1666,6 +1686,9 @@ fn parse_check(args: &[String], command_line: String) -> Result<CheckArgs, Strin
         } else if arg == "--cache" {
             cache = true;
             index += 1;
+        } else if arg == "--strict-driver-abi" {
+            strict_driver_abi = true;
+            index += 1;
         } else if arg == "--function-addresses" {
             let value = args.get(index + 1).ok_or_else(|| "missing value after `--function-addresses`".to_owned())?;
             function_address_mode = crate::function_address::FunctionAddressMode::parse(value)?;
@@ -1723,6 +1746,7 @@ fn parse_check(args: &[String], command_line: String) -> Result<CheckArgs, Strin
         baseline,
         write_baseline,
         cache,
+        strict_driver_abi,
         function_addresses: crate::function_address::FunctionAddressCheck {
             mode: function_address_mode,
             paths: function_address_paths,

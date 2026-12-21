@@ -283,6 +283,8 @@ fn execute_run_core(check: &CheckArgs, ctx: &PreparedRunContext, is_semantic_ena
     });
     let driver = resolve_driver(&toolchain, &discovered)?;
     let lint_lib = resolve_lint_lib(&toolchain, &discovered)?;
+    let _driver_abi_report =
+        crate::driver_abi::enforce_for_check(Path::new(lint_lib.path()), check.strict_driver_abi)?;
     let collector = ctx
         .cfg
         .architecture_policy
@@ -3347,6 +3349,7 @@ mod tests {
             baseline: None,
             write_baseline: None,
             cache: false,
+            strict_driver_abi: false,
             function_addresses: crate::function_address::FunctionAddressCheck::off(),
             command_line: "cargo octet check --output-format json -- --all-targets".to_owned(),
         };
@@ -3439,6 +3442,7 @@ mod tests {
             baseline: None,
             write_baseline: None,
             cache: false,
+            strict_driver_abi: false,
             function_addresses: crate::function_address::FunctionAddressCheck::off(),
             command_line: "cargo octet check --profile robust --message-format=json-diagnostic-rendered-ansi".to_owned(),
         };

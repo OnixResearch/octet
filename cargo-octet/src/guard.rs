@@ -33,6 +33,7 @@ pub const RULE_NESTED_CONDITIONALS: &str = "octet.guard.nested_conditionals";
 pub const RULE_IMPURE_CORE_IO: &str = "octet.guard.impure_core_io";
 pub const RULE_AMBIENT_CLOCK: &str = "octet.guard.ambient_clock";
 pub const RULE_RAW_DOMAIN_STRING_FIELD: &str = "octet.seams.raw_domain_string_field";
+pub const RULE_RAW_QUANTITY_PRIMITIVE: &str = "octet.guard.raw_quantity_primitive";
 pub const RULE_NICKEL_DRIFT: &str = "octet.guard.nickel_drift";
 
 const MAX_FUNCTION_LINES: usize = 70;
@@ -43,6 +44,8 @@ const MAX_SIBLING_NICKEL_FILES: usize = 32;
 const MAX_SIBLING_NICKEL_BYTES: usize = 256 * 1024;
 const MAX_KAMACITE_RECEIPT_BYTES: usize = 16 * 1024 * 1024;
 const KAMACITE_DOMAIN_TYPES_SCHEMA: &str = "kamacite.domain-types-codegen.v1";
+pub const KAMACITE_QUANTITIES_SCHEMA: &str = "kamacite.quantities-codegen.v1";
+pub const MNEME_COMPILED_GUARDS_SCHEMA: &str = "mneme-compiled-guards.v1";
 const TARGET_NICKEL_REPO: &str = "<guard-target>";
 const BUILTIN_NICKEL_REPO: &str = "octet-builtin";
 const BUILTIN_NICKEL_PATH: &str = "builtin/canonical-contracts.ncl";
@@ -62,12 +65,14 @@ let StableId = std.contract.from_predicate (fun s => std.string.is_match "^[a-z0
 pub const HELP_TEXT: &str = "Tier-0 pure-syn single-file guard (<10ms, zero rustc/dylint)
 
 Usage:
-  cargo octet guard <FILE> [--stdin] [--pure-core] [--kamacite-receipt PATH]... [--fix] [--fail-on-findings] [--output-format human|json]
+  cargo octet guard <FILE> [--stdin] [--pure-core] [--kamacite-receipt PATH]... [--quantity-receipt PATH]... [--daemon-socket PATH] [--fix] [--fail-on-findings] [--output-format human|json]
 
 Options:
   --stdin                     Read source from stdin using <FILE> as logical path (rejects --fix)
   --pure-core                 Enable FCIS pure-core I/O and ambient-clock checks (auto for *-core/)
   --kamacite-receipt PATH     Register Kamacite domain newtypes from a receipt JSON (repeatable)
+  --quantity-receipt PATH     Register Kamacite quantity newtypes from a quantities receipt JSON (repeatable)
+  --daemon-socket PATH        Forward request to a resident `cargo octet daemon` Unix socket (falls back locally if unreachable)
   --fix                       Atomically apply deterministic suggested fixes after syntax validation
   --fail-on-findings          Exit 1 when one or more findings are reported
   --output-format human|json  Output format (default: human)
@@ -85,6 +90,8 @@ pub struct GuardArgs {
     pub stdin: bool,
     pub pure_core: bool,
     pub kamacite_receipts: Vec<PathBuf>,
+    pub quantity_receipts: Vec<PathBuf>,
+    pub daemon_socket: Option<PathBuf>,
     pub fix: bool,
     pub fail_on_findings: bool,
     pub output_format: GuardOutputFormat,
@@ -131,6 +138,8 @@ pub fn parse_cli(args: &[String]) -> Result<GuardArgs, String> {
     let mut stdin = false;
     let mut pure_core = false;
     let mut kamacite_receipts: Vec<PathBuf> = Vec::new();
+    let mut quantity_receipts: Vec<PathBuf> = Vec::new();
+    let mut daemon_socket: Option<PathBuf> = None;
     let mut fix = false;
     let mut fail_on_findings = false;
     let mut output_format: Option<GuardOutputFormat> = None;
@@ -162,6 +171,23 @@ pub fn parse_cli(args: &[String]) -> Result<GuardArgs, String> {
                     return Err("`--kamacite-receipt` expects a non-empty file path".to_owned());
                 }
                 kamacite_receipts.push(PathBuf::from(value));
+            }
+            "--quantity-receipt" => {
+                let value = take_value()?;
+                if value.is_empty() {
+                    return Err("`--quantity-receipt` expects a non-empty file path".to_owned());
+                }
+                quantity_receipts.push(PathBuf::from(value));
+            }
+            "--daemon-socket" if daemon_socket.is_none() => {
+                let value = take_value()?;
+                if value.is_empty() {
+                    return Err("`--daemon-socket` expects a non-empty socket path".to_owned());
+                }
+                daemon_socket = Some(PathBuf::from(value));
+            }
+            "--daemon-socket" => {
+                return Err("`--daemon-socket` may be provided only once".to_owned());
             }
             "--output-format" if output_format.is_none() => {
                 let value = take_value()?;
@@ -206,6 +232,8 @@ pub fn parse_cli(args: &[String]) -> Result<GuardArgs, String> {
         stdin,
         pure_core,
         kamacite_receipts,
+        quantity_receipts,
+        daemon_socket,
         fix,
         fail_on_findings,
         output_format: output_format.unwrap_or(GuardOutputFormat::Human),
@@ -223,26 +251,48 @@ pub(crate) fn run(args: &GuardArgs) -> Result<i32, String> {
         read_bounded_file(&args.file, MAX_SOURCE_BYTES, "guard target")?
     };
 
-    let kamacite_types = load_kamacite_receipts(&args.kamacite_receipts)?;
-    let domain_registry = build_domain_type_registry(&kamacite_types);
-    let pure_core = args.pure_core || path_is_pure_core(&args.file);
-
     let extension = args
         .file
         .extension()
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase);
 
-    let mut findings = if vein_core::is_generated_source(&source) {
-        Vec::new()
+    let pure_core = args.pure_core || path_is_pure_core(&args.file);
+
+    let mut findings = if let Some(ref socket_path) = args.daemon_socket
+        && args.kamacite_receipts.is_empty()
+        && args.quantity_receipts.is_empty()
+        && let Some(remote_report) = crate::daemon::try_guard_via_daemon_socket(
+            socket_path,
+            &args.file,
+            &source,
+            if args.pure_core { Some(true) } else { None },
+        )
+    {
+        remote_report.findings
     } else {
-        match extension.as_deref() {
-            Some("rs") => analyze_rust_source(&args.file, &source, pure_core, &domain_registry)?,
-            Some("ncl") => {
-                let siblings = load_sibling_nickel_sources(&args.file);
-                analyze_nickel_source(&args.file, &source, &siblings)
+        let kamacite_types = load_kamacite_receipts(&args.kamacite_receipts)?;
+        let domain_registry = build_domain_type_registry(&kamacite_types);
+        let quantity_receipts = load_quantity_receipts(&args.quantity_receipts)?;
+
+        if vein_core::is_generated_source(&source) {
+            Vec::new()
+        } else {
+            match extension.as_deref() {
+                Some("rs") => analyze_rust_source_with_context(
+                    &args.file,
+                    &source,
+                    pure_core,
+                    &domain_registry,
+                    &quantity_receipts,
+                    &[],
+                )?,
+                Some("ncl") => {
+                    let siblings = load_sibling_nickel_sources(&args.file);
+                    analyze_nickel_source(&args.file, &source, &siblings)
+                }
+                _ => Vec::new(),
             }
-            _ => Vec::new(),
         }
     };
 
@@ -308,7 +358,7 @@ fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<Strin
     std::fs::read_to_string(path).map_err(|error| format!("read {label} `{}`: {error}", path.display()))
 }
 
-fn path_is_pure_core(path: &Path) -> bool {
+pub(crate) fn path_is_pure_core(path: &Path) -> bool {
     let normalized = path.to_string_lossy().replace('\\', "/");
     if normalized.contains("-core/") {
         return true;
@@ -343,7 +393,7 @@ fn render_human_report(report: &GuardReport) -> String {
     out
 }
 
-fn sort_findings(findings: &mut [GuardFinding]) {
+pub(crate) fn sort_findings(findings: &mut [GuardFinding]) {
     findings.sort_by(|a, b| {
         (
             a.line,
@@ -366,12 +416,12 @@ fn sort_findings(findings: &mut [GuardFinding]) {
 // Pure-`syn` Rust Analyzer
 // ============================================================================
 
-struct LineIndex {
+pub(crate) struct LineIndex {
     line_starts: Vec<usize>,
 }
 
 impl LineIndex {
-    fn new(source: &str) -> Self {
+    pub(crate) fn new(source: &str) -> Self {
         let mut line_starts = vec![0];
         for (idx, byte) in source.bytes().enumerate() {
             if byte == b'\n' {
@@ -408,7 +458,7 @@ impl LineIndex {
         }
     }
 
-    fn line_col_for_byte(&self, source: &str, byte_offset: usize) -> (usize, usize) {
+    pub(crate) fn line_col_for_byte(&self, source: &str, byte_offset: usize) -> (usize, usize) {
         if byte_offset > source.len() || !source.is_char_boundary(byte_offset) {
             return (1, 1);
         }
@@ -420,6 +470,25 @@ impl LineIndex {
             .map_or(1, |prefix| prefix.chars().count() + 1);
         (line_1based, col)
     }
+
+    /// Convert a byte offset to 0-based LSP `(line, utf16_character)` position.
+    pub(crate) fn lsp_position_for_byte(&self, source: &str, byte_offset: usize) -> (u32, u32) {
+        let clamped = byte_offset.min(source.len());
+        let mut boundary = clamped;
+        while boundary > 0 && !source.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        let idx = self.line_starts.partition_point(|&start| start <= boundary);
+        let line_0based = idx.saturating_sub(1);
+        let line_start = self.line_starts.get(line_0based).copied().unwrap_or(0);
+        let utf16_col: usize = source
+            .get(line_start..boundary)
+            .map_or(0, |prefix| prefix.encode_utf16().count());
+        (
+            u32::try_from(line_0based).unwrap_or(u32::MAX),
+            u32::try_from(utf16_col).unwrap_or(u32::MAX),
+        )
+    }
 }
 
 pub fn analyze_rust_source(
@@ -427,6 +496,17 @@ pub fn analyze_rust_source(
     source: &str,
     pure_core: bool,
     domain_registry: &[RegisteredDomainType],
+) -> Result<Vec<GuardFinding>, String> {
+    analyze_rust_source_with_context(logical_path, source, pure_core, domain_registry, &[], &[])
+}
+
+pub fn analyze_rust_source_with_context(
+    logical_path: &Path,
+    source: &str,
+    pure_core: bool,
+    domain_registry: &[RegisteredDomainType],
+    quantity_receipts: &[QuantityReceipt],
+    mneme_rules: &[MnemeGuardRule],
 ) -> Result<Vec<GuardFinding>, String> {
     let file = syn::parse_file(source)
         .map_err(|error| format!("parse Rust source `{}`: {error}", logical_path.display()))?;
@@ -442,6 +522,8 @@ pub fn analyze_rust_source(
 
     let mut findings = visitor.findings;
     collect_raw_domain_string_findings(logical_path, source, &file, &line_index, domain_registry, &mut findings);
+    collect_raw_quantity_primitive_findings(logical_path, source, &file, &line_index, quantity_receipts, &mut findings);
+    collect_mneme_guard_findings(logical_path, source, &line_index, mneme_rules, &mut findings);
     sort_findings(&mut findings);
     Ok(findings)
 }
@@ -1569,10 +1651,439 @@ fn collect_raw_domain_string_findings(
 }
 
 // ============================================================================
+// Quantity Receipt Enforcement (`kamacite.quantities-codegen.v1`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuantitySpec {
+    pub type_name: String,
+    #[serde(default)]
+    pub meaning: String,
+    #[serde(default)]
+    pub dimension: String,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub character: String,
+    #[serde(default)]
+    pub non_negative: bool,
+    #[serde(default)]
+    pub field_stems: Vec<String>,
+    #[serde(default)]
+    pub banned_raw_types: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuantityReceipt {
+    #[serde(alias = "schema_version")]
+    pub schema: String,
+    #[serde(default)]
+    pub crate_name: Option<String>,
+    #[serde(default)]
+    pub quantities: Vec<QuantitySpec>,
+}
+
+#[derive(Debug, Deserialize)]
+struct QuantityReceiptEnvelope {
+    passed: Option<bool>,
+    receipt: Option<QuantityReceipt>,
+}
+
+pub fn parse_quantity_receipt_bytes(bytes: &[u8], label: &str) -> Result<QuantityReceipt, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|error| format!("invalid quantity receipt `{label}`: {error}"))?;
+    let receipt: QuantityReceipt = if value.get("receipt").is_some() {
+        let envelope: QuantityReceiptEnvelope = serde_json::from_value(value)
+            .map_err(|error| format!("invalid quantity receipt envelope `{label}`: {error}"))?;
+        if envelope.passed == Some(false) {
+            return Err(format!("quantity receipt `{label}` reports `passed: false`"));
+        }
+        envelope
+            .receipt
+            .ok_or_else(|| format!("quantity receipt `{label}` has null `receipt` payload"))?
+    } else {
+        serde_json::from_value(value)
+            .map_err(|error| format!("invalid quantity receipt `{label}`: {error}"))?
+    };
+
+    if receipt.schema != KAMACITE_QUANTITIES_SCHEMA {
+        return Err(format!(
+            "unsupported quantity receipt `{label}` schema `{}`; expected `{KAMACITE_QUANTITIES_SCHEMA}`",
+            receipt.schema
+        ));
+    }
+    for spec in &receipt.quantities {
+        if spec.type_name.trim().is_empty() {
+            return Err(format!(
+                "quantity receipt `{label}` contains an entry with empty `type_name`"
+            ));
+        }
+    }
+    Ok(receipt)
+}
+
+fn load_quantity_receipts(paths: &[PathBuf]) -> Result<Vec<QuantityReceipt>, String> {
+    let mut all = Vec::with_capacity(paths.len());
+    for path in paths {
+        let text = read_bounded_file(path, MAX_KAMACITE_RECEIPT_BYTES, "quantity receipt")?;
+        all.push(parse_quantity_receipt_bytes(
+            text.as_bytes(),
+            &path.display().to_string(),
+        )?);
+    }
+    Ok(all)
+}
+
+fn ident_matches_quantity_stems(lower_ident: &str, stems: &[String]) -> bool {
+    stems.iter().any(|stem| {
+        let lower_stem = stem.trim().to_ascii_lowercase();
+        if lower_stem.is_empty() {
+            return false;
+        }
+        if lower_ident == lower_stem {
+            return true;
+        }
+        lower_ident
+            .strip_suffix(lower_stem.as_str())
+            .is_some_and(|prefix| prefix.ends_with('_'))
+    })
+}
+
+fn leaf_type_matches_banned_raw(ty: &syn::Type, banned_raw_types: &[String], type_name: &str) -> Option<String> {
+    match ty {
+        syn::Type::Path(type_path) if type_path.qself.is_none() => {
+            let last = type_path.path.segments.last()?;
+            if !matches!(last.arguments, syn::PathArguments::None) {
+                return None;
+            }
+            let last_name = last.ident.to_string();
+            let full_name = path_to_string(&type_path.path);
+            let matched = banned_raw_types
+                .iter()
+                .map(|raw| raw.trim())
+                .any(|raw| !raw.is_empty() && (raw == last_name || raw == full_name));
+            if matched {
+                Some(type_name.to_owned())
+            } else {
+                None
+            }
+        }
+        syn::Type::Reference(type_ref) if type_ref.mutability.is_none() => {
+            let inner = leaf_type_matches_banned_raw(&type_ref.elem, banned_raw_types, type_name)?;
+            match &type_ref.lifetime {
+                Some(lt) => Some(format!("&{lt} {inner}")),
+                None => Some(format!("&{inner}")),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn classify_banned_quantity_type(ty: &syn::Type, banned_raw_types: &[String], type_name: &str) -> Option<String> {
+    if let Some(leaf) = leaf_type_matches_banned_raw(ty, banned_raw_types, type_name) {
+        return Some(leaf);
+    }
+    let syn::Type::Path(type_path) = ty else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let last = type_path.path.segments.last()?;
+    let syn::PathArguments::AngleBracketed(angle) = &last.arguments else {
+        return None;
+    };
+    if (last.ident == "Option" || last.ident == "Vec") && angle.args.len() == 1 {
+        let syn::GenericArgument::Type(inner_ty) = angle.args.first()? else {
+            return None;
+        };
+        let inner_replacement = leaf_type_matches_banned_raw(inner_ty, banned_raw_types, type_name)?;
+        return Some(format!("{}<{inner_replacement}>", last.ident));
+    }
+    None
+}
+
+fn path_belongs_to_quantity_crate(path: &Path, crate_name: Option<&str>) -> bool {
+    let Some(raw) = crate_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let normalized = raw.replace('-', "_");
+    path.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|seg| seg == raw || seg == normalized)
+    })
+}
+
+fn collect_raw_quantity_primitive_findings(
+    logical_path: &Path,
+    source: &str,
+    file: &syn::File,
+    line_index: &LineIndex,
+    receipts: &[QuantityReceipt],
+    out: &mut Vec<GuardFinding>,
+) {
+    if receipts.is_empty() {
+        return;
+    }
+    let mut sites = Vec::new();
+    collect_public_boundary_sites(&file.items, &mut sites);
+    for site in sites {
+        let lower_name = site.ident_name.to_ascii_lowercase();
+        let matched = receipts.iter().find_map(|receipt| {
+            if path_belongs_to_quantity_crate(logical_path, receipt.crate_name.as_deref()) {
+                return None;
+            }
+            receipt.quantities.iter().find_map(|spec| {
+                if !ident_matches_quantity_stems(&lower_name, &spec.field_stems) {
+                    return None;
+                }
+                let replacement =
+                    classify_banned_quantity_type(site.ty, &spec.banned_raw_types, spec.type_name.trim())?;
+                Some((receipt.crate_name.as_deref(), spec, replacement))
+            })
+        });
+        let Some((crate_name, spec, replacement_type)) = matched else {
+            continue;
+        };
+
+        let ty_span = site.ty.span();
+        let start = ty_span.start();
+        let end = ty_span.end();
+        let Some(byte_start) = line_index.byte_offset(source, start.line, start.column) else {
+            continue;
+        };
+        let Some(byte_end) = line_index.byte_offset(source, end.line, end.column) else {
+            continue;
+        };
+        if byte_start >= byte_end
+            || byte_end > source.len()
+            || !source.is_char_boundary(byte_start)
+            || !source.is_char_boundary(byte_end)
+        {
+            continue;
+        }
+        let raw_type_text = &source[byte_start..byte_end];
+        let canonical_import = crate_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| format!("use {}::{};", name.replace('-', "_"), spec.type_name.trim()));
+        let dimension = if spec.dimension.trim().is_empty() {
+            "unspecified"
+        } else {
+            spec.dimension.trim()
+        };
+        let unit = if spec.unit.trim().is_empty() {
+            "unspecified"
+        } else {
+            spec.unit.trim()
+        };
+        let meaning_suffix = if spec.meaning.trim().is_empty() {
+            String::new()
+        } else {
+            format!(", meaning: {}", spec.meaning.trim())
+        };
+
+        out.push(GuardFinding {
+            rule_id: RULE_RAW_QUANTITY_PRIMITIVE.to_owned(),
+            severity: "warning".to_owned(),
+            line: start.line.max(1),
+            column: start.column + 1,
+            symbol: Some(site.symbol.clone()),
+            witness: None,
+            message: format!(
+                "{} `{}` uses banned raw primitive `{raw_type_text}` for quantity `{}` \
+                 (dimension: `{dimension}`, unit: `{unit}`{meaning_suffix}); use `{replacement_type}` instead",
+                site.kind_label,
+                site.symbol,
+                spec.type_name.trim()
+            ),
+            suggested_fix: Some(GuardSuggestedFix {
+                byte_start,
+                byte_end,
+                replacement: replacement_type.clone(),
+                description: format!("replace `{raw_type_text}` with `{replacement_type}`"),
+                canonical_import,
+                auto_apply: false,
+            }),
+        });
+    }
+}
+
+// ============================================================================
+// Mneme Compiled Guard Rules (`mneme-compiled-guards.v1`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MnemeGuardRule {
+    pub rule_id: String,
+    #[serde(default)]
+    pub kind: String,
+    pub match_pattern: String,
+    #[serde(default)]
+    pub scope_glob: String,
+    #[serde(default)]
+    pub replacement_hint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MnemeCompiledGuards {
+    #[serde(alias = "schema_version")]
+    pub schema: String,
+    #[serde(default)]
+    pub rules: Vec<MnemeGuardRule>,
+}
+
+pub fn parse_mneme_guards_bytes(bytes: &[u8], label: &str) -> Result<MnemeCompiledGuards, String> {
+    let parsed: MnemeCompiledGuards = serde_json::from_slice(bytes)
+        .map_err(|error| format!("invalid mneme compiled guards `{label}`: {error}"))?;
+    if parsed.schema != MNEME_COMPILED_GUARDS_SCHEMA {
+        return Err(format!(
+            "unsupported mneme compiled guards `{label}` schema `{}`; expected `{MNEME_COMPILED_GUARDS_SCHEMA}`",
+            parsed.schema
+        ));
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn glob_matches_path(glob: &str, path: &Path) -> bool {
+    let pattern = glob.trim();
+    if pattern.is_empty() || pattern == "*" || pattern == "**" || pattern == "**/*" {
+        return true;
+    }
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let stripped_prefix = pattern.strip_prefix("**/");
+    let matches_candidate = |candidate: &str| -> bool {
+        glob_match_str(pattern, candidate)
+            || stripped_prefix.is_some_and(|rest| glob_match_str(rest, candidate))
+    };
+    if matches_candidate(&normalized) {
+        return true;
+    }
+    // Also check relative path suffixes so `crates/*-core/**` or `*.rs` matches absolute paths.
+    for (idx, ch) in normalized.char_indices() {
+        if ch == '/' && matches_candidate(&normalized[idx + 1..]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn glob_match_str(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=p.len() {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=p.len() {
+        let is_double_star = p[i - 1] == '*' && i >= 2 && p[i - 2] == '*';
+        for j in 1..=t.len() {
+            dp[i][j] = match p[i - 1] {
+                '*' => {
+                    if is_double_star {
+                        dp[i - 1][j] || dp[i][j - 1]
+                    } else if t[j - 1] == '/' {
+                        dp[i - 1][j]
+                    } else {
+                        dp[i - 1][j] || dp[i][j - 1]
+                    }
+                }
+                '?' => t[j - 1] != '/' && dp[i - 1][j - 1],
+                ch => ch == t[j - 1] && dp[i - 1][j - 1],
+            };
+        }
+    }
+    dp[p.len()][t.len()]
+}
+
+pub(crate) fn collect_mneme_guard_findings(
+    logical_path: &Path,
+    source: &str,
+    line_index: &LineIndex,
+    rules: &[MnemeGuardRule],
+    out: &mut Vec<GuardFinding>,
+) {
+    if rules.is_empty() {
+        return;
+    }
+    for rule in rules {
+        let pattern = rule.match_pattern.as_str();
+        if pattern.is_empty() || !glob_matches_path(&rule.scope_glob, logical_path) {
+            continue;
+        }
+        let kind_lower = rule.kind.to_ascii_lowercase();
+        let severity = if kind_lower.contains("error")
+            || kind_lower.contains("deny")
+            || kind_lower.contains("ban")
+            || kind_lower.contains("forbid")
+        {
+            "error"
+        } else {
+            "warning"
+        };
+
+        let mut search_from = 0usize;
+        while let Some(rel) = source[search_from..].find(pattern) {
+            let byte_start = search_from + rel;
+            let byte_end = byte_start + pattern.len();
+            let (line, column) = line_index.line_col_for_byte(source, byte_start);
+            let line_is_comment = !pattern.trim_start().starts_with("//")
+                && line_index
+                    .line_text(source, line)
+                    .is_some_and(|text| text.trim_start().starts_with("//"));
+            if !line_is_comment {
+                let hint = rule.replacement_hint.trim();
+                let hint_suffix = if hint.is_empty() {
+                    String::new()
+                } else {
+                    format!("; hint: {hint}")
+                };
+                let suggested_fix = if hint.is_empty() {
+                    None
+                } else {
+                    Some(GuardSuggestedFix {
+                        byte_start,
+                        byte_end,
+                        replacement: hint.to_owned(),
+                        description: format!("replace `{pattern}` with `{hint}`"),
+                        canonical_import: None,
+                        auto_apply: false,
+                    })
+                };
+                out.push(GuardFinding {
+                    rule_id: rule.rule_id.clone(),
+                    severity: severity.to_owned(),
+                    line,
+                    column,
+                    symbol: Some(pattern.to_owned()),
+                    witness: None,
+                    message: format!(
+                        "mneme guard `{}` ({}) matched forbidden pattern `{pattern}`{hint_suffix}",
+                        rule.rule_id,
+                        if rule.kind.trim().is_empty() {
+                            "pattern"
+                        } else {
+                            rule.kind.trim()
+                        }
+                    ),
+                    suggested_fix,
+                });
+            }
+            search_from = byte_end;
+        }
+    }
+}
+
+// ============================================================================
 // Nickel Drift Analyzer
 // ============================================================================
 
-fn load_sibling_nickel_sources(target_file: &Path) -> Vec<(String, String, String)> {
+pub(crate) fn load_sibling_nickel_sources(target_file: &Path) -> Vec<(String, String, String)> {
     let Some(parent) = target_file.parent() else {
         return Vec::new();
     };
