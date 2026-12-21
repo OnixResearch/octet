@@ -22,13 +22,21 @@ pub fn prepare_selected_profile(
     profile_id: Option<&str>,
     workspace_root: &Path,
 ) -> Result<Option<SelectedStrictProfile>, String> {
+    prepare_selected_profile_with_config(profile_id, workspace_root, None)
+}
+
+pub fn prepare_selected_profile_with_config(
+    profile_id: Option<&str>,
+    workspace_root: &Path,
+    config_path: Option<&Path>,
+) -> Result<Option<SelectedStrictProfile>, String> {
     let Some(profile_id) = profile_id else {
         return Ok(None);
     };
     let policy = octet_lint_metadata::strict_profile::strict_profile(profile_id)?;
     let core_source_scopes =
         if policy.requires_core_scopes || policy.function_address_scope == FunctionAddressScope::Core {
-            load_core_source_scopes(workspace_root, &policy)?
+            load_core_source_scopes(workspace_root, config_path, &policy)?
         } else {
             Vec::new()
         };
@@ -85,11 +93,16 @@ pub fn effective_function_address_check(
     Ok(effective)
 }
 
-fn load_core_source_scopes(workspace_root: &Path, profile: &StrictProfile) -> Result<Vec<PathBuf>, String> {
-    let config_path = workspace_root.join("dylint.toml");
-    let source = match fs::read_to_string(&config_path) {
+fn load_core_source_scopes(
+    workspace_root: &Path,
+    explicit_config_path: Option<&Path>,
+    profile: &StrictProfile,
+) -> Result<Vec<PathBuf>, String> {
+    let default_config_path = workspace_root.join("dylint.toml");
+    let config_path = explicit_config_path.unwrap_or(&default_config_path);
+    let source = match fs::read_to_string(config_path) {
         Ok(source) => source,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && explicit_config_path.is_none() => String::new(),
         Err(error) => return Err(format!("read {}: {error}", config_path.display())),
     };
     let scopes = core_source_scopes_from_toml(&source, profile)?;

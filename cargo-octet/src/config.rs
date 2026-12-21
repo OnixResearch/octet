@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Component;
 use std::path::Path;
@@ -320,6 +321,116 @@ fn string_array_field(table: &toml::Table, key: &str, manifest_path: &Path) -> R
         .collect()
 }
 
+/// Loaded explicit Dylint/Octet TOML configuration passed via `--config` or `--deny-config`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedDylintConfig {
+    pub canonical_path: PathBuf,
+    pub contents: String,
+}
+
+/// Strips optional `octet::`, `slotcar::`, or `tigerstyle::` lint prefixes.
+#[must_use]
+pub fn normalize_bare_lint_name(name: &str) -> &str {
+    name.strip_prefix("octet::")
+        .or_else(|| name.strip_prefix("slotcar::"))
+        .or_else(|| name.strip_prefix("tigerstyle::"))
+        .unwrap_or(name)
+}
+
+/// Reads and validates an explicit Dylint/Octet TOML configuration file, failing closed on missing,
+/// non-file, non-UTF-8, or syntactically invalid TOML inputs.
+pub fn load_dylint_config(cwd: &Path, path: &Path, flag: &str) -> Result<LoadedDylintConfig, String> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("`{flag}` path must not be empty"));
+    }
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let canonical_path =
+        fs::canonicalize(&candidate).map_err(|error| format!("read `{flag}` {}: {error}", path.display()))?;
+    if !canonical_path.is_file() {
+        return Err(format!("`{flag}` path {} is not a regular file", path.display()));
+    }
+    let contents =
+        fs::read_to_string(&canonical_path).map_err(|error| format!("read `{flag}` {}: {error}", path.display()))?;
+    contents
+        .parse::<toml::Table>()
+        .map_err(|error| format!("parse `{flag}` {}: {error}", path.display()))?;
+    Ok(LoadedDylintConfig {
+        canonical_path,
+        contents,
+    })
+}
+
+/// Loads `--deny-config <PATH>` and returns the set of bare lint names configured as `"deny"` in
+/// the active config section (`[octet]`, else `[slotcar]`, else `[tigerstyle]`), excluding any
+/// lints listed in `disabled_lints`.
+pub fn load_deny_lints_from_config(cwd: &Path, path: &Path) -> Result<BTreeSet<String>, String> {
+    let loaded = load_dylint_config(cwd, path, "--deny-config")?;
+    parse_deny_lints(&loaded.contents, &loaded.canonical_path)
+}
+
+/// Parses the `"deny"` lint set from a Dylint/Octet TOML document using Octet's section precedence
+/// (`[octet]`, then `[slotcar]`, then `[tigerstyle]`).
+pub fn parse_deny_lints(source: &str, path: &Path) -> Result<BTreeSet<String>, String> {
+    let document = source
+        .parse::<toml::Table>()
+        .map_err(|error| format!("parse `--deny-config` {}: {error}", path.display()))?;
+    let Some(section) = document
+        .get("octet")
+        .and_then(toml::Value::as_table)
+        .or_else(|| document.get("slotcar").and_then(toml::Value::as_table))
+        .or_else(|| document.get("tigerstyle").and_then(toml::Value::as_table))
+    else {
+        return Ok(BTreeSet::new());
+    };
+
+    let mut disabled = BTreeSet::new();
+    if let Some(raw_disabled) = section.get("disabled_lints") {
+        let items = raw_disabled
+            .as_array()
+            .ok_or_else(|| format!("`disabled_lints` in {} must be an array of strings", path.display()))?;
+        for value in items {
+            let name = value
+                .as_str()
+                .ok_or_else(|| format!("`disabled_lints` in {} must contain only strings", path.display()))?;
+            disabled.insert(normalize_bare_lint_name(name).to_owned());
+        }
+    }
+
+    let mut deny_lints = BTreeSet::new();
+    if let Some(raw_levels) = section.get("lint_levels") {
+        let levels = raw_levels
+            .as_table()
+            .ok_or_else(|| format!("`lint_levels` in {} must be a table", path.display()))?;
+        for (lint_name, raw_level) in levels {
+            let level = raw_level
+                .as_str()
+                .ok_or_else(|| format!("`lint_levels.{lint_name}` in {} must be a string", path.display()))?;
+            match level {
+                "allow" | "warn" => {}
+                "deny" => {
+                    let bare = normalize_bare_lint_name(lint_name).to_owned();
+                    if !disabled.contains(&bare) {
+                        deny_lints.insert(bare);
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "invalid lint level `{other}` for `lint_levels.{lint_name}` in {} (expected `allow`, `warn`, \
+                         or `deny`)",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(deny_lints)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -523,5 +634,71 @@ cargo_check_args = ["--lib"]
         let manifest = manifest_for_exports(&[input]).expect("build policy manifest");
         let text = serde_json::to_string_pretty(&manifest).expect("serialize policy manifest");
         fs::write(manifest_path, format!("{text}\n")).expect("write policy manifest");
+    }
+
+    #[test]
+    fn load_dylint_config_reads_canonical_file_and_rejects_missing_or_invalid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("dylint-all.toml");
+        let toml_text = "[octet]\n[octet.lint_levels]\nno_unwrap = \"warn\"\n";
+        fs::write(&cfg_path, toml_text).expect("write config");
+
+        let loaded =
+            load_dylint_config(dir.path(), Path::new("dylint-all.toml"), "--config").expect("load valid dylint config");
+        assert_eq!(loaded.canonical_path, fs::canonicalize(&cfg_path).expect("canonical path"));
+        assert_eq!(loaded.contents, toml_text);
+
+        let missing = load_dylint_config(dir.path(), Path::new("missing.toml"), "--config")
+            .expect_err("missing config must fail closed");
+        assert!(missing.contains("--config"), "{missing}");
+
+        let subdir = dir.path().join("subdir");
+        fs::create_dir(&subdir).expect("create subdir");
+        let dir_err = load_dylint_config(dir.path(), Path::new("subdir"), "--config")
+            .expect_err("directory config must fail closed");
+        assert!(dir_err.contains("not a regular file"), "{dir_err}");
+
+        let bad_toml = dir.path().join("bad.toml");
+        fs::write(&bad_toml, "[octet\n").expect("write bad toml");
+        let parse_err =
+            load_dylint_config(dir.path(), &bad_toml, "--config").expect_err("malformed toml must fail closed");
+        assert!(parse_err.contains("parse `--config`"), "{parse_err}");
+    }
+
+    #[test]
+    fn parse_deny_lints_respects_section_precedence_disabled_lints_and_fails_closed() {
+        let path = Path::new("dylint.toml");
+        let deny = parse_deny_lints(
+            r#"
+[octet]
+disabled_lints = ["no_unwrap"]
+
+[octet.lint_levels]
+no_panic = "deny"
+"tigerstyle::no_todo" = "deny"
+no_unwrap = "deny"
+magic_number = "warn"
+function_length = "allow"
+
+[tigerstyle.lint_levels]
+ignored_legacy = "deny"
+"#,
+            path,
+        )
+        .expect("parse valid deny config");
+
+        assert_eq!(deny, BTreeSet::from(["no_panic".to_owned(), "no_todo".to_owned()]));
+
+        let legacy =
+            parse_deny_lints("[slotcar.lint_levels]\nno_panic = \"deny\"\n", path).expect("legacy section fallback");
+        assert_eq!(legacy, BTreeSet::from(["no_panic".to_owned()]));
+
+        let invalid_level = parse_deny_lints("[octet.lint_levels]\nno_panic = \"fatal\"\n", path)
+            .expect_err("invalid lint level must fail closed");
+        assert!(invalid_level.contains("invalid lint level"), "{invalid_level}");
+
+        let non_table = parse_deny_lints("[octet]\nlint_levels = \"deny\"\n", path)
+            .expect_err("non-table lint_levels must fail closed");
+        assert!(non_table.contains("must be a table"), "{non_table}");
     }
 }

@@ -25,6 +25,7 @@ pub struct StrictProfileIdentity<'a> {
 #[derive(Debug, Clone)]
 pub struct MetadataInput<'a> {
     pub workspace_root: &'a Path,
+    pub dylint_config_path: Option<&'a Path>,
     pub member_dirs: Option<&'a [PathBuf]>,
     pub toolchain: &'a str,
     pub scope_args: &'a [String],
@@ -34,8 +35,9 @@ pub struct MetadataInput<'a> {
 }
 
 pub fn build_run_metadata(input: &MetadataInput<'_>) -> RunMetadata {
-    let config_hash = config_hash(
+    let config_hash = config_hash_with_dylint_config(
         input.workspace_root,
+        input.dylint_config_path,
         input.member_dirs,
         input.scope_args,
         input.cargo_check_args,
@@ -137,6 +139,7 @@ fn profile_hash(
 /// key stays out of finding identity.
 const RUNNER_METADATA_TABLES: [&str; 3] = ["octet", "slotcar", "tigerstyle"];
 
+#[cfg(test)]
 fn config_hash(
     workspace_root: &Path,
     member_dirs: Option<&[PathBuf]>,
@@ -144,8 +147,20 @@ fn config_hash(
     cargo_check_args: &[String],
     strict_profile: Option<StrictProfileIdentity<'_>>,
 ) -> String {
+    config_hash_with_dylint_config(workspace_root, None, member_dirs, scope_args, cargo_check_args, strict_profile)
+}
+
+fn config_hash_with_dylint_config(
+    workspace_root: &Path,
+    dylint_config_path: Option<&Path>,
+    member_dirs: Option<&[PathBuf]>,
+    scope_args: &[String],
+    cargo_check_args: &[String],
+    strict_profile: Option<StrictProfileIdentity<'_>>,
+) -> String {
     let runner_manifest_config = runner_manifest_config(workspace_root, member_dirs);
-    let dylint_toml = file_hash(&workspace_root.join("dylint.toml"));
+    let default_dylint_toml = workspace_root.join("dylint.toml");
+    let dylint_toml = file_hash(dylint_config_path.unwrap_or(&default_dylint_toml));
     let payload = match strict_profile {
         Some(profile) => serde_json::json!({
             "runner_manifest_config": runner_manifest_config,
@@ -883,5 +898,27 @@ version = "0.1.0"
         assert_eq!(robust_hash, repeated_robust_hash);
         assert_ne!(default_hash, robust_hash);
         assert_ne!(robust_hash, bounded_hash);
+    }
+
+    #[test]
+    fn explicit_dylint_config_path_hashes_selected_file_with_copy_parity() {
+        let root = tempfile::tempdir().expect("custom config hash tempdir");
+        std::fs::write(root.path().join("Cargo.toml"), BASE_MANIFEST).expect("write Cargo.toml");
+        std::fs::write(root.path().join("dylint.toml"), "[octet]\ndisabled_lints = [\"no_unwrap\"]\n")
+            .expect("write dylint.toml");
+        let all_path = root.path().join("dylint-all.toml");
+        let all_contents = "[octet]\n[octet.lint_levels]\nno_unwrap = \"warn\"\n";
+        std::fs::write(&all_path, all_contents).expect("write dylint-all.toml");
+
+        let scope = ["--workspace".to_owned()];
+        let check = ["--lib".to_owned()];
+        let default_hash = config_hash_with_dylint_config(root.path(), None, None, &scope, &check, None);
+        let custom_hash = config_hash_with_dylint_config(root.path(), Some(&all_path), None, &scope, &check, None);
+        assert_ne!(custom_hash, default_hash, "--config must hash the selected file instead of dylint.toml");
+
+        // Copying dylint-all.toml over dylint.toml yields the exact same config_hash as --config.
+        std::fs::write(root.path().join("dylint.toml"), all_contents).expect("copy dylint-all over dylint");
+        let copied_hash = config_hash_with_dylint_config(root.path(), None, None, &scope, &check, None);
+        assert_eq!(custom_hash, copied_hash, "--config hash must match copied dylint.toml byte-for-byte");
     }
 }

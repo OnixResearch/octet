@@ -65,6 +65,10 @@
           system,
           src,
           packages ? [ ],
+          config ? null,
+          denyConfig ? null,
+          baseline ? null,
+          baselineDir ? null,
           cargoExtraArgs ? null,
           cargoLock ? null,
           nativeBuildInputs ? [ ],
@@ -132,6 +136,18 @@
             if cargoLock != null then tsCraneLib.vendorCargoDeps { inherit cargoLock; } else null;
 
           packageArgs = builtins.concatStringsSep " " (map (p: "-p ${p}") packages);
+          checkFlagArgs = builtins.concatStringsSep " " (
+            pkgs.lib.optional (config != null) "--config ${pkgs.lib.escapeShellArg config}"
+            ++ pkgs.lib.optional (denyConfig != null) "--deny-config ${pkgs.lib.escapeShellArg denyConfig}"
+            ++ pkgs.lib.optional (baseline != null) "--baseline ${pkgs.lib.escapeShellArg baseline}"
+            ++ pkgs.lib.optional (baselineDir != null) "--baseline-dir ${pkgs.lib.escapeShellArg baselineDir}"
+          );
+          checkPrefixArgs = builtins.concatStringsSep " " (
+            builtins.filter (arg: arg != "") [
+              packageArgs
+              checkFlagArgs
+            ]
+          );
           cargoCheckTail =
             if cargoExtraArgs != null && cargoExtraArgs != "" then " -- ${cargoExtraArgs}" else "";
         in
@@ -156,7 +172,7 @@
               mkdir -p "$CARGO_HOME"
               cp "${consumerVendorDir}/config.toml" "$CARGO_HOME/config.toml"
             ''}
-            ${self.packages.${system}.cargo-octet}/bin/cargo-octet check ${packageArgs}${cargoCheckTail}
+            ${self.packages.${system}.cargo-octet}/bin/cargo-octet check ${checkPrefixArgs}${cargoCheckTail}
             mkdir -p "$out"
           '';
 

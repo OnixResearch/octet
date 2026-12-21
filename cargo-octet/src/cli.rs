@@ -273,11 +273,15 @@ pub struct CheckArgs {
     pub scope_args: Vec<String>,
     pub cargo_check_args: Option<Vec<String>>,
     pub profile: Option<String>,
+    pub config: Option<PathBuf>,
+    pub deny_config: Option<PathBuf>,
     pub output_format: OutputFormat,
     pub message_format: Option<CargoMessageFormat>,
     pub artifact_dir: Option<PathBuf>,
     pub baseline: Option<PathBuf>,
+    pub baseline_dir: Option<PathBuf>,
     pub write_baseline: Option<PathBuf>,
+    pub write_baseline_dir: Option<PathBuf>,
     pub cache: bool,
     pub strict_driver_abi: bool,
     pub function_addresses: crate::function_address::FunctionAddressCheck,
@@ -749,7 +753,7 @@ Usage:
   cargo octet admit verify --artifact-dir PATH [--auth-policy PATH --auth-evidence PATH] [--output-format human|json]
   cargo octet artifact verify --artifact-dir PATH [--output-format human|json] [--emit-valence-provenance PATH]
   cargo octet benchmark experiment (--input PATH | --execute | --verify [--artifact PATH]) [--profile ID] [--workspace-root PATH] [--artifact-dir PATH] [--output-format human|json]
-  cargo octet check [SCOPE] [--profile robust|bounded-systems|deterministic-core] [--message-format human|short|json|json-diagnostic-rendered-ansi|json-render-diagnostics] [--strict-driver-abi] [--function-addresses off|observe|warn|deny] [--function-address-path PATH] [-- CARGO_CHECK_ARGS]
+  cargo octet check [SCOPE] [--profile robust|bounded-systems|deterministic-core] [--config PATH] [--deny-config PATH] [--baseline PATH | --baseline-dir DIR] [--write-baseline PATH | --write-baseline-dir DIR] [--message-format human|short|json|json-diagnostic-rendered-ansi|json-render-diagnostics] [--strict-driver-abi] [--function-addresses off|observe|warn|deny] [--function-address-path PATH] [-- CARGO_CHECK_ARGS]
   cargo octet daemon --socket PATH [--repo DIR] [--quantity-receipt PATH] [--domain-receipt PATH] [--mneme-guards PATH]
   cargo octet driver-abi [--lint-lib PATH] [--json | --output-format human|json] [--strict | --strict-driver-abi] [--stamp PATH]
   cargo octet evidence collect --rail RAIL --input PATH --artifact-dir PATH [--output-format human|json]
@@ -836,7 +840,7 @@ Unavailable tools are recorded as unavailable/unsupported, never clean evidence.
 
 const CHECK_HELP: &str = "cargo octet check
 
-Options: --profile robust|bounded-systems|deterministic-core, --output-format human|json|sarif, --message-format human|short|json|json-diagnostic-rendered-ansi|json-render-diagnostics, --artifact-dir PATH, --baseline PATH, --write-baseline PATH, --cache, --strict-driver-abi, --function-addresses off|observe|warn|deny, --function-address-path PATH, --function-address-baseline PATH.
+Options: --profile robust|bounded-systems|deterministic-core, --config PATH, --deny-config PATH, --output-format human|json|sarif, --message-format human|short|json|json-diagnostic-rendered-ansi|json-render-diagnostics, --artifact-dir PATH, --baseline PATH, --baseline-dir DIR, --write-baseline PATH, --write-baseline-dir DIR, --cache, --strict-driver-abi, --function-addresses off|observe|warn|deny, --function-address-path PATH, --function-address-baseline PATH.
 
 Strict profiles activate reviewed deny-level lint floors and minimum function-address modes. They validate direct source-shape policy only; they do not prove transitive effects, whole-program correctness, or release eligibility. Artifacts include summary.txt effect-summary output, findings JSON/SARIF, cache_status fields when --cache enables the lint-cache, and optional function-address diagnostics for gradual content-address adoption.
 ";
@@ -1617,11 +1621,15 @@ fn parse_check(args: &[String], command_line: String) -> Result<CheckArgs, Strin
     let mut scope_args = Vec::new();
     let mut cargo_check_args = None;
     let mut profile = None;
+    let mut config = None;
+    let mut deny_config = None;
     let mut output_format = OutputFormat::Human;
     let mut message_format = None;
     let mut artifact_dir = None;
     let mut baseline = None;
+    let mut baseline_dir = None;
     let mut write_baseline = None;
+    let mut write_baseline_dir = None;
     let mut cache = false;
     let mut strict_driver_abi = false;
     let mut function_address_mode = crate::function_address::FunctionAddressMode::Off;
@@ -1651,6 +1659,44 @@ fn parse_check(args: &[String], command_line: String) -> Result<CheckArgs, Strin
                 return Err("missing value after `--profile`".to_owned());
             }
             profile = Some(value.to_owned());
+            index += 1;
+        } else if arg == "--config" {
+            if config.is_some() {
+                return Err("`--config` may be provided only once".to_owned());
+            }
+            let value = args.get(index + 1).ok_or_else(|| "missing value after `--config`".to_owned())?;
+            if value.is_empty() {
+                return Err("missing value after `--config`".to_owned());
+            }
+            config = Some(PathBuf::from(value));
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--config=") {
+            if config.is_some() {
+                return Err("`--config` may be provided only once".to_owned());
+            }
+            if value.is_empty() {
+                return Err("missing value after `--config`".to_owned());
+            }
+            config = Some(PathBuf::from(value));
+            index += 1;
+        } else if arg == "--deny-config" {
+            if deny_config.is_some() {
+                return Err("`--deny-config` may be provided only once".to_owned());
+            }
+            let value = args.get(index + 1).ok_or_else(|| "missing value after `--deny-config`".to_owned())?;
+            if value.is_empty() {
+                return Err("missing value after `--deny-config`".to_owned());
+            }
+            deny_config = Some(PathBuf::from(value));
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--deny-config=") {
+            if deny_config.is_some() {
+                return Err("`--deny-config` may be provided only once".to_owned());
+            }
+            if value.is_empty() {
+                return Err("missing value after `--deny-config`".to_owned());
+            }
+            deny_config = Some(PathBuf::from(value));
             index += 1;
         } else if arg == "--output-format" {
             let value = args.get(index + 1).ok_or_else(|| "missing value after `--output-format`".to_owned())?;
@@ -1682,6 +1728,25 @@ fn parse_check(args: &[String], command_line: String) -> Result<CheckArgs, Strin
             index += 2;
         } else if let Some(value) = arg.strip_prefix("--baseline=") {
             baseline = Some(PathBuf::from(value));
+            index += 1;
+        } else if arg == "--baseline-dir" {
+            if baseline_dir.is_some() {
+                return Err("`--baseline-dir` may be provided only once".to_owned());
+            }
+            let value = args.get(index + 1).ok_or_else(|| "missing value after `--baseline-dir`".to_owned())?;
+            if value.is_empty() {
+                return Err("missing value after `--baseline-dir`".to_owned());
+            }
+            baseline_dir = Some(PathBuf::from(value));
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--baseline-dir=") {
+            if baseline_dir.is_some() {
+                return Err("`--baseline-dir` may be provided only once".to_owned());
+            }
+            if value.is_empty() {
+                return Err("missing value after `--baseline-dir`".to_owned());
+            }
+            baseline_dir = Some(PathBuf::from(value));
             index += 1;
         } else if arg == "--cache" {
             cache = true;
@@ -1719,6 +1784,25 @@ fn parse_check(args: &[String], command_line: String) -> Result<CheckArgs, Strin
         } else if let Some(value) = arg.strip_prefix("--write-baseline=") {
             write_baseline = Some(PathBuf::from(value));
             index += 1;
+        } else if arg == "--write-baseline-dir" {
+            if write_baseline_dir.is_some() {
+                return Err("`--write-baseline-dir` may be provided only once".to_owned());
+            }
+            let value = args.get(index + 1).ok_or_else(|| "missing value after `--write-baseline-dir`".to_owned())?;
+            if value.is_empty() {
+                return Err("missing value after `--write-baseline-dir`".to_owned());
+            }
+            write_baseline_dir = Some(PathBuf::from(value));
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--write-baseline-dir=") {
+            if write_baseline_dir.is_some() {
+                return Err("`--write-baseline-dir` may be provided only once".to_owned());
+            }
+            if value.is_empty() {
+                return Err("missing value after `--write-baseline-dir`".to_owned());
+            }
+            write_baseline_dir = Some(PathBuf::from(value));
+            index += 1;
         } else {
             match arg.as_str() {
                 "-p" | "--package" | "--exclude" => {
@@ -1736,15 +1820,26 @@ fn parse_check(args: &[String], command_line: String) -> Result<CheckArgs, Strin
         }
     }
 
+    if baseline.is_some() && baseline_dir.is_some() {
+        return Err("`--baseline` and `--baseline-dir` are mutually exclusive".to_owned());
+    }
+    if write_baseline.is_some() && write_baseline_dir.is_some() {
+        return Err("`--write-baseline` and `--write-baseline-dir` are mutually exclusive".to_owned());
+    }
+
     Ok(CheckArgs {
         scope_args,
         cargo_check_args,
         profile,
+        config,
+        deny_config,
         output_format,
         message_format,
         artifact_dir,
         baseline,
+        baseline_dir,
         write_baseline,
+        write_baseline_dir,
         cache,
         strict_driver_abi,
         function_addresses: crate::function_address::FunctionAddressCheck {
@@ -4509,8 +4604,87 @@ mod tests {
                 assert!(args.scope_args.is_empty());
                 assert_eq!(args.output_format, OutputFormat::Human);
                 assert_eq!(args.command_line, "cargo octet check");
+                assert!(args.config.is_none());
+                assert!(args.deny_config.is_none());
+                assert!(args.baseline_dir.is_none());
+                assert!(args.write_baseline_dir.is_none());
             }
             other => panic!("expected starter check args, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_parses_config_deny_config_and_sharded_baseline_flags_and_enforces_mutual_exclusion() {
+        let parsed = parse(
+            [
+                "cargo",
+                "octet",
+                "check",
+                "--config",
+                "dylint-all.toml",
+                "--deny-config=dylint.toml",
+                "--baseline-dir",
+                ".octet/baseline",
+                "--write-baseline-dir=.octet/baseline-out",
+            ]
+            .map(OsString::from),
+        )
+        .expect("parse single-pass check flags");
+        match parsed {
+            CommandArgs::Check(args) => {
+                assert_eq!(args.config, Some(std::path::PathBuf::from("dylint-all.toml")));
+                assert_eq!(args.deny_config, Some(std::path::PathBuf::from("dylint.toml")));
+                assert_eq!(args.baseline_dir, Some(std::path::PathBuf::from(".octet/baseline")));
+                assert_eq!(args.write_baseline_dir, Some(std::path::PathBuf::from(".octet/baseline-out")));
+            }
+            other => panic!("expected check args, got {other:?}"),
+        }
+
+        let baseline_conflict = parse(
+            [
+                "cargo",
+                "octet",
+                "check",
+                "--baseline",
+                "octet-baseline.json",
+                "--baseline-dir",
+                ".octet/baseline",
+            ]
+            .map(OsString::from),
+        )
+        .expect_err("baseline and baseline-dir must be mutually exclusive");
+        assert!(baseline_conflict.contains("mutually exclusive"), "{baseline_conflict}");
+
+        let write_conflict = parse(
+            [
+                "cargo",
+                "octet",
+                "check",
+                "--write-baseline=octet-baseline.json",
+                "--write-baseline-dir=.octet/baseline",
+            ]
+            .map(OsString::from),
+        )
+        .expect_err("write-baseline and write-baseline-dir must be mutually exclusive");
+        assert!(write_conflict.contains("mutually exclusive"), "{write_conflict}");
+
+        for bad in [
+            vec!["cargo", "octet", "check", "--config="],
+            vec!["cargo", "octet", "check", "--deny-config="],
+            vec!["cargo", "octet", "check", "--baseline-dir="],
+            vec!["cargo", "octet", "check", "--write-baseline-dir="],
+            vec!["cargo", "octet", "check", "--config", "a.toml", "--config", "b.toml"],
+            vec![
+                "cargo",
+                "octet",
+                "check",
+                "--deny-config",
+                "a.toml",
+                "--deny-config",
+                "b.toml",
+            ],
+        ] {
+            assert!(parse(bad.into_iter().map(OsString::from)).is_err());
         }
     }
 

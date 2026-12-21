@@ -122,6 +122,19 @@ struct FinalizedRun {
     error: Option<String>,
 }
 
+fn apply_deny_config(findings: &mut [Finding], deny_lints: Option<&std::collections::BTreeSet<String>>) {
+    let Some(deny_lints) = deny_lints else {
+        return;
+    };
+    for finding in findings {
+        let bare = config::normalize_bare_lint_name(&finding.lint);
+        if deny_lints.contains(bare) {
+            finding.severity.clear();
+            finding.severity.push_str(RUSTC_ERROR_LEVEL);
+        }
+    }
+}
+
 fn apply_baseline_gate(
     outcome: output::RunOutcome,
     baseline_evaluation: Option<&BaselineEvaluation>,
@@ -145,6 +158,8 @@ pub(crate) fn run_with_semantic_collection(check: &CheckArgs) -> Result<i32, Str
 
 struct PreparedRunContext {
     cfg: config::WorkspaceConfig,
+    explicit_config: Option<config::LoadedDylintConfig>,
+    deny_lints: Option<std::collections::BTreeSet<String>>,
     scope_args: Vec<String>,
     cargo_check_args: Vec<String>,
     selected_profile: Option<crate::strict_profile::SelectedStrictProfile>,
@@ -188,11 +203,24 @@ fn run_with_semantic_mode(check: &CheckArgs, is_semantic_enabled: bool) -> Resul
 
 fn prepare_run_context(check: &CheckArgs) -> Result<PreparedRunContext, String> {
     reject_process_dylint_toml_override()?;
+    if check.baseline.is_some() && check.baseline_dir.is_some() {
+        return Err("`--baseline` and `--baseline-dir` are mutually exclusive".to_owned());
+    }
+    if check.write_baseline.is_some() && check.write_baseline_dir.is_some() {
+        return Err("`--write-baseline` and `--write-baseline-dir` are mutually exclusive".to_owned());
+    }
     let cwd = env::current_dir().map_err(|error| format!("current_dir: {error}"))?;
     let cfg = config::load(&cwd)?;
     if let Some(policy) = &cfg.architecture_policy {
         policy.validate_loaded_binding()?;
     }
+    let explicit_config =
+        check.config.as_deref().map(|path| config::load_dylint_config(&cwd, path, "--config")).transpose()?;
+    let deny_lints = check
+        .deny_config
+        .as_deref()
+        .map(|path| config::load_deny_lints_from_config(&cwd, path))
+        .transpose()?;
     reject_paths_inside_artifact_dir(&cwd, check, &cfg.workspace_root)?;
     let scope_args = if check.scope_args.is_empty() {
         cfg.default_scope.clone()
@@ -207,7 +235,11 @@ fn prepare_run_context(check: &CheckArgs) -> Result<PreparedRunContext, String> 
     }
     let admission_binding = cfg.architecture_policy.as_ref().and_then(|policy| policy.policy.admission.as_ref());
     let selected_profile_id = selected_strict_profile_id(check.profile.as_deref(), admission_binding)?;
-    let selected_profile = crate::strict_profile::prepare_selected_profile(selected_profile_id, &cfg.workspace_root)?;
+    let selected_profile = crate::strict_profile::prepare_selected_profile_with_config(
+        selected_profile_id,
+        &cfg.workspace_root,
+        explicit_config.as_ref().map(|loaded| loaded.canonical_path.as_path()),
+    )?;
     let prepared_integrated_closure = admission_binding
         .map(|binding| crate::admit::prepare_integrated_closure(&cfg.workspace_root, binding))
         .transpose()?;
@@ -229,6 +261,8 @@ fn prepare_run_context(check: &CheckArgs) -> Result<PreparedRunContext, String> 
     let phase_dir = env::var("OCTET_SELF_PROFILE_PHASE_DIR").ok().filter(|value| !value.trim().is_empty());
     Ok(PreparedRunContext {
         cfg,
+        explicit_config,
+        deny_lints,
         scope_args,
         cargo_check_args,
         selected_profile,
@@ -310,6 +344,7 @@ fn execute_run_core(check: &CheckArgs, ctx: &PreparedRunContext, is_semantic_ena
     )?;
     let run_metadata = determinism::build_run_metadata(&determinism::MetadataInput {
         workspace_root: &ctx.cfg.workspace_root,
+        dylint_config_path: ctx.explicit_config.as_ref().map(|loaded| loaded.canonical_path.as_path()),
         member_dirs: Some(&diagnostic_paths.workspace_member_dirs),
         toolchain: &toolchain,
         scope_args: &ctx.scope_args,
@@ -411,6 +446,12 @@ fn spawn_and_read_build(input: &SpawnBuildInput<'_>) -> Result<SpawnBuildOutput,
         let merged = crate::init::merge_ld_library_path(existing_ld.as_deref(), lib_dir);
         cmd.env("LD_LIBRARY_PATH", merged);
     }
+    cmd.env_remove(DYLINT_TOML_ENV);
+    if let Some(explicit_config) = &input.ctx.explicit_config {
+        // `dylint_linting::try_init_config_guarded` parses `DYLINT_TOML` as raw TOML text
+        // (`config::init_from_string`) and records it in `env_depinfo` for incremental invalidation.
+        cmd.env(DYLINT_TOML_ENV, &explicit_config.contents);
+    }
     cmd.env_remove(octet_lint_metadata::strict_profile::STRICT_PROFILE_ENV);
     cmd.env_remove(octet_architecture_ir::COMPILER_ARCHITECTURE_COLLECTOR_CONTEXT_ENV);
     if let Some(collector) = input.collector {
@@ -478,15 +519,18 @@ fn evaluate_and_emit_run(inputs: &PostCheckInputs<'_>, build_output: SpawnBuildO
     let shard_normalization_ns = elapsed_phase_ns(norm_started);
     let function_address_artifact =
         collect_function_addresses_step(inputs, cargo_process_exit.is_success(), &mut findings, &mut stderr_lock)?;
+    apply_deny_config(&mut findings, inputs.ctx.deny_lints.as_ref());
     canonicalize_findings(&mut findings);
     let is_scan_complete = cargo_process_exit.is_success() && cargo_lint_assessment.fail_closed_message.is_none();
     if inputs.check.cache {
         update_lint_cache(&inputs.ctx.cfg.workspace_root, inputs.run_metadata, is_scan_complete, &mut findings)?;
     }
     let base_outcome = output::RunOutcome::classify(&findings, cargo_process_exit);
-    let baseline_evaluation = match inputs.check.baseline.as_deref() {
-        Some(path) => Some(baseline::evaluate_baseline(path, &findings, is_scan_complete)?),
-        None => None,
+    let baseline_evaluation = match (inputs.check.baseline.as_deref(), inputs.check.baseline_dir.as_deref()) {
+        (Some(path), None) => Some(baseline::evaluate_baseline(path, &findings, is_scan_complete)?),
+        (None, Some(dir)) => Some(baseline::evaluate_baseline_dir(dir, &findings, is_scan_complete)?),
+        (None, None) => None,
+        (Some(_), Some(_)) => return Err("`--baseline` and `--baseline-dir` are mutually exclusive".to_owned()),
     };
     let architecture_error = architecture_artifacts.as_ref().and_then(|a| a.incomplete_error.clone());
     let baseline_write_error = maybe_write_baseline_step(
@@ -660,12 +704,17 @@ fn maybe_write_baseline_step(
     // A baseline must record a complete scan. Denied lints make Cargo fail and stop scheduling
     // dependent crates, and fail-closed native-lint or architecture errors mean the scan is
     // incomplete, so none of those runs may write a baseline.
-    match check.write_baseline.as_deref() {
-        Some(path) if is_scan_complete && is_architecture_complete => {
+    match (check.write_baseline.as_deref(), check.write_baseline_dir.as_deref()) {
+        (Some(_), Some(_)) => Err("`--write-baseline` and `--write-baseline-dir` are mutually exclusive".to_owned()),
+        (Some(path), None) if is_scan_complete && is_architecture_complete => {
             baseline::write_baseline(path, findings, run_metadata)?;
             Ok(None)
         }
-        Some(path)
+        (None, Some(dir)) if is_scan_complete && is_architecture_complete => {
+            baseline::write_baseline_dir(dir, findings, run_metadata)?;
+            Ok(None)
+        }
+        (Some(path), None)
             if base_outcome.status == output::RunStatus::LintFailure
                 && is_native_lints_complete
                 && is_architecture_complete =>
@@ -674,6 +723,17 @@ fn maybe_write_baseline_step(
                 "`--write-baseline` did not write {}: denied lints made Cargo fail, so it stopped before every \
                  crate was checked; lower those lints to `warn` for the baseline run",
                 path.display()
+            )))
+        }
+        (None, Some(dir))
+            if base_outcome.status == output::RunStatus::LintFailure
+                && is_native_lints_complete
+                && is_architecture_complete =>
+        {
+            Ok(Some(format!(
+                "`--write-baseline-dir` did not write {}: denied lints made Cargo fail, so it stopped before every \
+                 crate was checked; lower those lints to `warn` for the baseline run",
+                dir.display()
             )))
         }
         _ => Ok(None),
@@ -1284,7 +1344,9 @@ fn reject_paths_inside_artifact_dir(cwd: &Path, check: &CheckArgs, workspace_roo
     let cache_dir = check.cache.then(|| workspace_root.join(LINT_CACHE_DIR));
     for (flag, path) in [
         ("--baseline", check.baseline.as_deref()),
+        ("--baseline-dir", check.baseline_dir.as_deref()),
         ("--write-baseline", check.write_baseline.as_deref()),
+        ("--write-baseline-dir", check.write_baseline_dir.as_deref()),
         ("--cache", cache_dir.as_deref()),
     ] {
         let Some(path) = path else {
@@ -3343,11 +3405,15 @@ mod tests {
             scope_args: Vec::new(),
             cargo_check_args: None,
             profile: None,
+            config: None,
+            deny_config: None,
             output_format: crate::cli::OutputFormat::Json,
             message_format: None,
             artifact_dir: None,
             baseline: None,
+            baseline_dir: None,
             write_baseline: None,
+            write_baseline_dir: None,
             cache: false,
             strict_driver_abi: false,
             function_addresses: crate::function_address::FunctionAddressCheck::off(),
@@ -3436,11 +3502,15 @@ mod tests {
             scope_args: Vec::new(),
             cargo_check_args: None,
             profile: Some("robust".to_owned()),
+            config: None,
+            deny_config: None,
             output_format: crate::cli::OutputFormat::Human,
             message_format: Some(crate::cli::CargoMessageFormat::JsonDiagnosticRenderedAnsi),
             artifact_dir: None,
             baseline: None,
+            baseline_dir: None,
             write_baseline: None,
+            write_baseline_dir: None,
             cache: false,
             strict_driver_abi: false,
             function_addresses: crate::function_address::FunctionAddressCheck::off(),
@@ -3723,6 +3793,7 @@ mod tests {
                 DiagnosticPaths::from_cargo_metadata(root, &toolchain, &scope, &check).expect("live cargo metadata");
             let with_none = crate::determinism::build_run_metadata(&crate::determinism::MetadataInput {
                 workspace_root: root,
+                dylint_config_path: None,
                 member_dirs: None,
                 toolchain: &toolchain,
                 scope_args: &scope,
@@ -3732,6 +3803,7 @@ mod tests {
             });
             let with_some = crate::determinism::build_run_metadata(&crate::determinism::MetadataInput {
                 workspace_root: root,
+                dylint_config_path: None,
                 member_dirs: Some(&paths.workspace_member_dirs),
                 toolchain: &toolchain,
                 scope_args: &scope,
@@ -3952,5 +4024,63 @@ mod tests {
             let error = super::effective_rustflags_from(&lookup).expect_err("non-utf8 RUSTFLAGS must fail");
             assert!(error.contains("RUSTFLAGS"), "{error}");
         }
+    }
+
+    #[test]
+    fn single_pass_deny_config_promotes_denied_lints_and_never_suppresses_via_baseline() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let baseline_path = temp.path().join("baseline.json");
+        let metadata = cache_test_metadata();
+
+        let mut deny_finding = cache_test_finding("F1", "b3:deny-id");
+        deny_finding.lint = "no_panic".to_owned();
+        let warn_finding = cache_test_finding("F2", "b3:warn-id");
+        let new_warn_finding = cache_test_finding("F3", "b3:new-warn-id");
+
+        // Record both deny_finding and warn_finding in the baseline.
+        crate::baseline::write_baseline(&baseline_path, &[deny_finding.clone(), warn_finding.clone()], &metadata)
+            .expect("write baseline");
+
+        let deny_lints = BTreeSet::from(["no_panic".to_owned()]);
+
+        // Case 1: deny lint present even though accepted in baseline -> LintFailure (exit 1).
+        let mut with_deny = vec![deny_finding, warn_finding.clone()];
+        super::apply_deny_config(&mut with_deny, Some(&deny_lints));
+        assert_eq!(with_deny[0].severity, "error");
+        assert_eq!(with_deny[1].severity, "warning");
+        let eval_with_deny =
+            crate::baseline::evaluate_baseline(&baseline_path, &with_deny, true).expect("evaluate baseline");
+        assert_eq!(eval_with_deny.new_total, 0);
+        let outcome = super::apply_baseline_gate(
+            crate::output::RunOutcome::classify(&with_deny, crate::output::CargoProcessExit::success()),
+            Some(&eval_with_deny),
+        );
+        assert_eq!(outcome.status, crate::output::RunStatus::LintFailure);
+        assert_eq!(outcome.exit_code, 1);
+
+        // Case 2: only accepted non-deny lint -> WarningOnly (exit 0).
+        let mut warn_only = vec![warn_finding.clone()];
+        super::apply_deny_config(&mut warn_only, Some(&deny_lints));
+        let eval_warn_only =
+            crate::baseline::evaluate_baseline(&baseline_path, &warn_only, true).expect("evaluate baseline");
+        let outcome = super::apply_baseline_gate(
+            crate::output::RunOutcome::classify(&warn_only, crate::output::CargoProcessExit::success()),
+            Some(&eval_warn_only),
+        );
+        assert_eq!(outcome.status, crate::output::RunStatus::WarningOnly);
+        assert_eq!(outcome.exit_code, 0);
+
+        // Case 3: new non-deny lint not in baseline -> LintFailure (exit 1).
+        let mut with_new = vec![warn_finding, new_warn_finding];
+        super::apply_deny_config(&mut with_new, Some(&deny_lints));
+        let eval_with_new =
+            crate::baseline::evaluate_baseline(&baseline_path, &with_new, true).expect("evaluate baseline");
+        assert_eq!(eval_with_new.new_total, 1);
+        let outcome = super::apply_baseline_gate(
+            crate::output::RunOutcome::classify(&with_new, crate::output::CargoProcessExit::success()),
+            Some(&eval_with_new),
+        );
+        assert_eq!(outcome.status, crate::output::RunStatus::LintFailure);
+        assert_eq!(outcome.exit_code, 1);
     }
 }
