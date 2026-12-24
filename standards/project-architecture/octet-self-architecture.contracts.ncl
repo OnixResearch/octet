@@ -126,6 +126,14 @@ let OutboundEffectClassification = {
 let NoStdObligation = {
   scope | NonEmptyString,
 } in
+let ChokePointRule = {
+  id | NonEmptyString,
+  sink_symbol | NonEmptyString,
+  allowed_caller_scopes | Array NonEmptyString | default = [],
+  max_call_sites | std.number.Nat,
+  fail_on_unclaimed_headroom | Bool | default = true,
+  rationale | NonEmptyString,
+} in
 let AdmissionBinding = {
   strict_profile | OneOf ["deterministic-core"],
   effect_closure_policy | NonEmptyString,
@@ -178,6 +186,7 @@ let ProjectArchitecturePolicyContract = {
   capability_classifications | NonEmptyArray | Array CapabilityClassification,
   outbound_effects | Array OutboundEffectClassification | default = [],
   core_no_std | Array NoStdObligation | default = [],
+  choke_points | Array ChokePointRule | default = [],
   admission | default = null,
   waivers | Array Waiver | default = [],
   collection_limits | CollectionLimits,
@@ -310,6 +319,20 @@ let rules_valid = fun policy =>
   && std.array.all (fun obligation =>
     role_for_scope obligation.scope policy.roles == "domain-core"
   ) policy.core_no_std
+  && !has_duplicates (policy.choke_points |> std.array.map (fun rule => rule.id))
+  && !has_duplicates (policy.choke_points |> std.array.map (fun rule => rule.sink_symbol))
+  && std.array.all (fun rule =>
+    (rule.max_call_sites == 0 || std.array.length rule.allowed_caller_scopes > 0)
+    && std.array.all (fun scope =>
+      std.array.elem (role_for_source scope policy.roles) [
+        "domain-core",
+        "application-shell",
+        "inbound-adapter",
+        "outbound-adapter",
+        "composition-root",
+      ]
+    ) rule.allowed_caller_scopes
+  ) policy.choke_points
   && (
     if policy.mode == "admission" then
       policy.admission != null

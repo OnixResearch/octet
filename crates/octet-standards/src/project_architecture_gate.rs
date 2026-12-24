@@ -61,6 +61,7 @@ const CLAIM_AUTHORIZATION_WITNESS: &str = "authorization-witness-opacity";
 const CLAIM_AUTHORIZATION_ORIGIN: &str = "authorization-witness-origin";
 const CLAIM_PROTECTED_EXECUTOR: &str = "protected-effect-executor";
 const CLAIM_EFFECT_RECEIPT: &str = "observed-effect-receipt";
+const CLAIM_CHOKE_POINT_RATCHET: &str = "choke-point-call-site-ratchet";
 // Conversions are not listed: `witness-broad-conversion` admits only `From`/`Into`
 // whose type argument is a declared authorized output.
 const FORBIDDEN_WITNESS_TRAITS: &[&str] = &[
@@ -702,6 +703,7 @@ fn evaluate_findings(
     evaluate_construction(&production, &indexes, &mut findings);
     evaluate_contract_types(&production, &indexes, &mut findings);
     evaluate_no_std(&production, &indexes, &mut findings);
+    evaluate_choke_points(&production, &indexes, &mut findings);
     evaluate_unknowns(&production, &indexes, &mut findings);
     (findings, Some(view.disposition))
 }
@@ -2221,6 +2223,77 @@ fn is_library_unit(unit: &CompilationUnit) -> bool {
         .any(|kind| matches!(kind, "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"))
 }
 
+fn evaluate_choke_points(
+    input: &ProductionGateInput<'_>,
+    indexes: &GateIndexes<'_>,
+    findings: &mut Vec<ProjectArchitectureFinding>,
+) {
+    for rule in &input.policy.choke_points {
+        let mut observed_call_sites: usize = 0;
+        for fact in &input.architecture_ir.facts {
+            let CompilerArchitectureFact::Call {
+                fact_id,
+                resolved_definition: Some(callee),
+                span_id,
+                ..
+            } = fact
+            else {
+                continue;
+            };
+            if callee != &rule.sink_symbol {
+                continue;
+            }
+            observed_call_sites = observed_call_sites.saturating_add(1);
+            let source = indexes.source_path(span_id);
+            let approved = source.is_some_and(|path| {
+                rule.allowed_caller_scopes
+                    .iter()
+                    .any(|scope| path_in_scope(path, scope))
+            });
+            if !approved {
+                findings.push(finding_for_unit(
+                    "choke-point-unapproved-caller",
+                    CLAIM_CHOKE_POINT_RATCHET,
+                    indexes.unit_for_fact(fact_id),
+                    Some(fact_id),
+                    source,
+                    &format!(
+                        "choke-point rule `{}` forbids invoking `{}` outside approved caller scopes {:?}",
+                        rule.id, rule.sink_symbol, rule.allowed_caller_scopes
+                    ),
+                ));
+            }
+        }
+        if observed_call_sites > rule.max_call_sites {
+            findings.push(finding_for_scopes(
+                input,
+                indexes,
+                "choke-point-ceiling-exceeded",
+                CLAIM_CHOKE_POINT_RATCHET,
+                &rule.allowed_caller_scopes,
+                rule.allowed_caller_scopes.first().cloned(),
+                &format!(
+                    "choke-point rule `{}` observed {} production call site(s) to `{}` exceeding ceiling {}",
+                    rule.id, observed_call_sites, rule.sink_symbol, rule.max_call_sites
+                ),
+            ));
+        } else if rule.fail_on_unclaimed_headroom && observed_call_sites < rule.max_call_sites {
+            findings.push(finding_for_scopes(
+                input,
+                indexes,
+                "choke-point-unclaimed-headroom",
+                CLAIM_CHOKE_POINT_RATCHET,
+                &rule.allowed_caller_scopes,
+                rule.allowed_caller_scopes.first().cloned(),
+                &format!(
+                    "choke-point rule `{}` observed {} production call site(s) to `{}` below ceiling {}; tighten max_call_sites to {} in this change",
+                    rule.id, observed_call_sites, rule.sink_symbol, rule.max_call_sites, observed_call_sites
+                ),
+            ));
+        }
+    }
+}
+
 fn evaluate_unknowns(
     input: &ProductionGateInput<'_>,
     indexes: &GateIndexes<'_>,
@@ -2558,6 +2631,7 @@ mod tests {
 
     use super::*;
     use crate::project_architecture_policy::ArchitectureCapabilityClassification;
+    use crate::project_architecture_policy::ArchitectureChokePointRule;
     use crate::project_architecture_policy::ArchitectureDependencyRule;
     use crate::project_architecture_policy::ArchitectureEffectAuthority;
     use crate::project_architecture_policy::ArchitectureOutboundEffectClassification;
@@ -2597,6 +2671,80 @@ mod tests {
         assert!(first.findings.is_empty());
         assert_eq!(first, second);
         assert!(verify_project_architecture_receipt(&first).is_empty());
+    }
+
+    #[test]
+    fn choke_point_gate_enforces_scope_ceiling_and_zero_headroom() {
+        let mut fixture = Fixture::new(ArchitectureMode::Gate);
+        fixture.policy.choke_points.push(ArchitectureChokePointRule {
+            id: "wx-seal".to_owned(),
+            sink_symbol: "libc::mprotect".to_owned(),
+            allowed_caller_scopes: vec!["crates/outbound/src".to_owned()],
+            max_call_sites: 1,
+            fail_on_unclaimed_headroom: true,
+            rationale: "single W^X reference monitor".to_owned(),
+        });
+
+        // 0 observed call sites vs max_call_sites = 1 triggers zero-headroom failure.
+        let headroom_receipt = fixture.evaluate(None);
+        assert_eq!(headroom_receipt.status, ArchitecturePhaseStatus::Blocked);
+        assert!(
+            headroom_receipt
+                .findings
+                .iter()
+                .any(|f| f.code == "choke-point-unclaimed-headroom"),
+            "{:?}",
+            headroom_receipt.findings
+        );
+
+        // Opting out of zero-headroom permits 0 <= 1.
+        fixture.policy.choke_points[0].fail_on_unclaimed_headroom = false;
+        assert_eq!(fixture.evaluate(None).status, ArchitecturePhaseStatus::Clean);
+        fixture.policy.choke_points[0].fail_on_unclaimed_headroom = true;
+
+        // Adding 1 call site in approved scope `crates/outbound/src` passes cleanly.
+        let outbound_span = span("crates/outbound/src/seal.rs");
+        let caller = item(&outbound_span.span_id, "outbound::seal::rx");
+        let mut call = CompilerArchitectureFact::Call {
+            fact_id: String::new(),
+            caller_item_id: item_id(&caller).to_owned(),
+            callee_item_id: None,
+            resolved_definition: Some("libc::mprotect".to_owned()),
+            dispatch: octet_architecture_ir::DispatchKind::Foreign,
+            span_id: outbound_span.span_id.clone(),
+        };
+        set_fact_id(&mut call);
+        fixture.add_unit_facts("outbound", vec![outbound_span], vec![caller, call], Vec::new());
+        let exact_receipt = fixture.evaluate(None);
+        assert_eq!(exact_receipt.status, ArchitecturePhaseStatus::Clean, "{:?}", exact_receipt.findings);
+
+        // Adding a second call site in an unapproved scope triggers BOTH unapproved-caller and ceiling-exceeded.
+        let host_span = span("crates/host/src/bypass.rs");
+        let host_caller = item(&host_span.span_id, "host::bypass::raw_seal");
+        let mut bypass_call = CompilerArchitectureFact::Call {
+            fact_id: String::new(),
+            caller_item_id: item_id(&host_caller).to_owned(),
+            callee_item_id: None,
+            resolved_definition: Some("libc::mprotect".to_owned()),
+            dispatch: octet_architecture_ir::DispatchKind::Foreign,
+            span_id: host_span.span_id.clone(),
+        };
+        set_fact_id(&mut bypass_call);
+        fixture.add_unit_facts("host", vec![host_span], vec![host_caller, bypass_call], Vec::new());
+        let violation_receipt = fixture.evaluate(None);
+        assert_eq!(violation_receipt.status, ArchitecturePhaseStatus::Blocked);
+        assert!(
+            violation_receipt
+                .findings
+                .iter()
+                .any(|f| f.code == "choke-point-unapproved-caller")
+        );
+        assert!(
+            violation_receipt
+                .findings
+                .iter()
+                .any(|f| f.code == "choke-point-ceiling-exceeded")
+        );
     }
 
     #[test]
@@ -3635,6 +3783,7 @@ mod tests {
                 }],
                 outbound_effects: Vec::new(),
                 core_no_std: Vec::new(),
+                choke_points: Vec::new(),
                 admission: (mode == ArchitectureMode::Admission).then(|| {
                     crate::project_architecture_policy::ArchitectureAdmissionBinding {
                         strict_profile: "deterministic-core".to_owned(),

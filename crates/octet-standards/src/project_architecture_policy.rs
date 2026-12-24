@@ -317,6 +317,35 @@ pub struct ArchitectureNoStdObligation {
     pub scope: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Monotonic call-site ceiling and approved caller scopes for one privileged sink symbol.
+///
+/// Enforces subtractive TCB hardening: privileged sinks are funneled into a narrow set of
+/// approved scopes and capped at `max_call_sites`. When `fail_on_unclaimed_headroom` is
+/// `true` (the default), any reduction in observed call sites must tighten `max_call_sites`
+/// in the same change so headroom never accumulates.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureChokePointRule {
+    /// Stable rule identifier (unique within the policy).
+    pub id: String,
+    /// Exact compiler-resolved callee definition path (for example `libc::mprotect`).
+    pub sink_symbol: String,
+    /// Workspace-relative production source scopes permitted to invoke `sink_symbol`.
+    #[serde(default)]
+    pub allowed_caller_scopes: Vec<String>,
+    /// Hard ceiling on total production call sites to `sink_symbol`.
+    pub max_call_sites: usize,
+    /// When `true`, fail closed if observed call sites fall below `max_call_sites`.
+    #[serde(default = "default_true")]
+    pub fail_on_unclaimed_headroom: bool,
+    /// Reviewable rationale explaining why this sink is constrained.
+    pub rationale: String,
+}
+
 /// Explicit binding to the existing effect-closure rail for admission mode.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -380,6 +409,9 @@ pub struct ProjectArchitecturePolicy {
     /// Optional `no_std` obligations, separate from FCIS role meaning.
     #[serde(default)]
     pub core_no_std: Vec<ArchitectureNoStdObligation>,
+    /// Monotonic call-site ceilings for privileged sinks (subtractive TCB hardening).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choke_points: Vec<ArchitectureChokePointRule>,
     /// Explicit effect-closure binding required only by admission mode.
     #[serde(default)]
     pub admission: Option<ArchitectureAdmissionBinding>,
@@ -455,6 +487,7 @@ pub fn validate_project_architecture_policy(
     validate_capabilities(policy, &mut diagnostics);
     validate_outbound_effects(policy, &assignments, &mut diagnostics);
     validate_no_std(policy, &assignments, &mut diagnostics);
+    validate_choke_points(policy, &assignments, &mut diagnostics);
     validate_admission(policy, &mut diagnostics);
     validate_waivers(policy, &mut diagnostics);
     validate_collection_limits(policy, &mut diagnostics);
@@ -496,6 +529,81 @@ pub fn validate_architecture_waiver_binding(
     push_binding_mismatch(&mut diagnostics, "source_blake3", &waiver.source_blake3, finding.source_blake3);
     push_binding_mismatch(&mut diagnostics, "affected_claim", &waiver.affected_claim, finding.affected_claim);
     diagnostics.sort();
+    diagnostics
+}
+
+/// Verify that `next` choke-point rules are strictly monotone non-loosening relative to `previous`.
+///
+/// Rejects rule removal, sink retargeting, ceiling increases, widening `allowed_caller_scopes`,
+/// or disabling `fail_on_unclaimed_headroom`.
+#[must_use]
+pub fn check_choke_point_monotonicity(
+    previous: &[ArchitectureChokePointRule],
+    next: &[ArchitectureChokePointRule],
+) -> Vec<ProjectArchitecturePolicyDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let next_by_id = next
+        .iter()
+        .map(|rule| (rule.id.as_str(), rule))
+        .collect::<BTreeMap<_, _>>();
+    for prev in previous {
+        let Some(curr) = next_by_id.get(prev.id.as_str()).copied() else {
+            diagnostics.push(diagnostic(
+                "choke-point-rule-removed",
+                format!("choke_points.{}", prev.id),
+                format!(
+                    "choke-point rule `{}` for sink `{}` was removed (ceiling was {})",
+                    prev.id, prev.sink_symbol, prev.max_call_sites
+                ),
+            ));
+            continue;
+        };
+        if curr.sink_symbol != prev.sink_symbol {
+            diagnostics.push(diagnostic(
+                "choke-point-sink-changed",
+                format!("choke_points.{}.sink_symbol", prev.id),
+                format!(
+                    "choke-point rule `{}` changed sink from `{}` to `{}`",
+                    prev.id, prev.sink_symbol, curr.sink_symbol
+                ),
+            ));
+        }
+        if curr.max_call_sites > prev.max_call_sites {
+            diagnostics.push(diagnostic(
+                "choke-point-ceiling-loosened",
+                format!("choke_points.{}.max_call_sites", prev.id),
+                format!(
+                    "choke-point rule `{}` loosened max_call_sites from {} to {}",
+                    prev.id, prev.max_call_sites, curr.max_call_sites
+                ),
+            ));
+        }
+        let prev_scopes = prev.allowed_caller_scopes.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        for scope in &curr.allowed_caller_scopes {
+            if !prev_scopes.contains(scope.as_str()) {
+                diagnostics.push(diagnostic(
+                    "choke-point-scopes-widened",
+                    format!("choke_points.{}.allowed_caller_scopes", prev.id),
+                    format!(
+                        "choke-point rule `{}` added new allowed caller scope `{scope}`",
+                        prev.id
+                    ),
+                ));
+            }
+        }
+        if prev.fail_on_unclaimed_headroom && !curr.fail_on_unclaimed_headroom {
+            diagnostics.push(diagnostic(
+                "choke-point-headroom-loosened",
+                format!("choke_points.{}.fail_on_unclaimed_headroom", prev.id),
+                format!(
+                    "choke-point rule `{}` disabled fail_on_unclaimed_headroom",
+                    prev.id
+                ),
+            ));
+        }
+    }
+    diagnostics.sort();
+    diagnostics.dedup();
     diagnostics
 }
 
@@ -1091,6 +1199,71 @@ fn validate_no_std(
     }
 }
 
+fn validate_choke_points(
+    policy: &ProjectArchitecturePolicy,
+    assignments: &BTreeMap<(ArchitectureScopeKind, String), ArchitectureRole>,
+    diagnostics: &mut Vec<ProjectArchitecturePolicyDiagnostic>,
+) {
+    let mut ids = BTreeSet::new();
+    let mut sinks = BTreeSet::new();
+    for rule in &policy.choke_points {
+        push_blank(diagnostics, "choke_points.id", &rule.id);
+        push_blank(diagnostics, "choke_points.sink_symbol", &rule.sink_symbol);
+        push_blank(diagnostics, "choke_points.rationale", &rule.rationale);
+        if !ids.insert(rule.id.clone()) {
+            diagnostics.push(diagnostic(
+                "duplicate-choke-point-id",
+                "choke_points.id",
+                format!("choke-point rule `{}` is declared more than once", rule.id),
+            ));
+        }
+        if !sinks.insert(rule.sink_symbol.clone()) {
+            diagnostics.push(diagnostic(
+                "duplicate-choke-point-sink",
+                "choke_points.sink_symbol",
+                format!("choke-point sink `{}` is declared more than once", rule.sink_symbol),
+            ));
+        }
+        if rule.max_call_sites > 0 && rule.allowed_caller_scopes.is_empty() {
+            diagnostics.push(diagnostic(
+                "missing-choke-point-scopes",
+                "choke_points.allowed_caller_scopes",
+                format!(
+                    "choke-point rule `{}` allows {} call site(s) but declares no allowed_caller_scopes",
+                    rule.id, rule.max_call_sites
+                ),
+            ));
+        }
+        validate_non_empty_unique_strings(
+            "choke_points.allowed_caller_scopes",
+            &rule.allowed_caller_scopes,
+            diagnostics,
+        );
+        validate_workspace_relative_paths(
+            "choke_points.allowed_caller_scopes",
+            &rule.allowed_caller_scopes,
+            diagnostics,
+        );
+        for scope in &rule.allowed_caller_scopes {
+            let Some(role) = assignments.get(&(ArchitectureScopeKind::Source, scope.clone())) else {
+                diagnostics.push(diagnostic(
+                    "invalid-choke-point-scope",
+                    "choke_points.allowed_caller_scopes",
+                    format!("choke-point caller scope `{scope}` has no declared source role"),
+                ));
+                continue;
+            };
+            if !role.is_production() {
+                diagnostics.push(diagnostic(
+                    "invalid-choke-point-scope",
+                    "choke_points.allowed_caller_scopes",
+                    format!("choke-point caller scope `{scope}` must have a production source role"),
+                ));
+            }
+        }
+    }
+}
+
 fn validate_admission(policy: &ProjectArchitecturePolicy, diagnostics: &mut Vec<ProjectArchitecturePolicyDiagnostic>) {
     match (&policy.mode, &policy.admission) {
         (ArchitectureMode::Admission, None) => diagnostics.push(diagnostic(
@@ -1435,6 +1608,67 @@ mod tests {
         assert!(diagnostics.iter().all(|diagnostic| diagnostic.code == "stale-waiver"));
     }
 
+    #[test]
+    fn choke_point_policy_validates_and_enforces_monotonicity() {
+        let mut policy = valid_policy();
+        let rule = ArchitectureChokePointRule {
+            id: "wx-seal".to_owned(),
+            sink_symbol: "libc::mprotect".to_owned(),
+            allowed_caller_scopes: vec!["crates/outbound/src".to_owned()],
+            max_call_sites: 2,
+            fail_on_unclaimed_headroom: true,
+            rationale: "all RX sealing must funnel through one reference monitor".to_owned(),
+        };
+        policy.choke_points.push(rule.clone());
+        assert_eq!(validate_project_architecture_policy(&policy), Vec::new());
+
+        // Banned sink (`max_call_sites == 0`) with empty allowed_caller_scopes is valid.
+        policy.choke_points.push(ArchitectureChokePointRule {
+            id: "ban-legacy-exec".to_owned(),
+            sink_symbol: "legacy::exec_unverified".to_owned(),
+            allowed_caller_scopes: Vec::new(),
+            max_call_sites: 0,
+            fail_on_unclaimed_headroom: true,
+            rationale: "unverified exec path is permanently retired".to_owned(),
+        });
+        assert_eq!(validate_project_architecture_policy(&policy), Vec::new());
+
+        // Duplicate id, duplicate sink, and non-production caller scope are rejected.
+        let mut invalid = policy.clone();
+        invalid.choke_points.push(ArchitectureChokePointRule {
+            id: "wx-seal".to_owned(),
+            sink_symbol: "libc::mprotect".to_owned(),
+            allowed_caller_scopes: vec!["tests".to_owned()],
+            max_call_sites: 1,
+            fail_on_unclaimed_headroom: true,
+            rationale: "duplicate".to_owned(),
+        });
+        let diags = validate_project_architecture_policy(&invalid);
+        assert!(diags.iter().any(|d| d.code == "duplicate-choke-point-id"));
+        assert!(diags.iter().any(|d| d.code == "duplicate-choke-point-sink"));
+        assert!(diags.iter().any(|d| d.code == "invalid-choke-point-scope"));
+
+        // Monotonicity: tightening passes; loosening, widening, removing, or disabling headroom fails.
+        let mut tightened = rule.clone();
+        tightened.max_call_sites = 1;
+        assert_eq!(
+            check_choke_point_monotonicity(std::slice::from_ref(&rule), &[tightened]),
+            Vec::new()
+        );
+
+        let mut loosened = rule.clone();
+        loosened.max_call_sites = 3;
+        loosened.allowed_caller_scopes.push("crates/host/src".to_owned());
+        loosened.fail_on_unclaimed_headroom = false;
+        let mono_diags = check_choke_point_monotonicity(std::slice::from_ref(&rule), &[loosened]);
+        assert!(mono_diags.iter().any(|d| d.code == "choke-point-ceiling-loosened"));
+        assert!(mono_diags.iter().any(|d| d.code == "choke-point-scopes-widened"));
+        assert!(mono_diags.iter().any(|d| d.code == "choke-point-headroom-loosened"));
+
+        let removed_diags = check_choke_point_monotonicity(&[rule], &[]);
+        assert!(removed_diags.iter().any(|d| d.code == "choke-point-rule-removed"));
+    }
+
     #[allow(clippy::too_many_lines)]
     fn valid_policy() -> ProjectArchitecturePolicy {
         let production_packages = ["domain", "application", "inbound", "outbound", "host"];
@@ -1511,6 +1745,7 @@ mod tests {
             core_no_std: vec![ArchitectureNoStdObligation {
                 scope: "domain".to_owned(),
             }],
+            choke_points: Vec::new(),
             admission: None,
             waivers: vec![ArchitectureWaiver {
                 finding_id: "architecture.example".to_owned(),
