@@ -8,20 +8,20 @@
       "output_format": "json",
       "source": {
         "path": "standards/project-architecture/octet-self-architecture.ncl",
-        "blake3": "1dfb5915a3c96a810dc04a70dec0f9fa68cacaf30b4c9d19475060d530b9ea64",
-        "bytes": 9501
+        "blake3": "7df0cbd355d3743692aa865b2734c486c56812dac0aa987d5e213dec70a2a41a",
+        "bytes": 9565
       },
       "dependencies": [
         {
           "path": "standards/project-architecture/octet-self-architecture.contracts.ncl",
-          "blake3": "256a93e6a03d554d5db8694258d11a4262bb795de981af888ee08d8094529333",
-          "bytes": 12940
+          "blake3": "7642a8889f56391a261bb3b332125e822b61520f65cb763c4a454f54172a1f76",
+          "bytes": 16094
         }
       ],
       "output": {
         "path": "standards/project-architecture/octet-self-architecture.json",
-        "blake3": "16c614a3a40b207ae6bc9da7f2fd8c1baea60b333c893bb09f92f6dbaede104d",
-        "bytes": 10152
+        "blake3": "6ef7994726aa908c9f53e782960d24bae5b880c1f9d742fbeb183e050a1ce83b",
+        "bytes": 10423
       },
       "selector": "",
       "contract": "ProjectArchitecturePolicy and ProjectArchitecturePolicyRules",

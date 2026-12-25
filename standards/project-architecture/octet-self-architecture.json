@@ -80,6 +80,7 @@
       "rationale": "bounded policy evaluation uses application-owned allocation limits"
     }
   ],
+  "choke_points": [],
   "collection_limits": {
     "max_artifact_bytes": 536870912,
     "max_calls": 262144,
@@ -407,5 +408,14 @@
     }
   ],
   "schema_version": "octet-project-architecture-policy/v1",
+  "source_integrity": {
+    "fail_on_unclaimed_headroom": false,
+    "forbid_multi_item_lines": true,
+    "max_code_line_chars": null,
+    "max_non_ws_bytes": null,
+    "max_unclaimed_headroom_bytes": 0,
+    "scope_rules": [],
+    "scopes": []
+  },
   "waivers": []
 }

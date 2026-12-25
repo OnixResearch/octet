@@ -1,8 +1,17 @@
 //! Pure project architecture gate evaluation over supplied Cargo and compiler facts.
 
 mod production_view;
+mod source_integrity;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+
+pub use source_integrity::CODE_LINE_PACKING;
+pub use source_integrity::CODE_MULTI_ITEM_LINE;
+pub use source_integrity::CODE_NON_WS_BYTES_EXCEEDED;
+pub use source_integrity::CODE_NON_WS_HEADROOM_UNCLAIMED;
+pub use source_integrity::SourceIntegrityReport;
+pub use source_integrity::count_non_ws_code_bytes;
+pub use source_integrity::evaluate_source_integrity;
 
 use octet_architecture_ir::CapabilityFamily;
 use octet_architecture_ir::CollectionStatus;
@@ -33,6 +42,7 @@ use crate::project_architecture_policy::ArchitectureScopeKind;
 use crate::project_architecture_policy::ArchitectureWitnessUse;
 use crate::project_architecture_policy::ProjectArchitecturePolicy;
 use crate::project_architecture_policy::validate_architecture_waiver_binding;
+use crate::source::SourceFile;
 
 /// Project architecture receipt schema emitted by this Octet release.
 pub const PROJECT_ARCHITECTURE_RECEIPT_SCHEMA_VERSION: &str = "octet-project-architecture-receipt/v3";
@@ -464,9 +474,28 @@ pub fn architecture_cargo_graph_identity(graph: &ArchitectureCargoGraph) -> Stri
 // r[impl octet.project_architecture_gate.admission]
 // r[impl octet.project_architecture_gate.evidence]
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn evaluate_project_architecture(input: &ProjectArchitectureGateInput<'_>) -> ProjectArchitectureReceipt {
-    let (mut findings, test_only) = evaluate_findings(input);
+    evaluate_project_architecture_inner(input, None)
+}
+
+/// Compute and apply project architecture policy over supplied facts and Rust source files.
+///
+/// When `input.policy.source_integrity` is `Some(...)`, evaluates anti-minification and
+/// non-whitespace byte-ceiling rules over `sources` alongside compiler architecture facts.
+#[must_use]
+pub fn evaluate_project_architecture_with_sources(
+    input: &ProjectArchitectureGateInput<'_>,
+    sources: &[SourceFile],
+) -> ProjectArchitectureReceipt {
+    evaluate_project_architecture_inner(input, Some(sources))
+}
+
+#[allow(clippy::too_many_lines)]
+fn evaluate_project_architecture_inner(
+    input: &ProjectArchitectureGateInput<'_>,
+    sources: Option<&[SourceFile]>,
+) -> ProjectArchitectureReceipt {
+    let (mut findings, test_only) = evaluate_findings(input, sources);
     findings.sort();
     findings.dedup();
     apply_waivers(input, &mut findings);
@@ -675,6 +704,7 @@ fn verify_test_only_disposition(receipt: &ProjectArchitectureReceipt, diagnostic
 
 fn evaluate_findings(
     input: &ProjectArchitectureGateInput<'_>,
+    sources: Option<&[SourceFile]>,
 ) -> (Vec<ProjectArchitectureFinding>, Option<TestOnlyDisposition>) {
     let mut findings = input_integrity_findings(input);
     if !findings.is_empty() {
@@ -704,6 +734,15 @@ fn evaluate_findings(
     evaluate_contract_types(&production, &indexes, &mut findings);
     evaluate_no_std(&production, &indexes, &mut findings);
     evaluate_choke_points(&production, &indexes, &mut findings);
+    if let (Some(integrity_policy), Some(source_files)) = (&input.policy.source_integrity, sources) {
+        let report = evaluate_source_integrity(
+            integrity_policy,
+            &input.policy.production.source_scopes,
+            input.waiver_policy_blake3,
+            source_files,
+        );
+        findings.extend(report.findings);
+    }
     evaluate_unknowns(&production, &indexes, &mut findings);
     (findings, Some(view.disposition))
 }
@@ -2644,6 +2683,8 @@ mod tests {
     use crate::project_architecture_policy::ArchitectureWitnessUse;
     use crate::project_architecture_policy::CoreCapabilityHandling;
     use crate::project_architecture_policy::PROJECT_ARCHITECTURE_POLICY_SCHEMA_VERSION;
+    use crate::project_architecture_policy::SourceIntegrityPolicy;
+    use crate::project_architecture_policy::SourceIntegrityScopeRule;
     use crate::project_architecture_policy::architecture_waiver_policy_blake3;
 
     const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -2745,6 +2786,260 @@ mod tests {
                 .iter()
                 .any(|f| f.code == "choke-point-ceiling-exceeded")
         );
+    }
+
+    #[test]
+    fn source_integrity_clean_rustfmt_and_long_compile_fail_doc_attrs_pass() {
+        let mut fixture = Fixture::new(ArchitectureMode::Gate);
+        let clean_source = concat!(
+            "//! Module header comment that can be arbitrarily long without triggering E_OCTET_LINE_PACKING even past 200 characters in a single doc line.\n",
+            "/// Long outer doc comment explaining why witness forgery is impossible at compile time across crate boundaries and serialization layers.\n",
+            "/* Nested /* block comment with pub struct FakeA; pub struct FakeB; and very long text exceeding 200 characters */ still commented */\n",
+            "#[doc = \"```compile_fail\\nuse domain::Permit;\\nlet forged = Permit { secret_token_field_that_cannot_be_constructed_outside_monitor: 42 };\\nlet _ = forged;\\n```\"]\n",
+            "#![doc = r#\"```compile_fail\npub struct FakeOne; pub struct FakeTwo;\n```\"#]\n",
+            "pub struct Permit {\n",
+            "    _priv: (),\n",
+            "}\n",
+            "\n",
+            "pub fn format_message(input: impl Into<String>, callback: fn(u32) -> u32) -> impl Iterator<Item = u8> {\n",
+            "    let _msg = \"a very long human-readable diagnostic string literal that exceeds one hundred and twenty characters on purpose for rustfmt compatibility\";\n",
+            "    let _raw = r#\"another very long raw string literal containing pub struct FakeC; pub struct FakeD; exceeding 120 characters\"#;\n",
+            "    let _quote = '\"';\n",
+            "    let _slash = '/';\n",
+            "    let _ = (input.into(), callback(1));\n",
+            "    std::iter::empty()\n",
+            "}\n",
+        );
+        let expected_bytes = count_non_ws_code_bytes(clean_source);
+        fixture.policy.source_integrity = Some(SourceIntegrityPolicy {
+            scopes: Vec::new(),
+            max_code_line_chars: Some(120),
+            forbid_multi_item_lines: true,
+            max_non_ws_bytes: Some(expected_bytes),
+            fail_on_unclaimed_headroom: true,
+            max_unclaimed_headroom_bytes: 0,
+            scope_rules: Vec::new(),
+        });
+        let sources = vec![
+            SourceFile::new("crates/domain/src/lib.rs", clean_source),
+            SourceFile::new("tests/ignored.rs", "pub struct IgnoredA; pub struct IgnoredB;\n"),
+            SourceFile::new("crates/domain/src/README.md", "pub struct NotRustA; pub struct NotRustB;\n"),
+        ];
+        let receipt = fixture.evaluate_with_sources(&sources);
+        assert_eq!(receipt.status, ArchitecturePhaseStatus::Clean, "{:?}", receipt.findings);
+        assert!(receipt.findings.is_empty());
+        assert!(verify_project_architecture_receipt(&receipt).is_empty());
+    }
+
+    #[test]
+    fn source_integrity_rejects_horizontally_minified_code_line() {
+        let mut fixture = Fixture::new(ArchitectureMode::Gate);
+        fixture.policy.source_integrity = Some(SourceIntegrityPolicy {
+            scopes: vec!["crates/domain/src".to_owned()],
+            max_code_line_chars: Some(100),
+            forbid_multi_item_lines: false,
+            max_non_ws_bytes: None,
+            fail_on_unclaimed_headroom: false,
+            max_unclaimed_headroom_bytes: 0,
+            scope_rules: Vec::new(),
+        });
+        let minified = "pub fn packed(a: u64, b: u64, c: u64, d: u64) -> u64 { let x = a.wrapping_add(b); let y = c.wrapping_add(d); x.wrapping_mul(y) }\n";
+        let sources = vec![SourceFile::new("crates/domain/src/packed.rs", minified)];
+        let receipt = fixture.evaluate_with_sources(&sources);
+        assert_eq!(receipt.status, ArchitecturePhaseStatus::Blocked);
+        assert!(
+            receipt.findings.iter().any(|f| f.code == CODE_LINE_PACKING),
+            "{:?}",
+            receipt.findings
+        );
+        assert!(verify_project_architecture_receipt(&receipt).is_empty());
+    }
+
+    #[test]
+    fn source_integrity_rejects_multi_item_lines() {
+        let mut fixture = Fixture::new(ArchitectureMode::Gate);
+        fixture.policy.source_integrity = Some(SourceIntegrityPolicy {
+            scopes: Vec::new(),
+            max_code_line_chars: None,
+            forbid_multi_item_lines: true,
+            max_non_ws_bytes: None,
+            fail_on_unclaimed_headroom: false,
+            max_unclaimed_headroom_bytes: 0,
+            scope_rules: Vec::new(),
+        });
+        for (label, line) in [
+            ("two-structs", "pub struct A; pub struct B;\n"),
+            ("two-fns", "fn a() {} fn b() {}\n"),
+            ("pub-crate-fns", "pub(crate) fn a() {} pub(super) fn b() {}\n"),
+            ("extern-fns", "extern \"C\" fn a() {} extern \"C\" fn b() {}\n"),
+            ("struct-and-impl", "struct A; impl A {}\n"),
+            ("two-mods", "mod a; mod b;\n"),
+            ("enum-and-trait", "enum E { X } trait T {}\n"),
+        ] {
+            let sources = vec![SourceFile::new("crates/domain/src/lib.rs", line)];
+            let receipt = fixture.evaluate_with_sources(&sources);
+            assert_eq!(receipt.status, ArchitecturePhaseStatus::Blocked, "case {label}");
+            assert!(
+                receipt.findings.iter().any(|f| f.code == CODE_MULTI_ITEM_LINE),
+                "case {label}: {:?}",
+                receipt.findings
+            );
+        }
+    }
+
+    #[test]
+    fn source_integrity_enforces_non_ws_bytes_ceiling_and_headroom() {
+        let pretty = concat!(
+            "pub fn add(a: u64, b: u64) -> u64 {\n",
+            "    a.wrapping_add(b)\n",
+            "}\n",
+        );
+        let minified = "pub fn add(a:u64,b:u64)->u64{a.wrapping_add(b)}\n";
+        let with_docs = format!(
+            "/// Extensive documentation comment\n#[doc = \"```compile_fail\\nlet x = 1;\\n```\"]\n{pretty}"
+        );
+        let bytes = count_non_ws_code_bytes(pretty);
+        assert_eq!(bytes, count_non_ws_code_bytes(minified));
+        assert_eq!(bytes, count_non_ws_code_bytes(&with_docs));
+
+        let mut fixture = Fixture::new(ArchitectureMode::Gate);
+        let sources = vec![SourceFile::new("crates/domain/src/lib.rs", minified)];
+
+        // Exceeding max_non_ws_bytes fails with E_OCTET_NON_WS_BYTES_EXCEEDED even when minified.
+        fixture.policy.source_integrity = Some(SourceIntegrityPolicy {
+            scopes: vec!["crates/domain/src".to_owned()],
+            max_code_line_chars: None,
+            forbid_multi_item_lines: false,
+            max_non_ws_bytes: Some(bytes.saturating_sub(1)),
+            fail_on_unclaimed_headroom: true,
+            max_unclaimed_headroom_bytes: 0,
+            scope_rules: Vec::new(),
+        });
+        let exceeded = fixture.evaluate_with_sources(&sources);
+        assert_eq!(exceeded.status, ArchitecturePhaseStatus::Blocked);
+        assert!(
+            exceeded.findings.iter().any(|f| f.code == CODE_NON_WS_BYTES_EXCEEDED),
+            "{:?}",
+            exceeded.findings
+        );
+
+        // Unclaimed headroom exceeding buffer fails with E_OCTET_NON_WS_HEADROOM_UNCLAIMED.
+        fixture.policy.source_integrity = Some(SourceIntegrityPolicy {
+            scopes: vec!["crates/domain/src".to_owned()],
+            max_code_line_chars: None,
+            forbid_multi_item_lines: false,
+            max_non_ws_bytes: Some(bytes + 20),
+            fail_on_unclaimed_headroom: true,
+            max_unclaimed_headroom_bytes: 10,
+            scope_rules: Vec::new(),
+        });
+        let headroom = fixture.evaluate_with_sources(&sources);
+        assert_eq!(headroom.status, ArchitecturePhaseStatus::Blocked);
+        assert!(
+            headroom.findings.iter().any(|f| f.code == CODE_NON_WS_HEADROOM_UNCLAIMED),
+            "{:?}",
+            headroom.findings
+        );
+
+        // Within allowed headroom buffer passes cleanly.
+        fixture.policy.source_integrity.as_mut().expect("source_integrity").max_unclaimed_headroom_bytes = 20;
+        let within_buffer = fixture.evaluate_with_sources(&sources);
+        assert_eq!(within_buffer.status, ArchitecturePhaseStatus::Clean, "{:?}", within_buffer.findings);
+
+        // Per-scope rules enforce independent byte ceilings.
+        let outbound_src = "pub fn send(x: u32) -> u32 {\n    x + 1\n}\n";
+        let outbound_bytes = count_non_ws_code_bytes(outbound_src);
+        fixture.policy.source_integrity = Some(SourceIntegrityPolicy {
+            scopes: Vec::new(),
+            max_code_line_chars: None,
+            forbid_multi_item_lines: true,
+            max_non_ws_bytes: None,
+            fail_on_unclaimed_headroom: false,
+            max_unclaimed_headroom_bytes: 0,
+            scope_rules: vec![SourceIntegrityScopeRule {
+                id: "outbound-bytes".to_owned(),
+                scope: "crates/outbound/src".to_owned(),
+                max_code_line_chars: Some(120),
+                forbid_multi_item_lines: true,
+                max_non_ws_bytes: Some(outbound_bytes.saturating_sub(1)),
+                fail_on_unclaimed_headroom: false,
+                max_unclaimed_headroom_bytes: 0,
+            }],
+        });
+        let mixed = vec![
+            SourceFile::new("crates/domain/src/lib.rs", pretty),
+            SourceFile::new("crates/outbound/src/lib.rs", outbound_src),
+        ];
+        let scope_exceeded = fixture.evaluate_with_sources(&mixed);
+        assert_eq!(scope_exceeded.status, ArchitecturePhaseStatus::Blocked);
+        assert!(
+            scope_exceeded
+                .findings
+                .iter()
+                .any(|f| f.code == CODE_NON_WS_BYTES_EXCEEDED && f.message.contains("outbound-bytes")),
+            "{:?}",
+            scope_exceeded.findings
+        );
+    }
+
+    #[test]
+    fn octet_self_sources_pass_forbid_multi_item_lines() {
+        fn collect_rs_files(root: &std::path::Path, scope: &str, out: &mut Vec<SourceFile>) {
+            let target = root.join(scope);
+            if target.is_file() {
+                if target.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                    let text = std::fs::read_to_string(&target)
+                        .unwrap_or_else(|err| panic!("read {}: {err}", target.display()));
+                    out.push(SourceFile::new(scope, text));
+                }
+                return;
+            }
+            let mut stack = vec![target];
+            while let Some(dir) = stack.pop() {
+                let entries = std::fs::read_dir(&dir)
+                    .unwrap_or_else(|err| panic!("read dir {}: {err}", dir.display()));
+                for entry in entries {
+                    let path = entry.expect("dir entry").path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                        let rel = path
+                            .strip_prefix(root)
+                            .expect("relative path")
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        let text = std::fs::read_to_string(&path)
+                            .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+                        out.push(SourceFile::new(rel, text));
+                    }
+                }
+            }
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let self_policy_bytes = std::fs::read(root.join("standards/project-architecture/octet-self-architecture.json"))
+            .expect("read octet-self-architecture.json");
+        let self_policy = crate::project_architecture_policy::parse_project_architecture_policy(&self_policy_bytes)
+            .expect("parse octet-self-architecture.json");
+        let mut sources = Vec::new();
+        for scope in &self_policy.production.source_scopes {
+            collect_rs_files(&root, scope, &mut sources);
+        }
+        assert!(!sources.is_empty());
+        let integrity = self_policy.source_integrity.clone().unwrap_or(SourceIntegrityPolicy {
+            forbid_multi_item_lines: true,
+            ..SourceIntegrityPolicy::default()
+        });
+        assert!(integrity.forbid_multi_item_lines);
+        let report = evaluate_source_integrity(
+            &integrity,
+            &self_policy.production.source_scopes,
+            &architecture_waiver_policy_blake3(&self_policy),
+            &sources,
+        );
+        assert!(report.files_checked > 0);
+        assert!(report.observed_non_ws_bytes > 0);
+        assert!(report.findings.is_empty(), "Octet self sources failed source_integrity: {:?}", report.findings);
     }
 
     #[test]
@@ -3784,6 +4079,7 @@ mod tests {
                 outbound_effects: Vec::new(),
                 core_no_std: Vec::new(),
                 choke_points: Vec::new(),
+                source_integrity: None,
                 admission: (mode == ArchitectureMode::Admission).then(|| {
                     crate::project_architecture_policy::ArchitectureAdmissionBinding {
                         strict_profile: "deterministic-core".to_owned(),
@@ -3888,6 +4184,34 @@ mod tests {
 
         fn evaluate(&self, effect_closure: Option<&EffectClosureParent>) -> ProjectArchitectureReceipt {
             self.evaluate_ir(&self.prepared_ir(), effect_closure)
+        }
+
+        fn evaluate_with_sources(&self, sources: &[SourceFile]) -> ProjectArchitectureReceipt {
+            let ir = self.prepared_ir();
+            let mut coverage = self.coverage.clone();
+            coverage.expected_unit_ids = sorted_dedup(ir.units.iter().map(|unit| unit.unit_id.clone()).collect());
+            coverage.observed_unit_ids = coverage.expected_unit_ids.clone();
+            coverage.coverage_id = octet_architecture_ir::coverage_identity(&coverage);
+            let mut compiler_receipt = self.compiler_receipt.clone();
+            compiler_receipt.architecture_ir_id = Some(ir.architecture_ir_id.clone());
+            compiler_receipt.coverage_id = coverage.coverage_id.clone();
+            compiler_receipt.receipt_id = octet_architecture_ir::receipt_identity(&compiler_receipt);
+            evaluate_project_architecture_with_sources(
+                &ProjectArchitectureGateInput {
+                    policy: &self.policy,
+                    policy_source_blake3: HASH_C,
+                    policy_blake3: HASH_A,
+                    waiver_policy_blake3: HASH_A,
+                    lint_phase_status: "clean",
+                    command_blake3: HASH_B,
+                    cargo_graph: &self.graph,
+                    architecture_ir: &ir,
+                    coverage: &coverage,
+                    compiler_receipt: &compiler_receipt,
+                    effect_closure: None,
+                },
+                sources,
+            )
         }
 
         /// Bind inputs as the runner does: the gate input names the exported policy bytes,

@@ -134,6 +134,33 @@ let ChokePointRule = {
   fail_on_unclaimed_headroom | Bool | default = true,
   rationale | NonEmptyString,
 } in
+let NullablePositive = std.contract.from_predicate (fun value =>
+  value == null || (std.is_number value && std.number.is_integer value && value > 0)
+) in
+let SourceIntegrityScopeRule = {
+  id | NonEmptyString,
+  scope | NonEmptyString,
+  max_code_line_chars | NullablePositive | default = null,
+  forbid_multi_item_lines | Bool | default = false,
+  max_non_ws_bytes | NullablePositive | default = null,
+  fail_on_unclaimed_headroom | Bool | default = false,
+  max_unclaimed_headroom_bytes | std.number.Nat | default = 0,
+} in
+let SourceIntegrityPolicy = {
+  scopes | Array NonEmptyString | default = [],
+  max_code_line_chars | NullablePositive | default = null,
+  forbid_multi_item_lines | Bool | default = false,
+  max_non_ws_bytes | NullablePositive | default = null,
+  fail_on_unclaimed_headroom | Bool | default = false,
+  max_unclaimed_headroom_bytes | std.number.Nat | default = 0,
+  scope_rules | Array SourceIntegrityScopeRule | default = [],
+} in
+let OptionalSourceIntegrityPolicy = std.contract.custom (fun label value =>
+  if value == null then
+    'Ok null
+  else
+    std.contract.check SourceIntegrityPolicy label value
+) in
 let AdmissionBinding = {
   strict_profile | OneOf ["deterministic-core"],
   effect_closure_policy | NonEmptyString,
@@ -187,6 +214,7 @@ let ProjectArchitecturePolicyContract = {
   outbound_effects | Array OutboundEffectClassification | default = [],
   core_no_std | Array NoStdObligation | default = [],
   choke_points | Array ChokePointRule | default = [],
+  source_integrity | OptionalSourceIntegrityPolicy | default = null,
   admission | default = null,
   waivers | Array Waiver | default = [],
   collection_limits | CollectionLimits,
@@ -333,6 +361,34 @@ let rules_valid = fun policy =>
       ]
     ) rule.allowed_caller_scopes
   ) policy.choke_points
+  && (
+    if policy.source_integrity == null then
+      true
+    else
+      let si = policy.source_integrity in
+      let is_prod_source = fun scope =>
+        workspace_path_valid scope
+        && std.array.elem (role_for_source scope policy.roles) [
+          "domain-core",
+          "application-shell",
+          "inbound-adapter",
+          "outbound-adapter",
+          "composition-root",
+        ]
+      in
+      let thresholds_valid = fun rule =>
+        (!rule.fail_on_unclaimed_headroom || rule.max_non_ws_bytes != null)
+        && (rule.max_non_ws_bytes == null || rule.max_unclaimed_headroom_bytes <= rule.max_non_ws_bytes)
+      in
+      thresholds_valid si
+      && !has_duplicates si.scopes
+      && std.array.all is_prod_source si.scopes
+      && !has_duplicates (si.scope_rules |> std.array.map (fun rule => rule.id))
+      && !has_duplicates (si.scope_rules |> std.array.map (fun rule => rule.scope))
+      && std.array.all (fun rule =>
+        is_prod_source rule.scope && thresholds_valid rule
+      ) si.scope_rules
+  )
   && (
     if policy.mode == "admission" then
       policy.admission != null

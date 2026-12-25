@@ -294,6 +294,9 @@ let contracts = import "./octet-self-architecture.contracts.ncl" in
   ],
   outbound_effects = [],
   core_no_std = [],
+  source_integrity = {
+    forbid_multi_item_lines = true,
+  },
   admission = null,
   waivers = [],
   collection_limits = {

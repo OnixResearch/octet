@@ -346,6 +346,73 @@ pub struct ArchitectureChokePointRule {
     pub rationale: String,
 }
 
+/// Per-scope anti-minification and non-gameable source-integrity rule.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceIntegrityScopeRule {
+    /// Stable rule identifier (unique within `source_integrity.scope_rules`).
+    pub id: String,
+    /// Workspace-relative production source scope governed by this rule.
+    pub scope: String,
+    /// Optional maximum permitted character length of a non-comment, non-string,
+    /// non-`#[doc = "..."]` code line (`E_OCTET_LINE_PACKING`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_code_line_chars: Option<usize>,
+    /// When `true`, reject multiple item declarations (`fn`, `struct`, `enum`,
+    /// `trait`, `impl`, `mod`) packed onto a single source line (`E_OCTET_MULTI_ITEM_LINE`).
+    #[serde(default)]
+    pub forbid_multi_item_lines: bool,
+    /// Optional monotonic ceiling on real non-whitespace code bytes across this scope
+    /// (`E_OCTET_NON_WS_BYTES_EXCEEDED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_non_ws_bytes: Option<usize>,
+    /// When `true` and `max_non_ws_bytes` is set, fail closed if unclaimed headroom
+    /// exceeds `max_unclaimed_headroom_bytes` (`E_OCTET_NON_WS_HEADROOM_UNCLAIMED`).
+    #[serde(default)]
+    pub fail_on_unclaimed_headroom: bool,
+    /// Permitted unclaimed headroom in bytes when `fail_on_unclaimed_headroom` is `true`
+    /// (defaults to `0`, enforcing zero unclaimed headroom).
+    #[serde(default)]
+    pub max_unclaimed_headroom_bytes: usize,
+}
+
+/// Opt-in anti-minification and non-gameable source-integrity policy.
+///
+/// Prevents line-count ratchet gaming via horizontal line packing or multi-item
+/// compression, and optionally enforces a non-gameable monotonic ceiling on real
+/// non-whitespace code bytes (excluding comments and `#[doc = "..."]` attributes).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceIntegrityPolicy {
+    /// Optional workspace-relative production source scopes governed by the top-level
+    /// rules. When empty, all scopes declared in `production.source_scopes` are governed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// Optional maximum permitted character length of a non-comment, non-string,
+    /// non-`#[doc = "..."]` code line (`E_OCTET_LINE_PACKING`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_code_line_chars: Option<usize>,
+    /// When `true`, reject multiple item declarations (`fn`, `struct`, `enum`,
+    /// `trait`, `impl`, `mod`) packed onto a single source line (`E_OCTET_MULTI_ITEM_LINE`).
+    #[serde(default)]
+    pub forbid_multi_item_lines: bool,
+    /// Optional monotonic ceiling on real non-whitespace code bytes across governed
+    /// files (`E_OCTET_NON_WS_BYTES_EXCEEDED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_non_ws_bytes: Option<usize>,
+    /// When `true` and `max_non_ws_bytes` is set, fail closed if unclaimed headroom
+    /// exceeds `max_unclaimed_headroom_bytes` (`E_OCTET_NON_WS_HEADROOM_UNCLAIMED`).
+    #[serde(default)]
+    pub fail_on_unclaimed_headroom: bool,
+    /// Permitted unclaimed headroom in bytes when `fail_on_unclaimed_headroom` is `true`
+    /// (defaults to `0`, enforcing zero unclaimed headroom).
+    #[serde(default)]
+    pub max_unclaimed_headroom_bytes: usize,
+    /// Optional per-scope source-integrity rules evaluated alongside the top-level policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_rules: Vec<SourceIntegrityScopeRule>,
+}
+
 /// Explicit binding to the existing effect-closure rail for admission mode.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -412,6 +479,9 @@ pub struct ProjectArchitecturePolicy {
     /// Monotonic call-site ceilings for privileged sinks (subtractive TCB hardening).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choke_points: Vec<ArchitectureChokePointRule>,
+    /// Optional anti-minification and non-gameable source-integrity policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_integrity: Option<SourceIntegrityPolicy>,
     /// Explicit effect-closure binding required only by admission mode.
     #[serde(default)]
     pub admission: Option<ArchitectureAdmissionBinding>,
@@ -488,6 +558,7 @@ pub fn validate_project_architecture_policy(
     validate_outbound_effects(policy, &assignments, &mut diagnostics);
     validate_no_std(policy, &assignments, &mut diagnostics);
     validate_choke_points(policy, &assignments, &mut diagnostics);
+    validate_source_integrity(policy, &assignments, &mut diagnostics);
     validate_admission(policy, &mut diagnostics);
     validate_waivers(policy, &mut diagnostics);
     validate_collection_limits(policy, &mut diagnostics);
@@ -605,6 +676,177 @@ pub fn check_choke_point_monotonicity(
     diagnostics.sort();
     diagnostics.dedup();
     diagnostics
+}
+
+/// Verify that `next` source-integrity policy is strictly monotone non-loosening relative
+/// to `previous`.
+///
+/// Rejects removing `source_integrity`, loosening `max_code_line_chars`, disabling
+/// `forbid_multi_item_lines`, loosening `max_non_ws_bytes`, disabling
+/// `fail_on_unclaimed_headroom`, widening `max_unclaimed_headroom_bytes`, shrinking covered
+/// scopes, or removing/retargeting/loosening any per-scope rule.
+#[must_use]
+pub fn check_source_integrity_monotonicity(
+    previous: Option<&SourceIntegrityPolicy>,
+    next: Option<&SourceIntegrityPolicy>,
+) -> Vec<ProjectArchitecturePolicyDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let Some(prev) = previous else {
+        return diagnostics;
+    };
+    let Some(curr) = next else {
+        diagnostics.push(diagnostic(
+            "source-integrity-removed",
+            "source_integrity",
+            "source_integrity policy was removed",
+        ));
+        return diagnostics;
+    };
+    check_source_integrity_thresholds(
+        "source_integrity",
+        prev.max_code_line_chars,
+        prev.forbid_multi_item_lines,
+        prev.max_non_ws_bytes,
+        prev.fail_on_unclaimed_headroom,
+        prev.max_unclaimed_headroom_bytes,
+        curr.max_code_line_chars,
+        curr.forbid_multi_item_lines,
+        curr.max_non_ws_bytes,
+        curr.fail_on_unclaimed_headroom,
+        curr.max_unclaimed_headroom_bytes,
+        &mut diagnostics,
+    );
+    if prev.scopes.is_empty() && !curr.scopes.is_empty() {
+        diagnostics.push(diagnostic(
+            "source-integrity-scopes-weakened",
+            "source_integrity.scopes",
+            "source_integrity narrowed global coverage from all production scopes to an explicit subset",
+        ));
+    } else if !prev.scopes.is_empty() && !curr.scopes.is_empty() {
+        let curr_scopes = curr.scopes.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        for scope in &prev.scopes {
+            if !curr_scopes.contains(scope.as_str()) {
+                diagnostics.push(diagnostic(
+                    "source-integrity-scopes-weakened",
+                    "source_integrity.scopes",
+                    format!("source_integrity dropped previously governed scope `{scope}`"),
+                ));
+            }
+        }
+    }
+    let next_rules = curr
+        .scope_rules
+        .iter()
+        .map(|rule| (rule.id.as_str(), rule))
+        .collect::<BTreeMap<_, _>>();
+    for prev_rule in &prev.scope_rules {
+        let prefix = format!("source_integrity.scope_rules.{}", prev_rule.id);
+        let Some(curr_rule) = next_rules.get(prev_rule.id.as_str()).copied() else {
+            diagnostics.push(diagnostic(
+                "source-integrity-rule-removed",
+                prefix,
+                format!("source_integrity scope rule `{}` for `{}` was removed", prev_rule.id, prev_rule.scope),
+            ));
+            continue;
+        };
+        if curr_rule.scope != prev_rule.scope {
+            diagnostics.push(diagnostic(
+                "source-integrity-scope-changed",
+                format!("{prefix}.scope"),
+                format!(
+                    "source_integrity scope rule `{}` changed scope from `{}` to `{}`",
+                    prev_rule.id, prev_rule.scope, curr_rule.scope
+                ),
+            ));
+        }
+        check_source_integrity_thresholds(
+            &prefix,
+            prev_rule.max_code_line_chars,
+            prev_rule.forbid_multi_item_lines,
+            prev_rule.max_non_ws_bytes,
+            prev_rule.fail_on_unclaimed_headroom,
+            prev_rule.max_unclaimed_headroom_bytes,
+            curr_rule.max_code_line_chars,
+            curr_rule.forbid_multi_item_lines,
+            curr_rule.max_non_ws_bytes,
+            curr_rule.fail_on_unclaimed_headroom,
+            curr_rule.max_unclaimed_headroom_bytes,
+            &mut diagnostics,
+        );
+    }
+    diagnostics.sort();
+    diagnostics.dedup();
+    diagnostics
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+fn check_source_integrity_thresholds(
+    prefix: &str,
+    prev_line_chars: Option<usize>,
+    prev_forbid_multi: bool,
+    prev_non_ws: Option<usize>,
+    prev_headroom: bool,
+    prev_headroom_bytes: usize,
+    curr_line_chars: Option<usize>,
+    curr_forbid_multi: bool,
+    curr_non_ws: Option<usize>,
+    curr_headroom: bool,
+    curr_headroom_bytes: usize,
+    diagnostics: &mut Vec<ProjectArchitecturePolicyDiagnostic>,
+) {
+    if let Some(prev_max) = prev_line_chars {
+        match curr_line_chars {
+            None => diagnostics.push(diagnostic(
+                "source-integrity-line-limit-loosened",
+                format!("{prefix}.max_code_line_chars"),
+                format!("{prefix} removed max_code_line_chars ceiling (was {prev_max})"),
+            )),
+            Some(curr_max) if curr_max > prev_max => diagnostics.push(diagnostic(
+                "source-integrity-line-limit-loosened",
+                format!("{prefix}.max_code_line_chars"),
+                format!("{prefix} loosened max_code_line_chars from {prev_max} to {curr_max}"),
+            )),
+            Some(_) => {}
+        }
+    }
+    if prev_forbid_multi && !curr_forbid_multi {
+        diagnostics.push(diagnostic(
+            "source-integrity-multi-item-loosened",
+            format!("{prefix}.forbid_multi_item_lines"),
+            format!("{prefix} disabled forbid_multi_item_lines"),
+        ));
+    }
+    if let Some(prev_max) = prev_non_ws {
+        match curr_non_ws {
+            None => diagnostics.push(diagnostic(
+                "source-integrity-non-ws-bytes-loosened",
+                format!("{prefix}.max_non_ws_bytes"),
+                format!("{prefix} removed max_non_ws_bytes ceiling (was {prev_max})"),
+            )),
+            Some(curr_max) if curr_max > prev_max => diagnostics.push(diagnostic(
+                "source-integrity-non-ws-bytes-loosened",
+                format!("{prefix}.max_non_ws_bytes"),
+                format!("{prefix} loosened max_non_ws_bytes from {prev_max} to {curr_max}"),
+            )),
+            Some(_) => {}
+        }
+    }
+    if prev_headroom && !curr_headroom {
+        diagnostics.push(diagnostic(
+            "source-integrity-headroom-loosened",
+            format!("{prefix}.fail_on_unclaimed_headroom"),
+            format!("{prefix} disabled fail_on_unclaimed_headroom"),
+        ));
+    }
+    if prev_headroom && curr_headroom && curr_headroom_bytes > prev_headroom_bytes {
+        diagnostics.push(diagnostic(
+            "source-integrity-headroom-bytes-loosened",
+            format!("{prefix}.max_unclaimed_headroom_bytes"),
+            format!(
+                "{prefix} loosened max_unclaimed_headroom_bytes from {prev_headroom_bytes} to {curr_headroom_bytes}"
+            ),
+        ));
+    }
 }
 
 fn validate_scalar_fields(
@@ -1264,6 +1506,135 @@ fn validate_choke_points(
     }
 }
 
+fn validate_source_integrity(
+    policy: &ProjectArchitecturePolicy,
+    assignments: &BTreeMap<(ArchitectureScopeKind, String), ArchitectureRole>,
+    diagnostics: &mut Vec<ProjectArchitecturePolicyDiagnostic>,
+) {
+    let Some(integrity) = &policy.source_integrity else {
+        return;
+    };
+    validate_source_integrity_thresholds(
+        "source_integrity",
+        integrity.max_code_line_chars,
+        integrity.max_non_ws_bytes,
+        integrity.fail_on_unclaimed_headroom,
+        integrity.max_unclaimed_headroom_bytes,
+        diagnostics,
+    );
+    validate_non_empty_unique_strings("source_integrity.scopes", &integrity.scopes, diagnostics);
+    validate_workspace_relative_paths("source_integrity.scopes", &integrity.scopes, diagnostics);
+    for scope in &integrity.scopes {
+        validate_production_source_scope(
+            assignments,
+            scope,
+            "invalid-source-integrity-scope",
+            "source_integrity.scopes",
+            diagnostics,
+        );
+    }
+    let mut ids = BTreeSet::new();
+    let mut scopes = BTreeSet::new();
+    for rule in &integrity.scope_rules {
+        push_blank(diagnostics, "source_integrity.scope_rules.id", &rule.id);
+        push_blank(diagnostics, "source_integrity.scope_rules.scope", &rule.scope);
+        validate_workspace_relative_path("source_integrity.scope_rules.scope", &rule.scope, diagnostics);
+        if !ids.insert(rule.id.clone()) {
+            diagnostics.push(diagnostic(
+                "duplicate-source-integrity-rule-id",
+                "source_integrity.scope_rules.id",
+                format!("source_integrity scope rule `{}` is declared more than once", rule.id),
+            ));
+        }
+        if !scopes.insert(rule.scope.clone()) {
+            diagnostics.push(diagnostic(
+                "duplicate-source-integrity-scope",
+                "source_integrity.scope_rules.scope",
+                format!("source_integrity scope `{}` is declared more than once", rule.scope),
+            ));
+        }
+        validate_production_source_scope(
+            assignments,
+            &rule.scope,
+            "invalid-source-integrity-scope",
+            "source_integrity.scope_rules.scope",
+            diagnostics,
+        );
+        validate_source_integrity_thresholds(
+            &format!("source_integrity.scope_rules.{}", rule.id),
+            rule.max_code_line_chars,
+            rule.max_non_ws_bytes,
+            rule.fail_on_unclaimed_headroom,
+            rule.max_unclaimed_headroom_bytes,
+            diagnostics,
+        );
+    }
+}
+
+fn validate_source_integrity_thresholds(
+    prefix: &str,
+    max_code_line_chars: Option<usize>,
+    max_non_ws_bytes: Option<usize>,
+    fail_on_unclaimed_headroom: bool,
+    max_unclaimed_headroom_bytes: usize,
+    diagnostics: &mut Vec<ProjectArchitecturePolicyDiagnostic>,
+) {
+    if max_code_line_chars == Some(0) {
+        diagnostics.push(diagnostic(
+            "invalid-source-integrity-limit",
+            format!("{prefix}.max_code_line_chars"),
+            "max_code_line_chars must be positive",
+        ));
+    }
+    if max_non_ws_bytes == Some(0) {
+        diagnostics.push(diagnostic(
+            "invalid-source-integrity-limit",
+            format!("{prefix}.max_non_ws_bytes"),
+            "max_non_ws_bytes must be positive",
+        ));
+    }
+    if fail_on_unclaimed_headroom && max_non_ws_bytes.is_none() {
+        diagnostics.push(diagnostic(
+            "source-integrity-headroom-without-ceiling",
+            format!("{prefix}.fail_on_unclaimed_headroom"),
+            "fail_on_unclaimed_headroom requires max_non_ws_bytes to be set",
+        ));
+    }
+    if let Some(ceiling) = max_non_ws_bytes
+        && max_unclaimed_headroom_bytes > ceiling
+    {
+        diagnostics.push(diagnostic(
+            "invalid-source-integrity-headroom",
+            format!("{prefix}.max_unclaimed_headroom_bytes"),
+            format!("max_unclaimed_headroom_bytes ({max_unclaimed_headroom_bytes}) exceeds max_non_ws_bytes ({ceiling})"),
+        ));
+    }
+}
+
+fn validate_production_source_scope(
+    assignments: &BTreeMap<(ArchitectureScopeKind, String), ArchitectureRole>,
+    scope: &str,
+    code: &str,
+    field: &str,
+    diagnostics: &mut Vec<ProjectArchitecturePolicyDiagnostic>,
+) {
+    let Some(role) = assignments.get(&(ArchitectureScopeKind::Source, scope.to_owned())) else {
+        diagnostics.push(diagnostic(
+            code,
+            field,
+            format!("source-integrity scope `{scope}` has no declared source role"),
+        ));
+        return;
+    };
+    if !role.is_production() {
+        diagnostics.push(diagnostic(
+            code,
+            field,
+            format!("source-integrity scope `{scope}` must have a production source role"),
+        ));
+    }
+}
+
 fn validate_admission(policy: &ProjectArchitecturePolicy, diagnostics: &mut Vec<ProjectArchitecturePolicyDiagnostic>) {
     match (&policy.mode, &policy.admission) {
         (ArchitectureMode::Admission, None) => diagnostics.push(diagnostic(
@@ -1669,6 +2040,102 @@ mod tests {
         assert!(removed_diags.iter().any(|d| d.code == "choke-point-rule-removed"));
     }
 
+    #[test]
+    fn source_integrity_policy_validates_defaults_and_monotonicity() {
+        let mut policy = valid_policy();
+        let baseline_hash = architecture_waiver_policy_blake3(&policy);
+        let serialized = serde_json::to_string(&policy).expect("serialize policy without source_integrity");
+        assert!(!serialized.contains("source_integrity"));
+        let roundtrip: ProjectArchitecturePolicy =
+            serde_json::from_str(&serialized).expect("deserialize policy without source_integrity");
+        assert_eq!(roundtrip.source_integrity, None);
+        assert_eq!(architecture_waiver_policy_blake3(&roundtrip), baseline_hash);
+
+        let strict = SourceIntegrityPolicy {
+            scopes: vec!["crates/domain/src".to_owned()],
+            max_code_line_chars: Some(120),
+            forbid_multi_item_lines: true,
+            max_non_ws_bytes: Some(4096),
+            fail_on_unclaimed_headroom: true,
+            max_unclaimed_headroom_bytes: 64,
+            scope_rules: vec![SourceIntegrityScopeRule {
+                id: "outbound-tight".to_owned(),
+                scope: "crates/outbound/src".to_owned(),
+                max_code_line_chars: Some(100),
+                forbid_multi_item_lines: true,
+                max_non_ws_bytes: Some(2048),
+                fail_on_unclaimed_headroom: true,
+                max_unclaimed_headroom_bytes: 0,
+            }],
+        };
+        policy.source_integrity = Some(strict.clone());
+        assert_eq!(validate_project_architecture_policy(&policy), Vec::new());
+
+        // Invalid limits, missing ceiling for headroom, non-production scope, duplicate rule id/scope.
+        let mut invalid = policy.clone();
+        invalid.source_integrity = Some(SourceIntegrityPolicy {
+            scopes: vec!["tests".to_owned()],
+            max_code_line_chars: Some(0),
+            forbid_multi_item_lines: false,
+            max_non_ws_bytes: None,
+            fail_on_unclaimed_headroom: true,
+            max_unclaimed_headroom_bytes: 0,
+            scope_rules: vec![
+                SourceIntegrityScopeRule {
+                    id: "dup".to_owned(),
+                    scope: "crates/domain/src".to_owned(),
+                    max_code_line_chars: None,
+                    forbid_multi_item_lines: true,
+                    max_non_ws_bytes: Some(100),
+                    fail_on_unclaimed_headroom: true,
+                    max_unclaimed_headroom_bytes: 200,
+                },
+                SourceIntegrityScopeRule {
+                    id: "dup".to_owned(),
+                    scope: "crates/domain/src".to_owned(),
+                    max_code_line_chars: None,
+                    forbid_multi_item_lines: false,
+                    max_non_ws_bytes: Some(0),
+                    fail_on_unclaimed_headroom: false,
+                    max_unclaimed_headroom_bytes: 0,
+                },
+            ],
+        });
+        let diags = validate_project_architecture_policy(&invalid);
+        assert!(diags.iter().any(|d| d.code == "invalid-source-integrity-limit"));
+        assert!(diags.iter().any(|d| d.code == "source-integrity-headroom-without-ceiling"));
+        assert!(diags.iter().any(|d| d.code == "invalid-source-integrity-scope"));
+        assert!(diags.iter().any(|d| d.code == "invalid-source-integrity-headroom"));
+        assert!(diags.iter().any(|d| d.code == "duplicate-source-integrity-rule-id"));
+        assert!(diags.iter().any(|d| d.code == "duplicate-source-integrity-scope"));
+
+        // Monotonicity: tightening passes; loosening or removal fails.
+        let mut tightened = strict.clone();
+        tightened.max_code_line_chars = Some(100);
+        tightened.max_non_ws_bytes = Some(4000);
+        tightened.max_unclaimed_headroom_bytes = 32;
+        tightened.scope_rules[0].max_non_ws_bytes = Some(1900);
+        assert_eq!(check_source_integrity_monotonicity(Some(&strict), Some(&tightened)), Vec::new());
+
+        let mut loosened = strict.clone();
+        loosened.max_code_line_chars = Some(140);
+        loosened.forbid_multi_item_lines = false;
+        loosened.max_non_ws_bytes = Some(5000);
+        loosened.max_unclaimed_headroom_bytes = 128;
+        loosened.scopes = vec!["crates/host/src".to_owned()];
+        loosened.scope_rules.clear();
+        let mono_diags = check_source_integrity_monotonicity(Some(&strict), Some(&loosened));
+        assert!(mono_diags.iter().any(|d| d.code == "source-integrity-line-limit-loosened"));
+        assert!(mono_diags.iter().any(|d| d.code == "source-integrity-multi-item-loosened"));
+        assert!(mono_diags.iter().any(|d| d.code == "source-integrity-non-ws-bytes-loosened"));
+        assert!(mono_diags.iter().any(|d| d.code == "source-integrity-headroom-bytes-loosened"));
+        assert!(mono_diags.iter().any(|d| d.code == "source-integrity-scopes-weakened"));
+        assert!(mono_diags.iter().any(|d| d.code == "source-integrity-rule-removed"));
+
+        let removed = check_source_integrity_monotonicity(Some(&strict), None);
+        assert!(removed.iter().any(|d| d.code == "source-integrity-removed"));
+    }
+
     #[allow(clippy::too_many_lines)]
     fn valid_policy() -> ProjectArchitecturePolicy {
         let production_packages = ["domain", "application", "inbound", "outbound", "host"];
@@ -1746,6 +2213,7 @@ mod tests {
                 scope: "domain".to_owned(),
             }],
             choke_points: Vec::new(),
+            source_integrity: None,
             admission: None,
             waivers: vec![ArchitectureWaiver {
                 finding_id: "architecture.example".to_owned(),
